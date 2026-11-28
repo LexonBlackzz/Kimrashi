@@ -204,7 +204,7 @@ pub fn run_from_args() -> bool {
     let paced = args.iter().any(|a| a == "--paced");
     let mut paced_since = Instant::now();
     for f in 0..frames + 20 {
-        let now = from_us + f as u64 * 1_000_000 / 60;
+        let now = crate::snap_to_row(from_us + f as u64 * 1_000_000 / 60, speed, 900);
         let end = now + future_us;
         let t0 = Instant::now();
         visible.advance(&visual.data, now, end, future_us / 900);

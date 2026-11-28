@@ -1003,6 +1003,9 @@ pub(crate) fn draw_piano_roll(
             painter.line_segment([Pos2::new(x, note_area.top()), Pos2::new(x, note_area.bottom())],
                 Stroke::new(2.0_f32, Color32::from_rgb(255, 220, 140)));
         } else {
+            // Perspective rows are uneven and rebuilt every frame anyway (see `select_pixels`).
+            let now_us = if persp.is_on() { now_us } else { crate::snap_to_row(now_us, speed, time_px as u32) };
+            let window_end = window_end.min(now_us.saturating_add(future_us));
             let px_us = future_us as f32 / time_px;
             visible.advance(&song.data, now_us, window_end, px_us as u64);
             times.advance = visible.timing;

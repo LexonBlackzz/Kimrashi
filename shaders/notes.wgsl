@@ -119,7 +119,6 @@ fn vs_notes(input: VertexInput) -> VertexOutput {
     // Pitch is the low 7 bits; bit 7 = no start border, a negative length = no end border
     // (the note is a piece of a longer one, cut by or exposed again by a newer note).
     let key = note.key_color & 0x7Fu;
-    let note_length = abs(note.length);
     let edges = select(1u, 0u, (note.key_color & 0x80u) != 0u) | select(2u, 0u, note.length < 0.0);
     let color_packed = note.key_color >> 8u;
     let key_pos = key_positions[key];
@@ -128,6 +127,17 @@ fn vs_notes(input: VertexInput) -> VertexOutput {
     let right = key_pos.right * 2.0 - 1.0;
 
     let safe_height = max(globals.height_time, 1e-6);
+    // Flat views draw every note at least one pixel long, so one shorter than a pixel still covers
+    // a pixel centre instead of showing only where it happens to cross one. The stretch past its
+    // real end is a second pass (vertices 6..12) behind every note's real extent: it only fills
+    // pixels no note really covers, so a note's real part, or a piece of an older note re-exposed
+    // after it ends, always wins. `KeyNotes::query_row` selects for the same rule.
+    let time_px = select(globals.win_height, globals.win_width, globals.horizontal != 0u);
+    let flat_view = globals.perspective_far <= 0.0 || globals.horizontal != 0u;
+    let extension = flat_view && globals.block_height <= 0.0 && input.vertex_index >= 6u;
+    let real_length = abs(note.length);
+    let min_length = select(0.0, safe_height / max(time_px, 1.0), flat_view);
+    let note_length = select(real_length, max(min_length - real_length, 0.0), extension);
     // Subtract integer microseconds before converting, just as the CPU used to.
     // Absolute f32 seconds would lose visible detail in long songs at close zoom.
     // The top 16 bits of the high word are the whole note's length (bfloat16 seconds).
@@ -143,7 +153,7 @@ fn vs_notes(input: VertexInput) -> VertexOutput {
     // A GPU division may multiply by a rounded reciprocal. Include its low part
     // with one rounding, matching the CPU's f32 / 1_000_000 at raster boundaries.
     let seconds = fma(delta, 0.000001, delta * 2.52475729e-15);
-    let start = select(seconds, -seconds, negative) + globals.time_shift;
+    let start = select(seconds, -seconds, negative) + globals.time_shift + select(0.0, real_length, extension);
     let start_norm = clamp(start / safe_height, 0.0, 2.0);
     let end_norm = clamp((start + note_length) / safe_height, 0.0, 2.0);
 
@@ -224,7 +234,9 @@ fn vs_notes(input: VertexInput) -> VertexOutput {
     var out: VertexOutput;
     // Instances arrive newest (topmost) first: increasing depth, so with a Less depth
     // test, notes drawn later only fill pixels no newer note already covers.
-    let order = (f32(input.instance_index) + 1.0) / (f32(globals.instance_count) + 2.0);
+    // Extensions (see `extension`) take the back half, behind every note's real extent.
+    let count = f32(globals.instance_count);
+    let order = (f32(input.instance_index) + 1.0 + select(0.0, count + 1.0, extension)) / (2.0 * count + 3.0);
     var depth = globals.depth_base + globals.depth_scale * order;
     // Blocks: real depth (1 - 1/z is affine on screen, so faces interpolate it exactly); instance
     // order only breaks ties between coincident faces.
@@ -240,7 +252,7 @@ fn vs_notes(input: VertexInput) -> VertexOutput {
     out.time_norm = start_norm + (end_norm - start_norm) * uv.y;
     out.lit = select(0u, 1u, globals.playhead >= 0.0 && start_norm <= globals.playhead && end_norm >= globals.playhead);
     out.border_width = 1.0;
-    out.edges = edges;
+    out.edges = select(edges, 0u, extension);
     out.face = face;
     // Thin is under ~3.5 px. Flattened pieces measure the whole note (however much of it a
     // cut or the window shows); a whole length of 0 measures the clamped quad, as before.

@@ -768,7 +768,8 @@ impl KeyNotes {
         None
     }
 
-    fn query_row(&self, window: &NoteWindow, now: u64, window_end: u64, time: u64, guard: u64, row: &mut RowNotes) {
+    /// `min_len`: the shader draws every note at least this long (one pixel, flat views; 0 = none).
+    fn query_row(&self, window: &NoteWindow, now: u64, window_end: u64, time: u64, guard: u64, min_len: u64, row: &mut RowNotes) {
         let lo = time.saturating_sub(guard);
         let hi = time.saturating_add(guard);
         let mut before = self.starts.partition_point(|&start| start <= hi);
@@ -780,11 +781,26 @@ impl KeyNotes {
         row.second = usize::MAX;
         row.rest.clear();
         let mut missed = 0;
-        while let Some(p) = self.covering_cert(before, lo, &mut missed) {
+        // Notes starting within `min_len` of `lo` reach it at their minimum length, however short
+        // they really are; visit all of them, then only notes whose real end reaches it.
+        let mut short = before;
+        if min_len > 0 {
+            while short > 0 && self.starts[short - 1].saturating_add(min_len) >= lo { short -= 1; }
+            if short > 0 { missed = self.starts[short - 1] + min_len; }
+        }
+        loop {
+            let p = if before > short { before - 1 } else {
+                match self.covering_cert(before, lo, &mut missed) { Some(p) => p, None => break }
+            };
             let i = self.indices[p];
             let Some(note) = window.get(i) else { before = p; continue; };
+            // The stretch to `min_len` is drawn behind every real extent (see the note shader): only
+            // a real extent that covers the whole band hides what is older.
             let end = rendered_end(note);
-            row.hi = row.hi.min(end.saturating_add(guard).saturating_add(1));
+            let stretched = end.max(note.start_us.saturating_add(min_len));
+            // The row's answer changes when this note's real extent ends, or its stretch when that
+            // is all that reaches the row.
+            row.hi = row.hi.min(if end >= lo { end } else { stretched }.saturating_add(guard).saturating_add(1));
             if note.start_us < window_end && note.end_us + NOTE_HOLD_MICROS > now {
                 row.push(i);
                 row.expiry = row.expiry.min(note.end_us + NOTE_HOLD_MICROS);
@@ -793,8 +809,17 @@ impl KeyNotes {
                     row.hi = row.hi.min(end.saturating_sub(guard).saturating_add(1));
                     break;
                 }
+                if before > short && end < lo && stretched >= hi {
+                    // Only its stretch covers the band: older stretches lie behind it, so look
+                    // on only for real extents, which are drawn in front of every stretch.
+                    row.lo = row.lo.max(end.saturating_add(guard));
+                    row.hi = row.hi.min(stretched.saturating_sub(guard).saturating_add(1));
+                    short = p;
+                }
                 if note.start_us > lo { row.hi = row.hi.min(note.start_us.saturating_add(guard)); }
-                if end < hi { row.lo = row.lo.max(end.saturating_sub(guard).saturating_add(1)); }
+                for end in [end, stretched] {
+                    if end < hi { row.lo = row.lo.max(end.saturating_sub(guard).saturating_add(1)); }
+                }
             }
             before = p;
         }
@@ -907,6 +932,14 @@ fn row_times(now_us: u64, height_time: f32, height_px: u32, p: Perspective) -> V
         } else { (row as f64 + 0.5) * (span / height as f64) };
         now_us.saturating_add(t as u64)
     }).collect()
+}
+
+/// `now_us` rounded down to a whole pixel row of the time axis. Scrolling by whole rows keeps a
+/// shifted row's sample time, so `select_pixels` reuses it; a fractional shift used to move every
+/// sample off its cached span, and dense songs re-queried most rows every frame.
+pub(crate) fn snap_to_row(now_us: u64, height_time: f32, height_px: u32) -> u64 {
+    let px = height_time as f64 * 1e6 / height_px.max(1) as f64;
+    ((now_us as f64 / px).floor() * px) as u64
 }
 
 fn render_tracks(song: &SongData) -> Vec<bool> {
@@ -1345,6 +1378,8 @@ struct VisibleNotes {
     timing: AdvanceTimes,
     /// Tracks to draw (a parallax step's); None = every track (`render_tracks`).
     tracks: Option<Arc<[bool]>>,
+    /// The last frame's time: a key lights for any note that started since, however short.
+    keys_lit_us: u64,
 }
 
 impl Default for VisibleNotes {
@@ -1359,6 +1394,7 @@ impl Default for VisibleNotes {
             row_counts: [0; 2],
             timing: AdvanceTimes::default(),
             tracks: None,
+            keys_lit_us: 0,
         }
     }
 }
@@ -1385,6 +1421,11 @@ impl VisibleNotes {
     /// Length of the note a window entry belongs to (see `OpenSegment::segment`), or 0 when not flattened.
     fn whole_us(&self, note: &NoteSegment) -> u64 {
         if self.collapse_overlaps { note.source as u64 } else { 0 } // 0: measure the clamped quad
+    }
+
+    /// Where the keyboard's look back starts: the last frame, unless that was a jump away.
+    fn lit_since(&self, now_us: u64) -> u64 {
+        if self.keys_lit_us <= now_us && now_us - self.keys_lit_us <= 100_000 { self.keys_lit_us } else { now_us }
     }
 
     fn set_collapse(&mut self, enabled: bool) {
@@ -1551,7 +1592,8 @@ impl VisibleNotes {
         let t0 = Instant::now();
         if self.last_batch > 0 { self.revision = self.revision.wrapping_add(1); }
         let retain = Instant::now();
-        let pitches = self.window.expire(now_us);
+        // Notes that ended since the last frame stay one more, for the keyboard (see `lit_since`).
+        let pitches = self.window.expire(self.lit_since(now_us));
         for (k, key) in self.keys.iter_mut().enumerate() {
             if pitches[k / 64] & (1 << (k % 64)) != 0 { key.prune = true; }
         }
@@ -1717,6 +1759,8 @@ impl VisibleNotes {
         let guard = (2 + (((height_time as f64 * 1e6) as u64).saturating_add(self.max_len_us) >> 21)
             + (px_us / 256.0).ceil() as u64).next_multiple_of(16);
         let height = height_px.max(1) as usize;
+        // The shader's one-pixel minimum note length (flat views only, as there).
+        let min_len = if p.is_on() { 0 } else { px_us.ceil() as u64 };
         // Keys are independent: each queries its own rows and sets bits atomically.
         let window = &self.window;
         let counts: Vec<[usize; 2]> = self.keys.par_iter_mut().map(|key| {
@@ -1752,7 +1796,7 @@ impl VisibleNotes {
                 if cached.lo <= time && time < cached.hi && now_us < cached.expiry {
                     counts[0] += 1;
                 } else {
-                    key.query_row(window, now_us, window_end, time, guard, cached);
+                    key.query_row(window, now_us, window_end, time, guard, min_len, cached);
                     counts[1] += 1;
                 }
                 if cached.first != usize::MAX { mark(&bits, &summary, cached.first); }
@@ -2476,6 +2520,10 @@ fn build_note_instances(
     visible.build_profile[4] = t_retire.elapsed();
     let mut active_keys = [false; 128];
     let mut active_colors = [Color32::TRANSPARENT; 128];
+    // A key lights for a note sounding now or started since the last frame: notes shorter than a
+    // frame would otherwise light it only when one happens to span a frame's instant.
+    let since = visible.lit_since(now_us);
+    visible.keys_lit_us = now_us;
     let dense = visible.dense(height_time, height_px);
     let style = (piano_layout, dense);
     if !dense {
@@ -2494,7 +2542,7 @@ fn build_note_instances(
             for i in indices {
                 let note = visible.window[i];
                 let color = song.color_for(&note);
-                if note.start_us <= now_us && note.end_us > now_us && !active_keys[note.pitch as usize] {
+                if note.start_us <= now_us && (note.end_us > now_us || note.start_us > since) && !active_keys[note.pitch as usize] {
                     active_keys[note.pitch as usize] = true;
                     active_colors[note.pitch as usize] = color;
                 }
@@ -2507,7 +2555,7 @@ fn build_note_instances(
             visible.instance_expiry = expiry;
         } else {
             for note in visible.window.iter().rev() {
-                if note.start_us <= now_us && note.end_us > now_us && !active_keys[note.pitch as usize] {
+                if note.start_us <= now_us && (note.end_us > now_us || note.start_us > since) && !active_keys[note.pitch as usize] {
                     active_keys[note.pitch as usize] = true;
                     active_colors[note.pitch as usize] = song.color_for(note);
                 }
@@ -2526,6 +2574,14 @@ fn build_note_instances(
     let t0 = Instant::now();
     for (pitch, key) in visible.keys.iter().enumerate() {
         let mut before = key.starts.partition_point(|&start| start <= now_us);
+        // The newest note started since the last frame, however short.
+        if before > 0 && key.starts[before - 1] > since {
+            if let Some(note) = visible.window.get(key.indices[before - 1]) {
+                active_keys[pitch] = true;
+                active_colors[pitch] = song.color_for(note);
+                continue;
+            }
+        }
         while let Some(p) = key.covering(before, now_us) {
             let Some(note) = visible.window.get(key.indices[p]) else { before = p; continue; };
             if note.end_us > now_us {
@@ -2836,7 +2892,7 @@ mod tests {
         build_note_instances(&song, &mut visible, 0, 500_000, 0.5, 100, true, crate::Perspective::OFF, &mut instances);
         assert!(Arc::ptr_eq(&coarse, &instances));
         build_note_instances(&song, &mut visible, 0, 500_000, 0.5, 10_000, true, crate::Perspective::OFF, &mut instances);
-        assert!(instances.len() > coarse.len() * 10);
+        assert!(instances.len() > coarse.len() * 10, "{} vs {}", instances.len(), coarse.len());
         assert_raster_equal(&song, &mut visible, 123_456, 0.01, 48);
     }
 

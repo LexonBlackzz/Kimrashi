@@ -434,6 +434,8 @@ struct NotePipeline {
     instance_count: u32,
     /// Vertices per instance: 6 (a quad), or 30 for a block's pieces (see the note shader).
     vertices: u32,
+    /// Flat views: a second pass draws each note's stretch to one pixel (see the note shader).
+    extend: bool,
     uploaded: Option<Weak<InstanceRing>>,
     versions: Vec<u64>,
     /// The ring (0 = none) and how many of its pushes `versions` is up to date through.
@@ -662,6 +664,7 @@ impl NotePipeline {
             instance_capacity: 16,
             instance_count: 0,
             vertices: 6,
+            extend: false,
             uploaded: None,
             versions: Vec::new(), ring_id: 0, cursor: 0, order: Vec::new(), order_buffer, order_capacity: 64, relative,
             key_buffer,
@@ -748,6 +751,7 @@ impl NotePipeline {
         }
         globals.instance_count = self.instance_count;
         self.vertices = if globals.block_height > 0.0 { 30 } else { 6 };
+        self.extend = self.vertices == 6 && (globals.perspective_far <= 0.0 || globals.horizontal != 0);
         queue.write_buffer(&self.key_buffer, 0, bytemuck::cast_slice(&keys[..]));
         queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
     }
@@ -787,6 +791,7 @@ impl NotePipeline {
         let slice_static: wgpu::BufferSlice<'static> = unsafe { mem::transmute(slice) };
         render_pass.set_vertex_buffer(0, slice_static);
         render_pass.draw(0..self.vertices, 0..self.instance_count);
+        if self.extend { render_pass.draw(6..12, 0..self.instance_count); }
     }
 }
 
@@ -831,7 +836,12 @@ impl RenderBenchmark {
         let first = source.find("    // Subtract integer microseconds before").unwrap();
         let end = source.find("    var start_clip").unwrap();
         source.replace_range(first..end,
-            "    let start_norm = clamp(input.start_length.x / safe_height, 0.0, 2.0);\n    let end_norm = clamp((input.start_length.x + input.start_length.y) / safe_height, 0.0, 2.0);\n\n");
+            // With the note shader's stretch to one pixel, drawn behind every real extent (vertical,
+            // flat: all the benchmark draws).
+            "    let extension = input.vertex_index >= 6u;\n    let real_length = input.start_length.y;\n    let start = input.start_length.x + select(0.0, real_length, extension);\n    let length = select(real_length, max(safe_height / max(globals.win_height, 1.0) - real_length, 0.0), extension);\n    let start_norm = clamp(start / safe_height, 0.0, 2.0);\n    let end_norm = clamp((start + length) / safe_height, 0.0, 2.0);\n\n");
+        let order = "let depth = (f32(input.instance_index) + 1.0) / (f32(globals.instance_count) + 2.0);";
+        assert!(source.contains(order), "notes-reference.wgsl changed");
+        source = source.replace(order,"let depth = (f32(input.instance_index) + 1.0 + select(0.0, f32(globals.instance_count) + 1.0, extension)) / (2.0 * f32(globals.instance_count) + 3.0);");
         source = source.replace("out.border_width = 1.0;", "out.border_width = f32(input.border_width);");
         let reference = NotePipeline::with_shader(&device, format, &source, NoteInput::Reference);
         let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
