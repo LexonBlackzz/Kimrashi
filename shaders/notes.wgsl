@@ -73,6 +73,19 @@ struct VertexOutput {
     @location(9) @interpolate(flat) face: u32,
     /// Perspective: the note's width in pixels here ((right - left)/z is affine on screen, so exact).
     @location(10) width_px: f32,
+    /// Flat views: the depths of the note's real extent and of its stretch past it (see `stretch`).
+    @location(11) @interpolate(flat) depths: vec2<f32>,
+    /// Flat views: the fraction of the quad (along uv.y) that is the real extent; above 1 = no stretch.
+    @location(12) @interpolate(flat) real_frac: f32,
+    /// Flat views: the real extent's rows (or columns) as the rasterizer covers them, then the
+    /// pixel position along time (see `fs_notes`).
+    @location(13) @interpolate(flat) real_px: vec2<f32>,
+    @location(14) along_px: f32,
+};
+
+struct FragmentOutput {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
 };
 
 fn microseconds_as_float(lo: u32, hi: u32) -> f32 {
@@ -99,6 +112,12 @@ fn microseconds_as_float(lo: u32, hi: u32) -> f32 {
     }
     significant += select(0u, 1u, round_up);
     return f32(significant) * exp2(f32(shift));
+}
+
+/// A time-axis clip coordinate as a pixel position in the viewport, snapped as the rasterizer snaps vertices.
+fn to_px(clip: f32, horizontal: bool) -> f32 {
+    let px = select((0.5 - 0.5 * clip) * globals.win_height, (0.5 + 0.5 * clip) * globals.win_width, horizontal);
+    return round(px * 256.0) / 256.0;
 }
 
 @vertex
@@ -129,21 +148,18 @@ fn vs_notes(input: VertexInput) -> VertexOutput {
     let safe_height = max(globals.height_time, 1e-6);
     // Flat views draw every note at least one pixel long, so one shorter than a pixel still covers
     // a pixel centre instead of showing only where it happens to cross one. The stretch past its
-    // real end is a second pass (vertices 6..12) behind every note's real extent: it only fills
-    // pixels no note really covers, so a note's real part, or a piece of an older note re-exposed
-    // after it ends, always wins. `KeyNotes::query_row` selects for the same rule.
+    // real end lies behind every note's real extent (`fs_notes` picks each pixel's depth): it only
+    // fills pixels no note really covers, so a note's real part, or a piece of an older note
+    // re-exposed after it ends, always wins. `KeyNotes::query_row` selects for the same rule.
+    // One quad per note, not a second pass: a CPU renderer pays for every vertex.
     let time_px = select(globals.win_height, globals.win_width, globals.horizontal != 0u);
     let flat_view = globals.perspective_far <= 0.0 || globals.horizontal != 0u;
-    let extension = flat_view && globals.block_height <= 0.0 && input.vertex_index >= 6u;
+    let stretch = flat_view && globals.block_height <= 0.0;
     let real_length = abs(note.length);
     let min_length = select(0.0, safe_height / max(time_px, 1.0), flat_view);
-    let note_length = select(real_length, max(min_length - real_length, 0.0), extension);
-    if (extension && note_length <= 0.0) {
-        // Already a pixel long: no stretch. Skip the rest (a CPU renderer pays for every vertex).
-        var none: VertexOutput;
-        none.clip_position = vec4<f32>(0.0, 0.0, 2.0, 1.0); // beyond the far plane
-        return none;
-    }
+    // The stretch past the real end, as the benchmark's two-pass reference measures it.
+    let stretch_length = select(0.0, max(min_length - real_length, 0.0), stretch);
+    let note_length = real_length + stretch_length;
     // Subtract integer microseconds before converting, just as the CPU used to.
     // Absolute f32 seconds would lose visible detail in long songs at close zoom.
     // The top 16 bits of the high word are the whole note's length (bfloat16 seconds).
@@ -159,21 +175,27 @@ fn vs_notes(input: VertexInput) -> VertexOutput {
     // A GPU division may multiply by a rounded reciprocal. Include its low part
     // with one rounding, matching the CPU's f32 / 1_000_000 at raster boundaries.
     let seconds = fma(delta, 0.000001, delta * 2.52475729e-15);
-    let start = select(seconds, -seconds, negative) + globals.time_shift + select(0.0, real_length, extension);
+    let start = select(seconds, -seconds, negative) + globals.time_shift;
     let start_norm = clamp(start / safe_height, 0.0, 2.0);
-    let end_norm = clamp((start + note_length) / safe_height, 0.0, 2.0);
+    // Where the real extent ends inside the stretched quad (flat views; see `fs_notes`).
+    let real_norm = clamp((start + real_length) / safe_height, 0.0, 2.0);
+    let end_norm = clamp(((start + real_length) + stretch_length) / safe_height, 0.0, 2.0);
 
     var start_clip = 1.0 - start_norm * 2.0;
     var end_clip = 1.0 - end_norm * 2.0;
+    var real_clip = 1.0 - real_norm * 2.0;
     if (globals.direction_sign < 0.0) {
         start_clip = -start_clip;
         end_clip = -end_clip;
+        real_clip = -real_clip;
     }
     start_clip = clamp(start_clip, -1.0, 1.0);
     end_clip = clamp(end_clip, -1.0, 1.0);
+    real_clip = clamp(real_clip, -1.0, 1.0);
 
     let key_clip = left + (right - left) * uv.x;
-    let time_clip = start_clip + (end_clip - start_clip) * uv.y;
+    // The far end is where the benchmark's two-pass reference put it: the stretch's own far vertex, from the real end.
+    let time_clip = select(start_clip + (end_clip - start_clip) * uv.y, real_clip + (end_clip - real_clip) * uv.y, stretch_length > 0.0 && uv.y > 0.5);
     let horizontal = globals.horizontal != 0u;
     var x = select(key_clip, time_clip, horizontal);
     var y = select(time_clip, key_clip, horizontal);
@@ -240,9 +262,9 @@ fn vs_notes(input: VertexInput) -> VertexOutput {
     var out: VertexOutput;
     // Instances arrive newest (topmost) first: increasing depth, so with a Less depth
     // test, notes drawn later only fill pixels no newer note already covers.
-    // Extensions (see `extension`) take the back half, behind every note's real extent.
+    // Stretches past a real end take the back half, behind every note's real extent (`fs_notes`).
     let count = f32(globals.instance_count);
-    let order = (f32(input.instance_index) + 1.0 + select(0.0, count + 1.0, extension)) / (2.0 * count + 3.0);
+    let order = (f32(input.instance_index) + 1.0) / (2.0 * count + 3.0);
     var depth = globals.depth_base + globals.depth_scale * order;
     // Blocks: real depth (1 - 1/z is affine on screen, so faces interpolate it exactly); instance
     // order only breaks ties between coincident faces.
@@ -256,20 +278,63 @@ fn vs_notes(input: VertexInput) -> VertexOutput {
     out.note_size = size;
     out.win_size = win;
     out.time_norm = start_norm + (end_norm - start_norm) * uv.y;
-    out.lit = select(0u, 1u, globals.playhead >= 0.0 && start_norm <= globals.playhead && end_norm >= globals.playhead);
+    // Bit 0 for the real extent, bit 1 for the stretch past it (see `fs_notes`).
+    let ph = globals.playhead;
+    let lit_real = ph >= 0.0 && start_norm <= ph && real_norm >= ph;
+    let lit_stretch = ph >= 0.0 && real_norm <= ph && end_norm >= ph;
+    out.lit = select(0u, 1u, lit_real) | select(0u, 2u, lit_stretch);
     out.border_width = 1.0;
-    out.edges = select(edges, 0u, extension);
+    out.edges = edges;
+    let back = (f32(input.instance_index) + count + 2.0) / (2.0 * count + 3.0);
+    out.depths = vec2<f32>(depth, globals.depth_base + globals.depth_scale * back);
+    let span = end_clip - start_clip;
+    // The two-pass draw split rows where the rasterizer put the real extent's own far vertex:
+    // positions snapped to 1/256 pixel, a centre on an edge belonging to the far-down/right side.
+    let real_far = start_clip + (real_clip - start_clip) * 1.0;
+    let px_a = to_px(start_clip, horizontal);
+    let px_b = to_px(real_far, horizontal);
+    out.real_px = vec2<f32>(min(px_a, px_b), max(px_a, px_b));
+    out.along_px = select((1.0 - time_clip) * 0.5 * globals.win_height, (time_clip + 1.0) * 0.5 * globals.win_width, horizontal);
+    out.real_frac = select(2.0, select(1.0, (real_clip - start_clip) / span, span != 0.0), stretch_length > 0.0);
     out.face = face;
     // Thin is under ~3.5 px. Flattened pieces measure the whole note (however much of it a
     // cut or the window shows); a whole length of 0 measures the clamped quad, as before.
-    let measured = select(size.y * win.y,
-        whole_px * win.y, whole_seconds > 0.0);
-    out.thin = select(0u, 1u, measured < 7.0);
+    // The real part and the stretch each measure themselves; perspective never stretches (its
+    // size is the trapezoid's).
+    let flat_measure = whole_seconds > 0.0;
+    let real_size = select(abs(start_clip - real_clip), size.y, perspective);
+    let thin_real = select(real_size, whole_px, flat_measure) * win.y < 7.0;
+    let thin_stretch = select(abs(real_clip - end_clip), whole_px, flat_measure) * win.y < 7.0;
+    out.thin = select(0u, 1u, thin_real) | select(0u, 2u, thin_stretch);
     return out;
 }
 
 @fragment
-fn fs_notes(input: VertexOutput) -> @location(0) vec4<f32> {
+fn fs_notes(input: VertexOutput) -> FragmentOutput {
+    var out: FragmentOutput;
+    out.depth = input.clip_position.z;
+    var part = input;
+    part.thin = input.thin & 1u;
+    part.lit = input.lit & 1u;
+    if (input.real_frac <= 1.0) {
+        // One quad covers the real extent and the stretch past it; rebuild what each pass of the
+        // two-pass draw saw: uv and size along its own part, no end borders on the stretch.
+        let f = input.real_frac;
+        // Pixel centres are at halves; interpolation is only near them.
+        let centre = floor(input.along_px) + 0.5;
+        let real = centre >= input.real_px.x && centre < input.real_px.y;
+        part.uv.y = select((input.uv.y - f) / max(1.0 - f, 1e-9), input.uv.y / max(f, 1e-9), real);
+        part.note_size.y = input.note_size.y * select(1.0 - f, f, real);
+        part.edges = select(0u, input.edges, real);
+        part.thin = select(input.thin >> 1u, input.thin, real) & 1u;
+        part.lit = select(input.lit >> 1u, input.lit, real) & 1u;
+        out.depth = select(input.depths.y, input.depths.x, real);
+    }
+    out.color = fs_color(part);
+    return out;
+}
+
+fn fs_color(input: VertexOutput) -> vec4<f32> {
     var color = input.color;
     // Perspective: a note is a trapezoid drawn as two triangles, so uv.x stretches differently in
     // each; side borders are measured in screen pixels instead (uv.x per pixel, in this triangle).

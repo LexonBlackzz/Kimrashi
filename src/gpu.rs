@@ -436,6 +436,9 @@ struct NotePipeline {
     vertices: u32,
     /// Flat views: a second pass draws each note's stretch to one pixel (see the note shader).
     extend: bool,
+    /// The shader stretches in a second pass (the benchmark's reference shader); the note shader
+    /// stretches in place, choosing each pixel's depth.
+    stretch_pass: bool,
     uploaded: Option<Weak<InstanceRing>>,
     versions: Vec<u64>,
     /// The ring (0 = none) and how many of its pushes `versions` is up to date through.
@@ -665,6 +668,7 @@ impl NotePipeline {
             instance_count: 0,
             vertices: 6,
             extend: false,
+            stretch_pass: false,
             uploaded: None,
             versions: Vec::new(), ring_id: 0, cursor: 0, order: Vec::new(), order_buffer, order_capacity: 64, relative,
             key_buffer,
@@ -751,7 +755,7 @@ impl NotePipeline {
         }
         globals.instance_count = self.instance_count;
         self.vertices = if globals.block_height > 0.0 { 30 } else { 6 };
-        self.extend = self.vertices == 6 && (globals.perspective_far <= 0.0 || globals.horizontal != 0);
+        self.extend = self.stretch_pass && self.vertices == 6 && (globals.perspective_far <= 0.0 || globals.horizontal != 0);
         queue.write_buffer(&self.key_buffer, 0, bytemuck::cast_slice(&keys[..]));
         queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
     }
@@ -843,7 +847,7 @@ impl RenderBenchmark {
         assert!(source.contains(order), "notes-reference.wgsl changed");
         source = source.replace(order,"let depth = (f32(input.instance_index) + 1.0 + select(0.0, f32(globals.instance_count) + 1.0, extension)) / (2.0 * f32(globals.instance_count) + 3.0);");
         source = source.replace("out.border_width = 1.0;", "out.border_width = f32(input.border_width);");
-        let reference = NotePipeline::with_shader(&device, format, &source, NoteInput::Reference);
+        let reference = NotePipeline { stretch_pass: true, ..NotePipeline::with_shader(&device, format, &source, NoteInput::Reference) };
         let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("bench.timestamps"), ty: wgpu::QueryType::Timestamp, count: 2,
         });

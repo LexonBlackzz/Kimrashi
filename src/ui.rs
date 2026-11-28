@@ -935,9 +935,9 @@ pub(crate) fn draw_piano_roll(
     };
 
     // The window clears to the note area's colour (`AppState::clear_color`): a software renderer
-    // pays ~15 ms for each window-sized fill. Only the perspective keyboard's backdrop is darker.
-    painter.rect_filled(keyboard_rect, CornerRadius::ZERO,
-        if persp.is_on() { Color32::from_rgb(10, 10, 12) } else { Color32::from_rgb(235, 235, 240) });
+    // pays ~15 ms for each window-sized fill. Only the perspective keyboard's backdrop is darker;
+    // elsewhere the keys cover their whole strip.
+    if persp.is_on() { painter.rect_filled(keyboard_rect, CornerRadius::ZERO, Color32::from_rgb(10, 10, 12)); }
 
     let speed = note_speed_seconds.clamp(0.01, 15.0);
     let future_us = (speed * 1_000_000.0).max(1.0) as u64;
@@ -969,7 +969,12 @@ pub(crate) fn draw_piano_roll(
         }
     }
 
-    if !in_parallax && !in_matrix && !bare && !persp.is_on() { painter.line_segment(edge, Stroke::new(1.0_f32, Color32::from_rgb(200, 200, 210))); }
+    if !in_parallax && !in_matrix && !bare && !persp.is_on() {
+        // A plain quad: an anti-aliased line across the window cost a CPU renderer ~2 ms.
+        let mut line = egui::Mesh::default();
+        line.add_colored_rect(Rect::from_two_pos(edge[0], edge[1]).expand(0.5), Color32::from_rgb(200, 200, 210));
+        painter.add(egui::Shape::mesh(line));
+    }
 
     if let Some(song) = song {
         let ppp = ui.ctx().pixels_per_point();
