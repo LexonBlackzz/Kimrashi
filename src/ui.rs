@@ -976,10 +976,13 @@ pub(crate) fn draw_piano_roll(
         }
     }
 
-    if !in_parallax && !in_matrix && !bare && !persp.is_on() {
+    // The classic keyboard's edge line; the PFA keyboard has its own top (its red bar), so the line
+    // fades out with the classic keyboard (see below).
+    let classic_left = if side.is_none() { 1.0 - eased } else { 1.0 };
+    if !in_parallax && !in_matrix && !bare && !persp.is_on() && classic_left > 0.0 {
         // A plain quad: an anti-aliased line across the window cost a CPU renderer ~2 ms.
         let mut line = egui::Mesh::default();
-        line.add_colored_rect(Rect::from_two_pos(edge[0], edge[1]).expand(0.5), Color32::from_rgb(200, 200, 210));
+        line.add_colored_rect(Rect::from_two_pos(edge[0], edge[1]).expand(0.5), Color32::from_rgb(200, 200, 210).gamma_multiply(classic_left));
         painter.add(egui::Shape::mesh(line));
     }
 
