@@ -48,7 +48,7 @@ struct Layer {
 #[derive(Default)]
 pub struct Parallax {
     /// What the layers were built for: the song, far speed and "Hide covered notes".
-    built: Option<(Arc<SongData>, f32, bool)>,
+    built: Option<(Arc<SongData>, f32, (bool, u32))>,
     layers: Vec<Layer>,
 }
 
@@ -62,21 +62,22 @@ impl Parallax {
     /// `piano_layout`: sharps' columns overlap the naturals, so sharps draw on top.
     #[allow(clippy::too_many_arguments)]
     pub fn frame(&mut self, song: &VisualSong, now_us: u64, duration_us: u64, span_s: f32, far: f32,
-        time_px: u32, flat_mode: u32, collapse: bool, max_instances: usize, piano_layout: bool) -> Vec<gpu::LayerDraw>
+        time_px: u32, flat_mode: u32, collapse: bool, row_mode: u32, max_instances: usize, piano_layout: bool) -> Vec<gpu::LayerDraw>
     {
         let far = far.clamp(0.1, 1.0); // a hand-edited settings file can hold anything
-        let current = self.built.as_ref().is_some_and(|(s, f, c)| Arc::ptr_eq(s, &song.data) && *f == far && *c == collapse);
+        let current = self.built.as_ref().is_some_and(|(s, f, c)| Arc::ptr_eq(s, &song.data) && *f == far && *c == (collapse, row_mode));
         if !current {
             let (steps, count) = track_steps(&song.data);
             self.layers = (0..count).map(|k| {
                 let members: Vec<bool> = steps.iter().map(|&s| s as usize == k).collect();
                 let mut visible = VisibleNotes::default();
                 visible.set_collapse(collapse);
+                visible.row_mode = row_mode;
                 visible.set_max_instances(0); // the cap is applied across layers below
                 visible.set_tracks(Some(render_tracks_in(&song.data, &members).into()));
                 Layer { visible, instances: Arc::new(gpu::InstanceRing::default()), speed: step_speed(k, count, far) }
             }).collect();
-            self.built = Some((song.data.clone(), far, collapse));
+            self.built = Some((song.data.clone(), far, (collapse, row_mode)));
         }
         let count = self.layers.len();
         let mut used = 0;
@@ -92,6 +93,7 @@ impl Parallax {
             let height_time = 2.0 * half_us as f32 / 1e6;
             // ponytail: near the start, pixel culling maps rows from the clamped origin, up to
             // `time_shift` off; it only picks which overlapping notes survive for those seconds.
+            layer.visible.set_snap(Some(crate::RowGrid::new(height_time, time_px, row_mode)), false);
             layer.visible.advance(&song.data, origin, window_end, 2 * half_us / time_px.max(1) as u64);
             build_note_instances(song, &mut layer.visible, origin, window_end, height_time, time_px, piano_layout, crate::Perspective::OFF, &mut layer.instances);
             if max_instances > 0 && used + layer.instances.len() > max_instances {
@@ -101,7 +103,7 @@ impl Parallax {
             let depth = 1.0 / count as f32;
             out.push(gpu::LayerDraw { instances: layer.instances.clone(), view: gpu::NoteView {
                 height_time, now_us: origin, time_shift, direction_sign: -1.0, flat_mode, horizontal: true, playhead: 0.5,
-                brightness: 1.0 - 0.3 * k as f32 / (count - 1).max(1) as f32, depth: [k as f32 * depth, depth], perspective_far: 0.0, perspective_near: 0.0, block_height: 0.0,
+                brightness: 1.0 - 0.3 * k as f32 / (count - 1).max(1) as f32, depth: [k as f32 * depth, depth], perspective_far: 0.0, perspective_near: 0.0, block_height: 0.0, row_mode,
             } });
         }
         out
@@ -180,19 +182,19 @@ mod tests {
     fn layer_windows_scale_with_speed_and_survive_song_start() {
         let song = song(&[&[60], &[61], &[62]]);
         let mut parallax = Parallax::default();
-        let layers = parallax.frame(&song, 2_000_000, 4_000_000, 1.0, 0.5, 600, 1, true, 1 << 20, false);
+        let layers = parallax.frame(&song, 2_000_000, 4_000_000, 1.0, 0.5, 600, 1, true, 1, 1 << 20, false);
         assert_eq!(layers.len(), 3);
         assert_eq!((layers[0].view.height_time, layers[0].view.now_us), (2.0, 1_000_000));
         assert_eq!((layers[2].view.height_time, layers[2].view.now_us, layers[2].view.time_shift), (4.0, 0, 0.0));
         assert!(layers[0].view.depth[0] < layers[2].view.depth[0] && layers[0].view.brightness > layers[2].view.brightness);
-        let layers = Parallax::default().frame(&song, 500_000, 4_000_000, 1.0, 0.5, 600, 1, true, 1 << 20, false);
+        let layers = Parallax::default().frame(&song, 500_000, 4_000_000, 1.0, 0.5, 600, 1, true, 1, 1 << 20, false);
         assert_eq!((layers[2].view.now_us, layers[2].view.time_shift), (0, 1.5));
     }
 
     #[test]
     fn cap_drops_far_layers_first() {
         let song = song(&[&[60, 64, 67], &[61], &[62]]);
-        let layers = Parallax::default().frame(&song, 1_000_000, 4_000_000, 1.0, 0.5, 600, 1, true, 2, false);
+        let layers = Parallax::default().frame(&song, 1_000_000, 4_000_000, 1.0, 0.5, 600, 1, true, 1, 2, false);
         assert_eq!(layers.len(), 1);
         assert_eq!((layers[0].view.depth[0], layers[0].instances.len()), (0.0, 2));
     }
@@ -210,8 +212,8 @@ mod tests {
     fn seeking_back_resets_every_layer() {
         let song = sequence(3);
         let mut parallax = Parallax::default();
-        parallax.frame(&song, 10_000_000, 12_000_000, 1.0, 0.5, 600, 1, true, 1 << 20, false);
-        let layers = parallax.frame(&song, 2_000_000, 12_000_000, 1.0, 0.5, 600, 1, true, 1 << 20, false);
+        parallax.frame(&song, 10_000_000, 12_000_000, 1.0, 0.5, 600, 1, true, 1, 1 << 20, false);
+        let layers = parallax.frame(&song, 2_000_000, 12_000_000, 1.0, 0.5, 600, 1, true, 1, 1 << 20, false);
         for (layer, draw) in parallax.layers.iter().zip(&layers) {
             let (lo, hi) = (draw.view.now_us, draw.view.now_us + (draw.view.height_time * 1e6) as u64);
             let notes: Vec<_> = layer.visible.window.iter().filter(|n| n.end_us > lo).map(|n| (n.start_us, n.end_us)).collect();
@@ -234,7 +236,7 @@ mod tests {
         let body = vec![0, 0x90, 61, 100, 0x81, 0x70, 0x90, 60, 100, 0x9e, 0, 0x80, 61, 0, 0, 0x80, 60, 0, 0, 0xff, 0x2f, 0];
         let song = song_from_bodies(&[body]);
         let keys = |piano| {
-            let layers = Parallax::default().frame(&song, 1_000_000, 8_000_000, 1.0, 0.5, 600, 1, true, 1 << 20, piano);
+            let layers = Parallax::default().frame(&song, 1_000_000, 8_000_000, 1.0, 0.5, 600, 1, true, 1, 1 << 20, piano);
             layers[0].instances.iter().map(|n| n.key_color & 0x7f).collect::<Vec<_>>()
         };
         assert_eq!(keys(false), [60, 61], "newest first");
@@ -245,7 +247,7 @@ mod tests {
     fn closing_the_song_lets_go_of_it() {
         let song = sequence(3);
         let (mut visible, mut parallax) = (VisibleNotes::default(), Parallax::default());
-        parallax.frame(&song, 1_000_000, 12_000_000, 1.0, 0.5, 600, 1, true, 1 << 20, false);
+        parallax.frame(&song, 1_000_000, 12_000_000, 1.0, 0.5, 600, 1, true, 1, 1 << 20, false);
         crate::drop_song_views(&mut visible, &mut parallax);
         // Decode workers exit on their own after being told to stop.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -255,7 +257,7 @@ mod tests {
     #[test]
     fn a_far_speed_out_of_range_is_clamped() {
         let song = song(&[&[60], &[61]]);
-        let layers = Parallax::default().frame(&song, 2_000_000, 4_000_000, 1.0, 0.0, 600, 1, true, 1 << 20, false);
+        let layers = Parallax::default().frame(&song, 2_000_000, 4_000_000, 1.0, 0.0, 600, 1, true, 1, 1 << 20, false);
         assert!((layers[1].view.height_time - 20.0).abs() < 1e-3, "far 0 acts as 0.1: {}", layers[1].view.height_time);
     }
 }

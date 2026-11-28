@@ -109,6 +109,9 @@ pub struct Settings {
     /// The PNG the custom colors came from; Randomize draws from it.
     pub palette_image: String,
     pub collapse_overlaps: bool,
+    /// Round notes to pixel rows exactly as Piano From Above: a note under half a row is not drawn.
+    /// Off, every note keeps at least one row (see the note shader's `row_mode`).
+    pub pfa_exact_rows: bool,
     pub max_instances: usize,
     pub vsync: bool,
     /// Max frames per second; 0 = unlimited.
@@ -176,6 +179,7 @@ impl Default for Settings {
             custom_colors: default_custom(),
             palette_image: String::new(),
             collapse_overlaps: true,
+            pfa_exact_rows: false,
             max_instances: 1_048_576,
             vsync: true,
             fps_limit: 0,
@@ -245,6 +249,10 @@ impl Settings {
 
     /// The note shader's `flat_mode`: 0 shaded, 1 flat, 2 Piano From Above.
     pub fn note_mode(&self) -> u32 { if self.pfa_style { 2 } else { self.flat_notes as u32 } }
+
+    /// The note shader's `row_mode` for flat views (perspective and blocks ignore it).
+    pub fn row_mode(&self) -> u32 { if self.pfa_exact_rows { 2 } else { 1 } }
+
 
     pub fn load() -> Self {
         let Some(dir) = dir() else { return Self::default() };

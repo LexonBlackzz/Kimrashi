@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 static PREPARE_NS: AtomicU64 = AtomicU64::new(0);
 static PAINT_NS: AtomicU64 = AtomicU64::new(0);
-/// Instance-slot diff + writes (ns), draw-order build + diff + write (ns), `write_buffer` calls, bytes.
+/// Instance-slot diff + writes or the colour grid's fill (ns), draw-order build + diff + write (ns), `write_buffer` calls, bytes.
 static UPLOAD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// What `upload` did since the last `take_upload`, for `KIM_FRAMELOG`.
@@ -285,7 +285,10 @@ struct GlobalsUniform {
     perspective_far: f32,
     perspective_near: f32,
     block_height: f32,
-    _pad: [f32; 3],
+    row_mode: u32,
+    row_phase: f32,
+    /// Microseconds per pixel row along time.
+    row_us: f32,
 }
 
 /// How one layer of notes maps to the screen.
@@ -315,12 +318,15 @@ pub struct NoteView {
     pub perspective_near: f32,
     /// Blocks view: notes stand this high off the perspective plane (see `crate::Perspective::lift`); 0 = flat.
     pub block_height: f32,
+    /// Flat views: 0 = exact extents, 1 = whole pixel rows (a whole note at least one), 2 = whole rows
+    /// exactly as Piano From Above (a whole note under half a row is not drawn). See the note shader.
+    pub row_mode: u32,
 }
 
 impl NoteView {
     pub fn vertical(height_time: f32, now_us: u64, direction_sign: f32, flat_mode: u32) -> Self {
         Self { height_time, now_us, time_shift: 0.0, direction_sign, flat_mode, horizontal: false,
-            playhead: -1.0, brightness: 1.0, depth: [0.0, 1.0], perspective_far: 0.0, perspective_near: 0.0, block_height: 0.0 }
+            playhead: -1.0, brightness: 1.0, depth: [0.0, 1.0], perspective_far: 0.0, perspective_near: 0.0, block_height: 0.0, row_mode: 1 }
     }
 
     fn globals(&self, win_width: f32, win_height: f32) -> GlobalsUniform {
@@ -330,8 +336,17 @@ impl NoteView {
             now_us: [self.now_us as u32, (self.now_us >> 32) as u32], time_shift: self.time_shift,
             horizontal: self.horizontal as u32, playhead: self.playhead, brightness: self.brightness,
             depth_base: self.depth[0], depth_scale: self.depth[1], perspective_far: self.perspective_far, perspective_near: self.perspective_near,
-            block_height: self.block_height, _pad: [0.0; 3],
+            block_height: self.block_height, row_mode: self.row_mode, row_phase: self.row_phase(win_width, win_height), row_us: self.row_us(win_width, win_height) as f32,
         }
+    }
+
+    fn row_us(&self, win_width: f32, win_height: f32) -> f64 {
+        self.height_time.max(1e-6) as f64 * 1e6 / (if self.horizontal { win_width } else { win_height }).max(1.0) as f64
+    }
+
+    /// Rows sit on a grid fixed in song time; it falls this fraction of a row before now.
+    fn row_phase(&self, win_width: f32, win_height: f32) -> f32 {
+        ((self.now_us as f64 - self.time_shift as f64 * 1e6) / self.row_us(win_width, win_height)).rem_euclid(1.0) as f32
     }
 }
 
@@ -402,7 +417,8 @@ impl CallbackTrait for NotesCallback {
             layers.push(NotePipeline::new(device, self.target_format));
         }
         while layers.len() <= self.layer { let next = layers[0].sibling(device); layers.push(next); }
-        layers[self.layer].upload(device, queue, &self.instances, &self.key_positions, globals);
+        layers[self.layer].upload(device, queue, &self.instances, &self.key_positions, globals,
+            [viewport_px.left_px as f32, viewport_px.top_px as f32]);
 
         PREPARE_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         Vec::new()
@@ -434,11 +450,6 @@ struct NotePipeline {
     instance_count: u32,
     /// Vertices per instance: 6 (a quad), or 30 for a block's pieces (see the note shader).
     vertices: u32,
-    /// Flat views: a second pass draws each note's stretch to one pixel (see the note shader).
-    extend: bool,
-    /// The shader stretches in a second pass (the benchmark's reference shader); the note shader
-    /// stretches in place, choosing each pixel's depth.
-    stretch_pass: bool,
     uploaded: Option<Weak<InstanceRing>>,
     versions: Vec<u64>,
     /// The ring (0 = none) and how many of its pushes `versions` is up to date through.
@@ -451,6 +462,11 @@ struct NotePipeline {
     key_buffer: wgpu::Buffer,
     globals_buffer: wgpu::Buffer,
     target_format: wgpu::TextureFormat,
+    /// Flat views draw from a colour grid instead (see `GridState`), made on first use. `grid_off`:
+    /// never (the reference pipeline, or the grid failed to build here).
+    grid: Option<Box<GridState>>,
+    grid_off: bool,
+    use_grid: bool,
 }
 
 /// The instance buffer's usage: storage only where the shader reads it as storage.
@@ -606,12 +622,14 @@ impl NotePipeline {
             multiview: None,
             cache: None,
         });
-        Self::from_pipeline(device, pipeline, relative, target_format)
+        let mut notes = Self::from_pipeline(device, pipeline, relative, target_format);
+        notes.grid_off = input == NoteInput::Reference;
+        notes
     }
 
     /// Another buffer set drawing with the same compiled pipeline (no shader compile).
     fn sibling(&self, device: &wgpu::Device) -> Self {
-        Self::from_pipeline(device, self.pipeline.clone(), self.relative, self.target_format)
+        Self { grid_off: self.grid_off, ..Self::from_pipeline(device, self.pipeline.clone(), self.relative, self.target_format) }
     }
 
     fn from_pipeline(device: &wgpu::Device, pipeline: wgpu::RenderPipeline, relative: bool, target_format: wgpu::TextureFormat) -> Self {
@@ -667,13 +685,12 @@ impl NotePipeline {
             instance_capacity: 16,
             instance_count: 0,
             vertices: 6,
-            extend: false,
-            stretch_pass: false,
             uploaded: None,
             versions: Vec::new(), ring_id: 0, cursor: 0, order: Vec::new(), order_buffer, order_capacity: 64, relative,
             key_buffer,
             globals_buffer,
             target_format,
+            grid: None, grid_off: false, use_grid: false,
         }
     }
 
@@ -684,7 +701,11 @@ impl NotePipeline {
         data: &Arc<InstanceRing>,
         keys: &[KeyPosition; 256],
         mut globals: GlobalsUniform,
+        // The viewport's top-left in framebuffer pixels (the grid pass reads pixel positions).
+        origin: [f32; 2],
     ) {
+        self.use_grid = !self.grid_off && self.upload_grid(device, queue, data, keys, &globals, origin);
+        if self.use_grid { return; }
         let limit = if self.relative { device.limits().max_buffer_size }
             else { device.limits().max_buffer_size.min(device.limits().max_storage_buffer_binding_size as u64) };
         let max = (limit / mem::size_of::<NoteInstance>() as u64).min(u32::MAX as u64) as usize;
@@ -755,7 +776,6 @@ impl NotePipeline {
         }
         globals.instance_count = self.instance_count;
         self.vertices = if globals.block_height > 0.0 { 30 } else { 6 };
-        self.extend = self.stretch_pass && self.vertices == 6 && (globals.perspective_far <= 0.0 || globals.horizontal != 0);
         queue.write_buffer(&self.key_buffer, 0, bytemuck::cast_slice(&keys[..]));
         queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
     }
@@ -785,7 +805,32 @@ impl NotePipeline {
         }
     }
 
+    /// The colour grid where it can draw this view (see `GridState`); false: draw instances.
+    fn upload_grid(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &Arc<InstanceRing>, keys: &[KeyPosition; 256],
+        globals: &GlobalsUniform, origin: [f32; 2]) -> bool
+    {
+        let flat = (globals.perspective_far <= 0.0 || globals.horizontal != 0) && globals.block_height <= 0.0 && globals.playhead < 0.0;
+        if !flat || no_grid() { return false; }
+        if self.grid.is_none() {
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let grid = GridState::new(device, self.target_format);
+            match pollster_block_on(device.pop_error_scope()) {
+                None => self.grid = Some(Box::new(grid)),
+                Some(e) => { eprintln!("notes: colour grid unsupported, drawing instances ({e})"); self.grid_off = true; return false; }
+            }
+        }
+        let grid = self.grid.as_mut().unwrap();
+        if !grid.upload(device, queue, data, keys, globals, origin, &self.key_buffer, &self.globals_buffer) { return false; }
+        queue.write_buffer(&self.key_buffer, 0, bytemuck::cast_slice(&keys[..]));
+        queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(globals));
+        true
+    }
+
     fn draw(&self, render_pass: &mut wgpu::RenderPass<'static>) {
+        if self.use_grid {
+            if let Some(grid) = &self.grid { grid.draw(render_pass); }
+            return;
+        }
         if self.instance_count == 0 {
             return;
         }
@@ -795,12 +840,273 @@ impl NotePipeline {
         let slice_static: wgpu::BufferSlice<'static> = unsafe { mem::transmute(slice) };
         render_pass.set_vertex_buffer(0, slice_static);
         render_pass.draw(0..self.vertices, 0..self.instance_count);
-        if self.extend { render_pass.draw(6..12, 0..self.instance_count); }
     }
+}
+
+/// `KIM_NO_GRID`: draw flat views as instances too (see `GridState`).
+pub fn no_grid() -> bool { static F: OnceLock<bool> = OnceLock::new(); *F.get_or_init(|| std::env::var_os("KIM_NO_GRID").is_some()) }
+
+/// Flat views without a playhead, drawn from a colour grid: the CPU finds the note in front on each
+/// key at each pixel row along time (as the instances' depth test would) and writes its colour and how
+/// far the row is from its ends into a rows x 128 texture; one full-screen pass shades every pixel
+/// from it. GPU work is fixed by the window size instead of the note count, and the pass only fetches
+/// texels (no sampling or storage buffers, so the Intel HD 4000 can run it).
+struct GridState {
+    pipeline: wgpu::RenderPipeline,
+    info: wgpu::Buffer,
+    /// Rows, columns along the keys, the grid and column textures, and their bind group.
+    textures: Option<(u32, u32, wgpu::Texture, wgpu::Texture, wgpu::BindGroup)>,
+    texels: Vec<[u8; 4]>,
+    keys: Vec<KeyCells>,
+    columns: Vec<[u8; 4]>,
+    /// What the column texture holds: columns and the key positions' bits.
+    columns_of: Option<(u32, Vec<u32>)>,
+    painted: bool,
+    /// The notes and view (globals' bytes) the grid was last painted from.
+    painted_from: Option<(Weak<InstanceRing>, Vec<u8>)>,
+}
+
+impl GridState {
+    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let notes = include_str!("../shaders/notes.wgsl").replace("\r\n", "\n");
+        // Key positions and globals, exactly as the note shader declares them.
+        let head = &notes[..notes.find("struct NoteInstance").expect("notes.wgsl changed")];
+        let source = format!("{head}{}", include_str!("../shaders/grid.wgsl").replace("\r\n", "\n"));
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("grid.shader"), source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let uniform = |binding| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None };
+        let texture = |binding| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("grid.bind_group_layout"), entries: &[uniform(0), uniform(1), uniform(2), texture(3), texture(4)],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("grid.pipeline_layout"), bind_group_layouts: &[&layout], push_constant_ranges: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("grid.pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_grid"), buffers: &[], compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_grid"),
+                targets: &[Some(wgpu::ColorTargetState { format: target_format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default() }),
+            primitive: wgpu::PrimitiveState::default(),
+            // One depth for the whole layer, inside its range: layers order as their instances would.
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less, stencil: Default::default(), bias: Default::default() }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let info = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("grid.info"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
+        Self { pipeline, info, textures: None, texels: Vec::new(), keys: Vec::new(), columns: Vec::new(), columns_of: None, painted: false, painted_from: None }
+    }
+
+    /// False if the grid can't draw this view: a column under two naturals or two sharps, or a
+    /// window larger than a texture.
+    #[allow(clippy::too_many_arguments)]
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &Arc<InstanceRing>, keys: &[KeyPosition; 256],
+        globals: &GlobalsUniform, origin: [f32; 2], key_buffer: &wgpu::Buffer, globals_buffer: &wgpu::Buffer) -> bool
+    {
+        let horizontal = globals.horizontal != 0;
+        let (rows, cols) = if horizontal { (globals.win_width, globals.win_height) } else { (globals.win_height, globals.win_width) };
+        let (rows, cols) = (rows as u32, cols as u32);
+        let max = device.limits().max_texture_dimension_2d;
+        if rows == 0 || cols == 0 || rows > max || cols > max { return false; }
+        let bits: Vec<u32> = keys[..128].iter().flat_map(|k| [k.left.to_bits(), k.right.to_bits()]).collect();
+        if self.textures.as_ref().is_none_or(|t| t.0 != rows || t.1 != cols) {
+            let texture = |label, width, height| device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label), size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Uint,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+            });
+            let (grid, column) = (texture("grid.cells", rows, 128), texture("grid.columns", cols, 1));
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("grid.bind_group"), layout: &self.pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: key_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: globals_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: self.info.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&grid.create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&column.create_view(&Default::default())) },
+                ],
+            });
+            self.textures = Some((rows, cols, grid, column, bind_group));
+            (self.columns_of, self.painted_from) = (None, None); // the new textures are empty
+        }
+        let (_, _, grid, column, _) = self.textures.as_ref().unwrap();
+        let write = |texture: &wgpu::Texture, texels: &[[u8; 4]], width: u32, height: u32| queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            bytemuck::cast_slice(texels),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: None },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        if self.columns_of.as_ref().is_none_or(|(c, b)| *c != cols || *b != bits) {
+            self.columns_of = None;
+            if !grid_columns(keys, cols as usize, &mut self.columns) { return false; }
+            write(column, &self.columns, cols, 1);
+            self.columns_of = Some((cols, bits));
+        }
+        // The same notes in the same view (paused): the grid already holds them.
+        let view = bytemuck::bytes_of(globals).to_vec();
+        if self.painted_from.as_ref().is_some_and(|(ring, v)| Weak::ptr_eq(ring, &Arc::downgrade(data)) && *v == view) {
+            queue.write_buffer(&self.info, 0, bytemuck::cast_slice(&[origin[0], origin[1], 0.0, 0.0]));
+            return true;
+        }
+        let t = Instant::now();
+        self.painted = paint_grid(data, globals, rows as usize, &mut self.texels, &mut self.keys);
+        self.painted_from = Some((Arc::downgrade(data), view));
+        UPLOAD[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if self.painted {
+            write(grid, &self.texels, rows, 128);
+            UPLOAD[2].fetch_add(1, Ordering::Relaxed);
+            UPLOAD[3].fetch_add(self.texels.len() as u64 * 4, Ordering::Relaxed);
+        }
+        queue.write_buffer(&self.info, 0, bytemuck::cast_slice(&[origin[0], origin[1], 0.0, 0.0]));
+        true
+    }
+
+    fn draw(&self, render_pass: &mut wgpu::RenderPass<'static>) {
+        let Some((.., bind_group)) = &self.textures else { return };
+        if !self.painted { return; }
+        render_pass.set_pipeline(&self.pipeline);
+        render_pass.set_bind_group(0, bind_group, &[]);
+        render_pass.draw(0..3, 0..1);
+    }
+}
+
+/// For each pixel column across the keys, the natural (r) and sharp (g) covering its centre, 255 for
+/// none. In the piano layout every sharp is drawn in front of every natural, so the sharp's note shows
+/// where it has one; the even layout never overlaps. False: some column is under two of one kind.
+fn grid_columns(keys: &[KeyPosition; 256], cols: usize, out: &mut Vec<[u8; 4]>) -> bool {
+    out.clear();
+    out.resize(cols, [255, 255, 0, 0]);
+    let n = cols as f32;
+    for (key, k) in keys[..128].iter().enumerate() {
+        let (lo, hi) = (pixel_span(k.left * n, cols), pixel_span(k.right * n, cols));
+        let kind = crate::is_black_key(key as u8) as usize;
+        for c in &mut out[lo..hi.max(lo)] {
+            if c[kind] != 255 { return false; }
+            c[kind] = key as u8;
+        }
+    }
+    true
+}
+
+/// The first pixel whose centre is at or past `edge` (clamped to 0..=n).
+#[inline(always)]
+fn pixel_span(edge: f32, n: usize) -> usize { ((edge - 0.5).ceil().clamp(0.0, n as f32) as i32) as usize }
+
+/// Whole rows in `d` (>= 0), up to 3: as `d.floor().min(3.0)`, without the library call.
+fn rows_up_to_3(d: f32) -> u8 { (d >= 1.0) as u8 + (d >= 2.0) as u8 + (d >= 3.0) as u8 }
+
+/// One key's notes this frame (front to back) and its rows painted so far, kept between frames.
+#[derive(Default)]
+struct KeyCells { notes: Vec<NoteInstance>, done: Vec<u64> }
+
+/// Fills `texels` (128 keys x `rows`) with the frontmost of `ring`'s notes at each row, its ends
+/// computed as the note shader computes them: RGB colour; alpha bits 0-1 whole rows from its start
+/// border to the row's centre (up to 3; 3 without a border), bits 2-3 the same to its end border, bit
+/// 4 thin, bit 5 a note. False if no note shows. Keys are painted in parallel, each from its own
+/// notes, so a key's work stays in a few kilobytes.
+fn paint_grid(ring: &InstanceRing, g: &GlobalsUniform, rows: usize, texels: &mut Vec<[u8; 4]>, keys: &mut Vec<KeyCells>) -> bool {
+    use rayon::prelude::*;
+    keys.resize_with(128, Default::default);
+    for key in keys.iter_mut() { key.notes.clear(); }
+    for note in ring.iter() { keys[(note.key_color & 0x7F) as usize].notes.push(*note); }
+    texels.clear();
+    texels.resize(rows * 128, [0; 4]);
+    texels.par_chunks_mut(rows).zip(keys.par_iter_mut())
+        .map(|(cells, key)| !key.notes.is_empty() && paint_key(&key.notes, &mut key.done, g, cells))
+        .reduce(|| false, |a, b| a || b)
+}
+
+/// `paint_grid` for one key: `cells` is its row of texels. With SSE4.1 where the CPU has it (any
+/// x86-64 since 2008): the default target rounds floats with library calls, several times slower.
+fn paint_key(notes: &[NoteInstance], done: &mut Vec<u64>, g: &GlobalsUniform, cells: &mut [[u8; 4]]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse4.1") {
+        #[target_feature(enable = "sse4.1")]
+        unsafe fn sse41(notes: &[NoteInstance], done: &mut Vec<u64>, g: &GlobalsUniform, cells: &mut [[u8; 4]]) -> bool {
+            paint_key_with(notes, done, g, cells)
+        }
+        // SAFETY: the CPU has SSE4.1 (checked above).
+        return unsafe { sse41(notes, done, g, cells) };
+    }
+    paint_key_with(notes, done, g, cells)
+}
+
+#[inline(always)]
+fn paint_key_with(notes: &[NoteInstance], done: &mut Vec<u64>, g: &GlobalsUniform, cells: &mut [[u8; 4]]) -> bool {
+    let rows = cells.len();
+    // A bit per row once painted.
+    done.clear();
+    done.resize(rows.div_ceil(64), 0);
+    // The first row at or after `r` not yet painted (`hi` or more if none before it).
+    #[inline(always)]
+    fn free(done: &[u64], mut r: usize, hi: usize) -> usize {
+        while r < hi {
+            let open = !done[r / 64] >> (r % 64);
+            if open != 0 { return r + open.trailing_zeros() as usize; }
+            r = (r / 64 + 1) * 64;
+        }
+        hi
+    }
+    let now = g.now_us[0] as u64 | (g.now_us[1] as u64) << 32;
+    let time_px = if g.horizontal != 0 { g.win_width } else { g.win_height };
+    let height = g.height_time.max(1e-6);
+    let mut any = false;
+    // Instances come front to back: the first to reach a row keeps it, as the depth test does.
+    for note in notes {
+        let start = note.start_us[0] as u64 | ((note.start_us[1] & 0xFFFF) as u64) << 32;
+        let whole = f32::from_bits(note.start_us[1] & 0xFFFF_0000);
+        let edges = (note.key_color & 0x80 == 0) as u32 | ((note.len >= 0.0) as u32) << 1;
+        let length = note.len.abs();
+        let delta = start.abs_diff(now) as f32;
+        let sign = if start < now { -1.0 } else { 1.0 };
+        let (first, last) = if g.row_mode != 0 {
+            let start_us = sign * delta + g.time_shift * 1e6;
+            let s = (start_us - if edges & 1 == 0 { 2.0 } else { 0.0 }) / g.row_us;
+            let e = (start_us + length * 1e6) / g.row_us;
+            let p = g.row_phase;
+            let first = (s + p - 0.5).ceil() - p;
+            let mut last = ((e + p - 0.5).ceil() - p).max(first);
+            if edges == 3 {
+                last = last.max(first + 1.0);
+                if g.row_mode == 2 && e - s < 0.5 { last = first; }
+            }
+            (first.clamp(0.0, time_px), last.clamp(0.0, time_px))
+        } else {
+            let start = sign * delta.mul_add(1e-6, delta * 2.524_757_3e-15) + g.time_shift;
+            ((start / height).clamp(0.0, 1.0) * time_px, ((start + length) / height).clamp(0.0, 1.0) * time_px)
+        };
+        let (lo, hi) = (pixel_span(first, rows), pixel_span(last, rows));
+        let mut row = free(done, lo, hi);
+        if row >= hi { continue; }
+        let measured = if whole > 0.0 { whole / height * 2.0 * time_px } else { (last - first) * 2.0 };
+        let flags = ((measured < 7.0) as u8) << 4 | 32;
+        let color = note.key_color.to_be_bytes();
+        while row < hi {
+            let centre = row as f32 + 0.5;
+            let from_start = if edges & 1 != 0 { rows_up_to_3(centre - first) } else { 3 };
+            let to_end = if edges & 2 != 0 { rows_up_to_3(last - centre) } else { 3 };
+            cells[row] = [color[0], color[1], color[2], from_start | to_end << 2 | flags];
+            any = true;
+            done[row / 64] |= 1 << (row % 64);
+            row = free(done, row + 1, hi);
+        }
+    }
+    any
 }
 
 /// Offscreen use of the real pipeline for `--benchmark-render`.
 pub struct RenderBenchmark {
+    /// The note shader's `row_mode` (see `NoteView`).
+    pub row_mode: u32,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: NotePipeline,
@@ -840,14 +1146,13 @@ impl RenderBenchmark {
         let first = source.find("    // Subtract integer microseconds before").unwrap();
         let end = source.find("    var start_clip").unwrap();
         source.replace_range(first..end,
-            // With the note shader's stretch to one pixel, drawn behind every real extent (vertical,
-            // flat: all the benchmark draws).
-            "    let extension = input.vertex_index >= 6u;\n    let real_length = input.start_length.y;\n    let start = input.start_length.x + select(0.0, real_length, extension);\n    let length = select(real_length, max(safe_height / max(globals.win_height, 1.0) - real_length, 0.0), extension);\n    let start_norm = clamp(start / safe_height, 0.0, 2.0);\n    let end_norm = clamp((start + length) / safe_height, 0.0, 2.0);\n\n");
-        let order = "let depth = (f32(input.instance_index) + 1.0) / (f32(globals.instance_count) + 2.0);";
-        assert!(source.contains(order), "notes-reference.wgsl changed");
-        source = source.replace(order,"let depth = (f32(input.instance_index) + 1.0 + select(0.0, f32(globals.instance_count) + 1.0, extension)) / (2.0 * f32(globals.instance_count) + 3.0);");
+            // With the note shader's whole pixel rows (vertical, flat: all the benchmark draws).
+            "    let real_length = input.start_length.y;\n    let start = input.start_length.x;\n    var start_norm = clamp(start / safe_height, 0.0, 2.0);\n    var end_norm = clamp((start + real_length) / safe_height, 0.0, 2.0);\n    if (globals.row_mode != 0u) {\n        let s = start * 1e6 / globals.row_us;\n        let e = (start + real_length) * 1e6 / globals.row_us;\n        let first = ceil(s + globals.row_phase - 0.5) - globals.row_phase;\n        var last = max(ceil(e + globals.row_phase - 0.5) - globals.row_phase, first + 1.0);\n        if (globals.row_mode == 2u && e - s < 0.5) { last = first; }\n        start_norm = clamp(first / globals.win_height, 0.0, 2.0);\n        end_norm = clamp(last / globals.win_height, 0.0, 2.0);\n    }\n\n");
+        let fields = "    now_hi: u32,\n};";
+        assert!(source.contains(fields), "notes-reference.wgsl changed");
+        source = source.replace(fields, "    now_hi: u32,\n    time_shift: f32,\n    horizontal: u32,\n    playhead: f32,\n    brightness: f32,\n    depth_base: f32,\n    depth_scale: f32,\n    perspective_far: f32,\n    perspective_near: f32,\n    block_height: f32,\n    row_mode: u32,\n    row_phase: f32,\n    row_us: f32,\n};");
         source = source.replace("out.border_width = 1.0;", "out.border_width = f32(input.border_width);");
-        let reference = NotePipeline { stretch_pass: true, ..NotePipeline::with_shader(&device, format, &source, NoteInput::Reference) };
+        let reference = NotePipeline::with_shader(&device, format, &source, NoteInput::Reference);
         let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("bench.timestamps"), ty: wgpu::QueryType::Timestamp, count: 2,
         });
@@ -856,14 +1161,14 @@ impl RenderBenchmark {
         });
         let resolved = buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, "bench.resolved");
         let readback = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, "bench.readback");
-        Self { device, queue, pipeline, reference, color_texture, color, depth, queries, resolved, readback, width, height }
+        Self { row_mode: 1, device, queue, pipeline, reference, color_texture, color, depth, queries, resolved, readback, width, height }
     }
 
     /// CPU upload time and GPU vertex/fragment time (timestamp queries, excluding readback).
     pub fn frame(&mut self, instances: &Arc<InstanceRing>, keys: &[KeyPosition; 256], height_time: f32, now_us: u64) -> (Duration, Duration) {
         let t0 = Instant::now();
         self.pipeline.upload(&self.device, &self.queue, instances, keys,
-            NoteView::vertical(height_time, now_us, 1.0, 0).globals(self.width as f32, self.height as f32));
+            NoteView { row_mode: self.row_mode, ..NoteView::vertical(height_time, now_us, 1.0, 0) }.globals(self.width as f32, self.height as f32), [0.0; 2]);
         let upload = t0.elapsed();
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -987,7 +1292,7 @@ impl Offscreen {
         while self.layers.len() < layers.len() { let next = self.layers[0].sibling(&self.device); self.layers.push(next); }
         let [vx, vy, vw, vh] = viewport.map(|v| v as f32);
         for (pipeline, layer) in self.layers.iter_mut().zip(layers) {
-            pipeline.upload(&self.device, &self.queue, &layer.instances, keys, layer.view.globals(vw, vh));
+            pipeline.upload(&self.device, &self.queue, &layer.instances, keys, layer.view.globals(vw, vh), [vx, vy]);
         }
         let bg = background.map(|c| c as f64 / 255.0);
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -1046,6 +1351,42 @@ fn pollster_block_on<T>(future: impl std::future::Future<Output = T>) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn colour_grid_keeps_the_front_note_and_its_border_rows() {
+        // 900 rows of 1 ms each, the row grid aligned with now.
+        const NOW: u64 = 10_000_000;
+        let g = NoteView::vertical(0.9, NOW, 1.0, 0).globals(1920.0, 900.0);
+        let note = |key: u32, start_ms: u64, len: f32, color: u32| NoteInstance {
+            start_us: [(NOW + start_ms * 1000) as u32, 0], len, key_color: key | color << 8 };
+        let ring = InstanceRing::from_ordered([
+            note(60, 10, 0.005, 0xAA0000),        // rows 10..15, in front
+            note(60, 12, 0.010, 0x00BB00),        // rows 12..22, behind it
+            note(61 | 0x80, 0, 0.002, 0x0000CC),  // rows 0..2, a piece without a start border
+        ]);
+        let (mut texels, mut keys) = (Vec::new(), Vec::new());
+        assert!(paint_grid(&ring, &g, 900, &mut texels, &mut keys));
+        let cell = |key: usize, row: usize| texels[key * 900 + row];
+        // Alpha: from start (bits 0-1), to end (2-3), thin (4), a note (5).
+        assert_eq!(cell(60, 9), [0; 4]);
+        assert_eq!(cell(60, 10), [0xAA, 0, 0, 32 | 3 << 2]);
+        assert_eq!(cell(60, 12), [0xAA, 0, 0, 32 | 2 | 2 << 2]);
+        assert_eq!(cell(60, 14), [0xAA, 0, 0, 32 | 3]);
+        assert_eq!(cell(60, 15), [0, 0xBB, 0, 32 | 3 | 3 << 2]);
+        assert_eq!(cell(60, 20), [0, 0xBB, 0, 32 | 3 | 1 << 2]);
+        assert_eq!(cell(60, 21), [0, 0xBB, 0, 32 | 3]);
+        assert_eq!(cell(60, 22), [0; 4]);
+        assert_eq!(cell(61, 0), [0, 0, 0xCC, 32 | 16 | 3 | 1 << 2]);
+        assert_eq!(cell(61, 1), [0, 0, 0xCC, 32 | 16 | 3]);
+        assert_eq!(cell(61, 2), [0; 4]);
+        assert!(!paint_grid(&InstanceRing::default(), &g, 900, &mut texels, &mut keys));
+        // The piano layout's sharps overlap naturals; the grid gives each column one of each.
+        let mut positions = [KeyPosition::zeroed(); 256];
+        for (p, (l, r)) in crate::key_columns(true, 21, 108).into_iter().enumerate() { (positions[p].left, positions[p].right) = (l, r); }
+        let mut columns = Vec::new();
+        assert!(grid_columns(&positions, 1920, &mut columns));
+        assert!(columns.iter().any(|c| c[0] != 255 && c[1] != 255));
+    }
+
     #[test]
     fn instance_slots_survive_selection_changes_and_reuse_expired_space() {
         const B: u64 = 1 << EXPIRY_SHIFT; // expiry is reclaimed per bucket

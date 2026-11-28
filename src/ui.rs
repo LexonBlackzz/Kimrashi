@@ -511,6 +511,13 @@ impl AppState {
                         ui.end_row();
                         shown += 1;
                     }
+                    if show(Display, "Exact Piano From Above rows short notes half pixel rounding") {
+                        ui.label("Short notes");
+                        ui.checkbox(&mut c.pfa_exact_rows, "Exact Piano From Above rows")
+                            .on_hover_text("Notes snap to whole pixel rows either way, newest on top. On, a note under half a row is not drawn, exactly as in Piano From Above; off, every note keeps at least one row.");
+                        ui.end_row();
+                        shown += 1;
+                    }
                     if show(Display, "Stats overlay compact detailed notes count synth") {
                         ui.label("Stats overlay");
                         ui.horizontal(|ui| {
@@ -993,7 +1000,7 @@ pub(crate) fn draw_piano_roll(
         } else if in_parallax {
             let t0 = Instant::now();
             let layers = parallax.frame(song, now_us, duration_us, speed, parallax_far, time_px as u32, note_mode,
-                visible.collapse_overlaps, visible.max_instances, piano_layout);
+                visible.collapse_overlaps, visible.row_mode, visible.max_instances, piano_layout);
             times.build = t0.elapsed();
             (times.advance, times.decoded, times.profile) = Default::default(); // per-layer numbers aren't summed
             times.instances = layers.iter().map(|l| l.instances.len()).sum();
@@ -1013,6 +1020,8 @@ pub(crate) fn draw_piano_roll(
             let now_us = if persp.is_on() { now_us } else { crate::snap_to_row(now_us, speed, time_px as u32) };
             let window_end = window_end.min(now_us.saturating_add(future_us));
             let px_us = future_us as f32 / time_px;
+            let mode = visible.row_mode;
+            visible.set_snap((!persp.is_on()).then(|| crate::RowGrid::new(speed, time_px as u32, mode)), false);
             visible.advance(&song.data, now_us, window_end, px_us as u64);
             times.advance = visible.timing;
             times.decoded = visible.last_batch;
@@ -1033,7 +1042,7 @@ pub(crate) fn draw_piano_roll(
                         0,
                         instances.clone(),
                         gpu_key_positions,
-                        gpu::NoteView { horizontal: side.is_some(), perspective_far: persp.far, perspective_near: persp.near, block_height: persp.block, ..gpu::NoteView::vertical(speed, now_us, match side {
+                        gpu::NoteView { horizontal: side.is_some(), perspective_far: persp.far, perspective_near: persp.near, block_height: persp.block, row_mode: visible.row_mode, ..gpu::NoteView::vertical(speed, now_us, match side {
                             Some(KeyboardSide::Right) => 1.0, Some(KeyboardSide::Left) => -1.0, None if notes_upwards && !persp.is_on() => 1.0, None => -1.0,
                         }, note_mode) },
                     ));

@@ -647,6 +647,86 @@ struct KeyCompact {
     cursor: usize,
 }
 
+/// How flat views fit notes to pixel rows, as the note shader's `row_mode` does, for row queries:
+/// each end rounds to the nearest boundary of a row grid fixed in song time (a half toward the
+/// start of the song), a whole note keeps at least one row (mode 1) or, under half a row, none
+/// (mode 2). Mode 0 draws exact extents (perspective).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RowGrid { px: f64, mode: u32 }
+
+impl RowGrid {
+    const EXACT: Self = Self { px: 1.0, mode: 0 };
+
+    /// Microseconds per row of a view `height_time` seconds over `height_px` rows (the GPU's `row_us`).
+    pub(crate) fn new(height_time: f32, height_px: u32, mode: u32) -> Self {
+        Self { px: height_time.max(1e-6) as f64 * 1e6 / height_px.max(1) as f64, mode }
+    }
+
+    /// A decoded note rounded to its rows, before hiding covered notes cuts it into pieces (cutting
+    /// first would let a newer note's rounded row overlap an older note's exposed piece). Its start
+    /// moves into the first 0.4 of its row, in order of where it was, so the order of notes is kept;
+    /// its end moves to its row boundary. Both round back to the same rows in the shader. None: not
+    /// drawn (mode 2, under half a row).
+    fn snap(&self, note: &NoteSegment) -> Option<NoteSegment> {
+        let px = self.px;
+        let (s, e) = (note.start_us as f64 / px, rendered_end(note) as f64 / px);
+        if self.mode == 2 && e - s < 0.5 { return None; }
+        let first = (s - 0.5).ceil();
+        let last = (e - 0.5).ceil().max(first + 1.0);
+        let into = (s - (first - 0.5)).clamp(0.0, 1.0); // where in the row's span it started
+        Some(NoteSegment { start_us: ((first + 0.4 * into) * px).round() as u64, end_us: (last * px).round() as u64, ..*note })
+    }
+
+    /// A chunk boundary for `snap`ped decoding at or before `t` (and after `after`): just past half a
+    /// row before a boundary, so every note decoded before it snaps before it, and every note after it
+    /// snaps after everything before.
+    fn split(&self, t: u64, after: u64) -> u64 {
+        let px = self.px;
+        let at = |r: f64| ((r + 0.5) * px).ceil() as u64;
+        let mut r = (t as f64 / px - 0.5).floor();
+        while r > 0.0 && at(r) > t { r -= 1.0; }
+        while at(r) <= after { r += 1.0; }
+        at(r)
+    }
+
+    /// Microseconds a drawn row edge may sit from where `extent` computes it: f32 on the GPU.
+    fn slack(&self) -> f64 { 2.0 + self.px * 2e-3 }
+
+    /// How far a drawn extent reaches: before a note's start, after its end, after its start.
+    fn reach(&self) -> (u64, u64, u64) {
+        if self.mode == 0 { return (0, 0, 0); }
+        let edge = (self.px * 0.5 + self.slack() + 2.0).ceil() as u64;
+        (edge, edge, (self.px * 1.5 + self.slack() + 2.0).ceil() as u64)
+    }
+
+    /// The note's drawn extent in song microseconds: the widest it may be, then what it surely covers.
+    fn extent(&self, note: &NoteSegment) -> [[u64; 2]; 2] {
+        let end = rendered_end(note);
+        if self.mode == 0 { return [[note.start_us, end]; 2]; }
+        // Pieces overlap the newer note that cut or exposed them by 2 us (see the note shader).
+        let cut_start = note.channel & NO_START_BORDER != 0;
+        let cut_end = note.channel & NO_END_BORDER != 0;
+        let s = note.start_us as f64 - if cut_start { 2.0 } else { 0.0 };
+        let e = end as f64 + if cut_end { 2.0 } else { 0.0 };
+        let whole = !cut_start && !cut_end;
+        let px = self.px;
+        let row = |t: f64| ((t / px - 0.5).ceil() * px).max(0.0);
+        let at = |d: f64| {
+            let first = row(s + d);
+            let last = row(e + d).max(first);
+            (first, if whole { last.max(first + px) } else { last })
+        };
+        let slack = self.slack();
+        let (wide_first, sure_last) = (at(-slack).0, at(-slack).1);
+        let (sure_first, wide_last) = at(slack);
+        let empty = [s as u64, s as u64];
+        let len = (e - s) / px;
+        let wide = if whole && self.mode == 2 && len < 0.5 - 1e-3 { empty } else { [wide_first.floor() as u64, wide_last.ceil() as u64] };
+        let sure = if whole && self.mode == 2 && len < 0.5 + 1e-3 { empty } else { [sure_first.ceil() as u64, sure_last.floor() as u64] };
+        [wide, sure]
+    }
+}
+
 /// A small max-end tree over runs of notes on one key. It finds the latest note
 /// covering a row without walking the whole window, including past long notes.
 #[derive(Default)]
@@ -776,62 +856,65 @@ impl KeyNotes {
         None
     }
 
-    /// `min_len`: the shader draws every note at least this long (one pixel, flat views; 0 = none).
-    fn query_row(&self, window: &NoteWindow, now: u64, window_end: u64, time: u64, guard: u64, min_len: u64, row: &mut RowNotes) {
+    /// The latest notes that can show at sample `time` (and `guard` around it), as `grid` draws them,
+    /// and the span of sample times over which that answer holds.
+    fn query_row(&self, window: &NoteWindow, now: u64, window_end: u64, time: u64, guard: u64, grid: RowGrid, row: &mut RowNotes) {
         let lo = time.saturating_sub(guard);
         let hi = time.saturating_add(guard);
-        let mut before = self.starts.partition_point(|&start| start <= hi);
-        row.lo = if before > 0 { self.starts[before - 1].saturating_sub(guard) } else { 0 };
+        // A drawn extent starts up to `early` before the note and ends up to `late` after it, or
+        // `short` after its start (a whole note's one row); see `RowGrid::extent`.
+        let (early, late, short_reach) = grid.reach();
+        let mut before = self.starts.partition_point(|&start| start <= hi.saturating_add(early));
+        row.lo = if before > 0 { self.starts[before - 1].saturating_sub(guard + early) } else { 0 };
         row.hi = window_end.saturating_sub(guard);
-        if before < self.starts.len() { row.hi = row.hi.min(self.starts[before].saturating_sub(guard)); }
+        if before < self.starts.len() { row.hi = row.hi.min(self.starts[before].saturating_sub(guard + early)); }
         row.expiry = u64::MAX;
         row.first = usize::MAX;
         row.second = usize::MAX;
         row.rest.clear();
         let mut missed = 0;
-        // Notes starting within `min_len` of `lo` reach it at their minimum length, however short
-        // they really are; visit all of them, then only notes whose real end reaches it.
+        let mut missed_short = 0;
+        // Notes starting within `short_reach` of `lo` may reach it however short they are; visit all
+        // of them, then only notes whose end reaches it.
         let mut short = before;
-        if min_len > 0 {
-            while short > 0 && self.starts[short - 1].saturating_add(min_len) >= lo { short -= 1; }
-            if short > 0 { missed = self.starts[short - 1] + min_len; }
+        if short_reach > 0 {
+            while short > 0 && self.starts[short - 1].saturating_add(short_reach) >= lo { short -= 1; }
+            if short > 0 { missed_short = self.starts[short - 1] + short_reach; }
         }
         loop {
             let p = if before > short { before - 1 } else {
-                match self.covering_cert(before, lo, &mut missed) { Some(p) => p, None => break }
+                match self.covering_cert(before, lo.saturating_sub(late), &mut missed) { Some(p) => p, None => break }
             };
             let i = self.indices[p];
             let Some(note) = window.get(i) else { before = p; continue; };
-            // The stretch to `min_len` is drawn behind every real extent (see the note shader): only
-            // a real extent that covers the whole band hides what is older.
-            let end = rendered_end(note);
-            let stretched = end.max(note.start_us.saturating_add(min_len));
-            // The row's answer changes when this note's real extent ends, or its stretch when that
-            // is all that reaches the row.
-            row.hi = row.hi.min(if end >= lo { end } else { stretched }.saturating_add(guard).saturating_add(1));
+            let [widest, sure] = grid.extent(note);
+            if widest[0] > hi || widest[1] <= lo || widest[0] >= widest[1] {
+                // Can't show here (rounded to other rows), until the band reaches it.
+                if widest[0] < widest[1] {
+                    if widest[0] > hi { row.hi = row.hi.min(widest[0].saturating_sub(guard)); }
+                    else { row.lo = row.lo.max(widest[1].saturating_add(guard)); }
+                }
+                before = p;
+                continue;
+            }
+            // Past the note's end the answer may change (older notes show again).
+            row.hi = row.hi.min(widest[1].saturating_add(guard).saturating_add(1));
             if note.start_us < window_end && note.end_us + NOTE_HOLD_MICROS > now {
                 row.push(i);
                 row.expiry = row.expiry.min(note.end_us + NOTE_HOLD_MICROS);
-                if note.start_us <= lo && end >= hi {
-                    row.lo = row.lo.max(note.start_us.saturating_add(guard));
-                    row.hi = row.hi.min(end.saturating_sub(guard).saturating_add(1));
+                if sure[0] <= lo && sure[1] >= hi {
+                    // Covers the whole band: everything older is hidden here.
+                    row.lo = row.lo.max(sure[0].saturating_add(guard));
+                    row.hi = row.hi.min(sure[1].saturating_sub(guard).saturating_add(1));
                     break;
                 }
-                if before > short && end < lo && stretched >= hi {
-                    // Only its stretch covers the band: older stretches lie behind it, so look
-                    // on only for real extents, which are drawn in front of every stretch.
-                    row.lo = row.lo.max(end.saturating_add(guard));
-                    row.hi = row.hi.min(stretched.saturating_sub(guard).saturating_add(1));
-                    short = p;
-                }
-                if note.start_us > lo { row.hi = row.hi.min(note.start_us.saturating_add(guard)); }
-                for end in [end, stretched] {
-                    if end < hi { row.lo = row.lo.max(end.saturating_sub(guard).saturating_add(1)); }
-                }
+                if sure[0] > lo { row.hi = row.hi.min(sure[0].saturating_add(guard)); }
+                if sure[1] < hi { row.lo = row.lo.max(sure[1].saturating_sub(guard).saturating_add(1)); }
             }
             before = p;
         }
-        if missed > 0 { row.lo = row.lo.max(missed.saturating_add(guard).saturating_add(1)); }
+        if missed > 0 { row.lo = row.lo.max(missed.saturating_add(late).saturating_add(guard).saturating_add(1)); }
+        if missed_short > 0 { row.lo = row.lo.max(missed_short.saturating_add(guard).saturating_add(1)); }
     }
 
     fn covering(&self, mut before: usize, time: u64) -> Option<usize> {
@@ -958,7 +1041,7 @@ fn render_tracks(song: &SongData) -> Vec<bool> {
 /// hide a member (a parallax step draws apart from the others).
 fn render_tracks_in(song: &SongData, members: &[bool]) -> Vec<bool> {
     let mut latest = HashMap::new();
-    for (i, refs) in song.midi.tracks.iter().enumerate() { if members[i] { latest.insert(refs.as_slice(), i); } }
+    for (i, refs) in song.midi.tracks.iter().enumerate() { if members[i] { latest.insert(&refs[..], i); } }
     let mut enabled = vec![false; song.midi.tracks.len()];
     for &i in latest.values() { enabled[i] = true; }
     // Identical packed tracks have identical spans on every key. The last track
@@ -1238,7 +1321,8 @@ impl Drop for DecodeWorker {
 }
 
 impl DecodeWorker {
-    fn new(song: Arc<SongData>, mut readers: Vec<TrackReader>, through: u64, generation: u64, mut flatten: Option<Vec<FlattenKey>>, prepared: Vec<NoteSegment>, enabled: Vec<bool>) -> Self {
+    /// `flatten`: hide covered notes, after rounding them to rows (see `RowGrid::snap`).
+    fn new(song: Arc<SongData>, mut readers: Vec<TrackReader>, through: u64, generation: u64, mut flatten: Option<(Vec<FlattenKey>, Option<RowGrid>)>, prepared: Vec<NoteSegment>, enabled: Vec<bool>) -> Self {
         let now = Arc::new(AtomicU64::new(0));
         let target = Arc::new(AtomicU64::new(through));
         let stop = Arc::new(AtomicBool::new(false));
@@ -1275,6 +1359,7 @@ impl DecodeWorker {
                 let mut reach = through.saturating_add(WORKER_CHUNK_US);
                 if reach < now { reach = now.min(through.saturating_add(CATCH_UP_US)); }
                 let reach = reach.min(worker_target.load(Ordering::Acquire));
+                let reach = match &flatten { Some((_, Some(g))) if reach > through => g.split(reach, through), _ => reach };
                 if reach <= through || worker_queued.load(Ordering::Acquire) > MAX_QUEUED_NOTES {
                     // `advance` unparks the worker every frame, so idle workers (64 in parallax) can sleep long.
                     std::thread::park_timeout(Duration::from_millis(50));
@@ -1282,8 +1367,11 @@ impl DecodeWorker {
                 }
                 let decoded = decode_pool.install(|| {
                     match &mut flatten {
-                        Some(keys) => {
-                            let (buckets, scanned) = decode_keys(&worker_song, &mut readers, now, reach, Some(&enabled));
+                        Some((keys, snap)) => {
+                            let (mut buckets, scanned) = decode_keys(&worker_song, &mut readers, now, reach, Some(&enabled));
+                            if let Some(g) = snap {
+                                for bucket in &mut buckets { *bucket = bucket.iter().filter_map(|n| g.snap(n)).collect(); }
+                            }
                             flatten_buckets(keys, buckets, scanned, reach, now)
                         }
                         None => decode_tracks(&worker_song, &mut readers, now, reach, Some(&enabled)),
@@ -1347,6 +1435,12 @@ impl std::ops::IndexMut<usize> for SlotStore {
 struct VisibleNotes {
     time_us: u64,
     collapse_overlaps: bool,
+    /// The note shader's `row_mode` for flat views (see `RowGrid`).
+    row_mode: u32,
+    /// Notes are rounded to these rows before hiding covered notes cuts them (`RowGrid::snap`); and a
+    /// new grid waiting to settle (dragging the note speed would otherwise decode again every frame).
+    snap: Option<RowGrid>,
+    snap_pending: Option<(Option<RowGrid>, Instant)>,
     max_instances: usize,
     note_indices: HashMap<NoteId, usize>,
     worker: Option<DecodeWorker>,
@@ -1393,7 +1487,7 @@ struct VisibleNotes {
 impl Default for VisibleNotes {
     fn default() -> Self {
         Self {
-            time_us: 0, collapse_overlaps: true, max_instances: 1_048_576, note_indices: HashMap::new(), worker: None, generation: 0, through: 0, window: NoteWindow::default(), last_batch: 0,
+            time_us: 0, collapse_overlaps: true, row_mode: 1, snap: None, snap_pending: None, max_instances: 1_048_576, note_indices: HashMap::new(), worker: None, generation: 0, through: 0, window: NoteWindow::default(), last_batch: 0,
             last_scanned: 0, alive: 0, frames_since_sweep: 0,
             keys: std::array::from_fn(|_| KeyNotes::default()), indexed: 0, compact_from: 0, max_len_us: 0, total_len_us: 0,
             selected: Vec::new(), selection: Vec::new(), selected_bits: Vec::new(), selected_summary: Vec::new(),
@@ -1438,21 +1532,36 @@ impl VisibleNotes {
 
     fn set_collapse(&mut self, enabled: bool) {
         if self.collapse_overlaps != enabled {
-            *self = Self { collapse_overlaps: enabled, max_instances: self.max_instances, generation: self.generation.wrapping_add(1),
+            *self = Self { collapse_overlaps: enabled, row_mode: self.row_mode, snap: self.snap, max_instances: self.max_instances, generation: self.generation.wrapping_add(1),
                 tracks: self.tracks.clone(), ..Default::default() };
+        }
+    }
+
+    /// Rows to round notes to before hiding covered notes (None: exact extents, or not hiding).
+    /// A change waits until it has held for a moment unless `now`, then decodes the window again.
+    pub(crate) fn set_snap(&mut self, grid: Option<RowGrid>, now: bool) {
+        let grid = grid.filter(|g| self.collapse_overlaps && g.mode != 0);
+        if grid == self.snap { self.snap_pending = None; return; }
+        let settled = match self.snap_pending {
+            Some((pending, since)) if pending == grid => since.elapsed() >= Duration::from_millis(300),
+            _ => { self.snap_pending = Some((grid, Instant::now())); false }
+        };
+        if now || settled || self.window.len() == 0 {
+            *self = Self { collapse_overlaps: self.collapse_overlaps, row_mode: self.row_mode, snap: grid, max_instances: self.max_instances,
+                generation: self.generation.wrapping_add(1), tracks: self.tracks.clone(), ..Default::default() };
         }
     }
 
     fn set_max_instances(&mut self, max: usize) {
         if self.max_instances != max {
-            *self = Self { max_instances: max, collapse_overlaps: self.collapse_overlaps,
+            *self = Self { max_instances: max, collapse_overlaps: self.collapse_overlaps, row_mode: self.row_mode, snap: self.snap,
                 generation: self.generation.wrapping_add(1), tracks: self.tracks.clone(), ..Default::default() };
         }
     }
 
     fn set_tracks(&mut self, tracks: Option<Arc<[bool]>>) {
         if self.tracks != tracks {
-            *self = Self { max_instances: self.max_instances, collapse_overlaps: self.collapse_overlaps,
+            *self = Self { max_instances: self.max_instances, collapse_overlaps: self.collapse_overlaps, row_mode: self.row_mode, snap: self.snap,
                 generation: self.generation.wrapping_add(1), tracks, ..Default::default() };
         }
     }
@@ -1467,7 +1576,7 @@ impl VisibleNotes {
             || self.worker.as_ref().is_some_and(|w| !Arc::ptr_eq(&w.song, song));
         if reset {
             let generation = self.generation.wrapping_add(1);
-            *self = Self { generation, collapse_overlaps: self.collapse_overlaps,
+            *self = Self { generation, collapse_overlaps: self.collapse_overlaps, row_mode: self.row_mode, snap: self.snap,
                 max_instances: self.max_instances, tracks: self.tracks.clone(), ..Default::default() };
         }
         self.time_us = now_us;
@@ -1483,8 +1592,11 @@ impl VisibleNotes {
             let mut readers = resume.as_ref().map_or_else(|| vec![TrackReader::default(); song.midi.tracks.len()], |r| r.readers.to_vec());
             let enabled = self.tracks.as_deref().map_or_else(|| render_tracks(song), <[bool]>::to_vec);
             let mut flatten = self.collapse_overlaps.then(|| (0..128).map(|_| FlattenKey::default()).collect::<Vec<_>>());
+            let snap = self.snap.filter(|_| flatten.is_some());
             let reach = window_end.saturating_add(SYNC_AHEAD_US);
+            let reach = snap.map_or(reach, |g| g.split(reach, 0));
             let mut decoded = decode_tracks_from(song, &mut readers, now_us, reach, Some(&enabled), resume.as_ref());
+            if let Some(g) = snap { decoded.notes = decoded.notes.iter().filter_map(|n| g.snap(n)).collect(); }
             if let Some(keys) = &mut flatten { decoded = flatten_chunk(keys, decoded, reach, now_us); }
             let cutoff = song.tempo.tick_to_time_approx(song.tempo.time_to_tick(window_end), &mut 0);
             let first_future = decoded.notes.partition_point(|n| n.start_us < cutoff);
@@ -1513,7 +1625,7 @@ impl VisibleNotes {
             }
             self.window.extend(decoded.notes);
             self.through = window_end;
-            self.worker = Some(DecodeWorker::new(song.clone(), readers, reach, self.generation, flatten, prepared, enabled));
+            self.worker = Some(DecodeWorker::new(song.clone(), readers, reach, self.generation, flatten.map(|keys| (keys, snap)), prepared, enabled));
         }
         let mut worker = self.worker.take().unwrap();
         worker.now.store(now_us, Ordering::Release);
@@ -1767,20 +1879,19 @@ impl VisibleNotes {
         let guard = (2 + (((height_time as f64 * 1e6) as u64).saturating_add(self.max_len_us) >> 21)
             + (px_us / 256.0).ceil() as u64).next_multiple_of(16);
         let height = height_px.max(1) as usize;
-        // The shader's one-pixel minimum note length (flat views only, as there).
-        let min_len = if p.is_on() { 0 } else { px_us.ceil() as u64 };
+        let grid = if p.is_on() { RowGrid::EXACT } else { RowGrid { px: px_us, mode: self.row_mode } };
         // Keys are independent: each queries its own rows and sets bits atomically.
         let window = &self.window;
         let counts: Vec<[usize; 2]> = self.keys.par_iter_mut().map(|key| {
             let mut counts = [0usize; 2];
             if key.indices.is_empty() { return counts; }
             let last = *key.indices.last().unwrap();
-            if window.get(last).is_some_and(|n| n.start_us <= now_us && n.end_us >= window_end.saturating_add(guard)) {
+            if window.get(last).is_some_and(|n| { let sure = grid.extent(n)[1]; sure[0] <= now_us && sure[1] >= window_end.saturating_add(guard) }) {
                 mark(&bits, &summary, last);
                 key.rows.clear();
                 return counts; // top note covers the whole viewport, including its borders
             }
-            let view = (height_time.to_bits(), guard, (p.far.to_bits() as u64) << 32 | p.near.to_bits() as u64);
+            let view = (height_time.to_bits() | grid.mode << 30, guard, (p.far.to_bits() as u64) << 32 | p.near.to_bits() as u64);
             let mut rows = std::mem::take(&mut key.rows);
             // Uneven perspective rows can't be shifted by whole rows as time passes: rebuilt each frame.
             if rows.len() != height || key.row_view != view || now_us < key.row_time || p.is_on() {
@@ -1804,7 +1915,7 @@ impl VisibleNotes {
                 if cached.lo <= time && time < cached.hi && now_us < cached.expiry {
                     counts[0] += 1;
                 } else {
-                    key.query_row(window, now_us, window_end, time, guard, min_len, cached);
+                    key.query_row(window, now_us, window_end, time, guard, grid, cached);
                     counts[1] += 1;
                 }
                 if cached.first != usize::MAX { mark(&bits, &summary, cached.first); }
@@ -2207,6 +2318,7 @@ impl eframe::App for AppState {
             self.applied_look = Some(look);
         }
         self.visible.set_collapse(self.cfg.collapse_overlaps);
+        self.visible.row_mode = self.cfg.row_mode();
         self.visible.set_max_instances(self.cfg.max_instances);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -2535,6 +2647,9 @@ fn build_note_instances(
     // frame would otherwise light it only when one happens to span a frame's instant.
     let since = visible.lit_since(now_us);
     visible.keys_lit_us = now_us;
+    // Flat views draw notes on whole rows: one reaches the keyboard line once its rounded start does,
+    // up to half a row before its own (see `RowGrid`).
+    let lit_us = if perspective.is_on() { now_us } else { now_us + (height_time as f64 * 5e5 / height_px.max(1) as f64) as u64 };
     let dense = visible.dense(height_time, height_px);
     let style = (piano_layout, dense);
     if !dense {
@@ -2553,7 +2668,7 @@ fn build_note_instances(
             for i in indices {
                 let note = visible.window[i];
                 let color = song.color_for(&note);
-                if note.start_us <= now_us && (note.end_us > now_us || note.start_us > since) && !active_keys[note.pitch as usize] {
+                if note.start_us <= lit_us && (note.end_us > lit_us || note.start_us > since) && !active_keys[note.pitch as usize] {
                     active_keys[note.pitch as usize] = true;
                     active_colors[note.pitch as usize] = color;
                 }
@@ -2566,7 +2681,7 @@ fn build_note_instances(
             visible.instance_expiry = expiry;
         } else {
             for note in visible.window.iter().rev() {
-                if note.start_us <= now_us && (note.end_us > now_us || note.start_us > since) && !active_keys[note.pitch as usize] {
+                if note.start_us <= lit_us && (note.end_us > lit_us || note.start_us > since) && !active_keys[note.pitch as usize] {
                     active_keys[note.pitch as usize] = true;
                     active_colors[note.pitch as usize] = song.color_for(note);
                 }
@@ -2584,7 +2699,7 @@ fn build_note_instances(
     // Keyboard state includes sounding notes too short to cover a raster sample.
     let t0 = Instant::now();
     for (pitch, key) in visible.keys.iter().enumerate() {
-        let mut before = key.starts.partition_point(|&start| start <= now_us);
+        let mut before = key.starts.partition_point(|&start| start <= lit_us);
         // The newest note started since the last frame, however short.
         if before > 0 && key.starts[before - 1] > since {
             if let Some(note) = visible.window.get(key.indices[before - 1]) {
@@ -2593,9 +2708,9 @@ fn build_note_instances(
                 continue;
             }
         }
-        while let Some(p) = key.covering(before, now_us) {
+        while let Some(p) = key.covering(before, lit_us) {
             let Some(note) = visible.window.get(key.indices[p]) else { before = p; continue; };
-            if note.end_us > now_us {
+            if note.end_us > lit_us {
                 active_keys[pitch] = true;
                 active_colors[pitch] = song.color_for(note);
                 break;
@@ -2693,6 +2808,26 @@ mod tests {
     }
 
     #[test]
+    fn row_snapping_keeps_order_rows_and_chunks() {
+        let g = RowGrid { px: 777.777_777_8, mode: 1 };
+        let n = |start_us, end_us| NoteSegment { source: 0, start_us, end_us, track: 0, channel: 0, pitch: 60 };
+        let row = |t: u64| (t as f64 / g.px - 0.5).ceil();
+        let mut last = 0;
+        for s in (1_000_000..1_010_000).step_by(37) {
+            let m = g.snap(&n(s, s + 50)).unwrap();
+            assert!(m.start_us >= last, "order kept");
+            last = m.start_us;
+            assert_eq!(row(m.start_us), row(s), "rounds back to its row");
+            assert_eq!(row(m.end_us), row(s) + 1.0, "a whole note keeps one row");
+        }
+        // Everything decoded before a chunk split snaps before it, everything after it after.
+        let h = g.split(1_005_000, 1_000_000);
+        assert!(h <= 1_005_000 && h > 1_000_000);
+        assert!(g.snap(&n(h - 1, h)).unwrap().start_us < h && g.snap(&n(h, h + 1)).unwrap().start_us > h);
+        assert!(RowGrid { mode: 2, ..g }.snap(&n(0, 300)).is_none(), "exact: under half a row is not drawn");
+    }
+
+    #[test]
     fn exact_culling_only_drops_what_is_hidden() {
         let n = |start_us, end_us| NoteSegment { source: 0, start_us, end_us, track: 0, channel: 0, pitch: 60 };
         let mut prev = n(100, 500);
@@ -2769,20 +2904,25 @@ mod tests {
             !piano || is_black_key(n.pitch) == (pass == 1)
         })) {
             if note.start_us >= now + (speed as f64 * 1e6) as u64 || note.end_us + NOTE_HOLD_MICROS <= now { continue; }
-            let start = (note.start_us as i64 - now as i64) as f32 / 1e6;
-            let len = ((note.end_us - note.start_us) as f32 / 1e6).max(0.000_1);
-            let clip = |time: f32| (1.0 - (time / speed).clamp(0.0, 2.0) * 2.0).clamp(-1.0, 1.0);
-            let c0 = clip(start);
-            let c1 = clip(start + len);
-            let y0 = (1.0 - c0) * 0.5 * height as f32;
-            let y1 = (1.0 - c1) * 0.5 * height as f32;
+            // Whole rows of a grid fixed in song time (see the note shader's `row_mode` 1).
+            let px = speed as f64 * 1e6 / height as f64;
+            let phase = (now as f64 / px).rem_euclid(1.0);
+            let (cut_start, cut_end) = (note.channel & NO_START_BORDER != 0, note.channel & NO_END_BORDER != 0);
+            let s = (note.start_us as f64 - now as f64 - if cut_start { 2.0 } else { 0.0 }) / px;
+            let e = (rendered_end(note) as f64 - now as f64 + if cut_end { 2.0 } else { 0.0 }) / px;
+            let first = (s + phase - 0.5).ceil() - phase;
+            let mut last = ((e + phase - 0.5).ceil() - phase).max(first);
+            if !cut_start && !cut_end { last = last.max(first + 1.0); }
+            let rows = |r: f64| r.clamp(0.0, 2.0 * height as f64).min(height as f64) as f32;
+            let (y0, y1) = (rows(first), rows(last));
+            let (c0, c1) = (1.0 - 2.0 * y0 / height as f32, 1.0 - 2.0 * y1 / height as f32);
             let (left, right) = columns[note.pitch as usize];
             let x0 = left * width as f32;
             let x1 = right * width as f32;
             let color = song.color_for(note);
             for y in 0..height as usize {
                 let cy = y as f32 + 0.5;
-                if cy < (y0 * 256.0).round() / 256.0 || cy >= (y1 * 256.0).round() / 256.0 { continue; }
+                if cy < y0 || cy >= y1 { continue; }
                 let v = (cy - y0) / (y1 - y0);
                 for x in 0..width {
                     let cx = x as f32 + 0.5;

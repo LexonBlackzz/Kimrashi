@@ -266,6 +266,7 @@ pub fn run(cfg: &Settings, mut on_frame: impl FnMut(&Report) -> bool) -> Result<
     let (mut confetti, confetti_look) = (crate::confetti::Confetti::default(), look.confetti_look());
     let mut visible = VisibleNotes::default();
     visible.set_collapse(look.collapse_overlaps);
+    visible.row_mode = look.row_mode();
     visible.set_max_instances(look.max_instances);
     let mut instances = Arc::new(gpu::InstanceRing::default());
     let total = (total_s * cfg.fps as f64).ceil() as u64;
@@ -288,15 +289,16 @@ pub fn run(cfg: &Settings, mut on_frame: impl FnMut(&Report) -> bool) -> Result<
             ([false; 128], [egui::Color32::TRANSPARENT; 128])
         } else if parallax {
             let mut draws = layers.frame(&visual, now_us, duration_us, speed, look.parallax_far, time_px, look.note_mode(),
-                look.collapse_overlaps, look.max_instances, piano);
+                look.collapse_overlaps, look.row_mode(), look.max_instances, piano);
             for d in &mut draws { d.view.time_shift += deficit; }
             gpu.render(&draws, &keys, note_rect, [20, 20, 24], &mut frame);
             ([false; 128], [egui::Color32::TRANSPARENT; 128])
         } else {
+            visible.set_snap((!persp.is_on()).then(|| crate::RowGrid::new(speed, time_px, look.row_mode())), true);
             visible.advance(&visual.data, now_us, window_end, future_us / time_px as u64);
             let lit = crate::build_note_instances(&visual, &mut visible, now_us, window_end, speed, time_px, piano, persp, &mut instances);
             let sign = match (horizontal, side) { (true, KeyboardSide::Right) => 1.0, (true, _) => -1.0, _ if look.notes_rise && !persp.is_on() => 1.0, _ => -1.0 };
-            let view = gpu::NoteView { time_shift: deficit, horizontal, perspective_far: persp.far, perspective_near: persp.near, block_height: persp.block, ..gpu::NoteView::vertical(speed, now_us, sign, look.note_mode()) };
+            let view = gpu::NoteView { time_shift: deficit, horizontal, perspective_far: persp.far, perspective_near: persp.near, block_height: persp.block, row_mode: look.row_mode(), ..gpu::NoteView::vertical(speed, now_us, sign, look.note_mode()) };
             gpu.render(&[gpu::LayerDraw { instances: instances.clone(), view }], &keys, note_rect, [20, 20, 24], &mut frame);
             lit
         };

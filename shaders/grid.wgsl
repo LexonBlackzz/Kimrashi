@@ -1,0 +1,75 @@
+// Kimrashi - flat views drawn from a colour grid (see `GridState` in gpu.rs). Appended to the note
+// shader's key positions and globals. Shades each pixel exactly as notes.wgsl shades the note in
+// front there.
+
+struct GridInfo {
+    /// The viewport's top-left in framebuffer pixels.
+    origin: vec2<f32>,
+    _pad: vec2<f32>,
+};
+@group(0) @binding(2)
+var<uniform> info: GridInfo;
+/// Rows along time across, keys down: RGB the note's colour, alpha its row flags.
+@group(0) @binding(3)
+var cells: texture_2d<u32>;
+/// Per pixel column across the keys: the natural (r) and sharp (g) there, 255 = none.
+@group(0) @binding(4)
+var columns: texture_2d<u32>;
+
+@vertex
+fn vs_grid(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    // One triangle covering the viewport, at the middle of this layer's depth range.
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(uv * 2.0 - 1.0, globals.depth_base + globals.depth_scale * 0.5, 1.0);
+}
+
+@fragment
+fn fs_grid(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = position.xy - info.origin;
+    let horizontal = globals.horizontal != 0u;
+    let time_px = select(globals.win_height, globals.win_width, horizontal);
+    let key_px = select(globals.win_width, globals.win_height, horizontal);
+    let rising = globals.direction_sign > 0.0;
+    // Pixel centres along time from now, and along the keys from the lowest.
+    var t: f32;
+    var c: f32;
+    if (horizontal) {
+        t = select(p.x, time_px - p.x, rising);
+        c = key_px - p.y;
+    } else {
+        t = select(time_px - p.y, p.y, rising);
+        c = p.x;
+    }
+    let row = i32(floor(t));
+    let keys = textureLoad(columns, vec2<i32>(i32(floor(c)), 0), 0);
+    var key = keys.g;
+    var cell = vec4<u32>(0u);
+    if (key != 255u) { cell = textureLoad(cells, vec2<i32>(row, i32(key)), 0); }
+    if ((cell.a & 32u) == 0u) {
+        key = keys.r;
+        if (key == 255u) { discard; }
+        cell = textureLoad(cells, vec2<i32>(row, i32(key)), 0);
+        if ((cell.a & 32u) == 0u) { discard; }
+    }
+    let kp = key_positions[key];
+    let width = (kp.right - kp.left) * key_px;
+    let ux = (c - kp.left * key_px) / width;
+    let from_start = f32(cell.a & 3u);
+    let to_end = f32((cell.a >> 2u) & 3u);
+    let thin = (cell.a & 16u) != 0u;
+    let base = vec3<f32>(cell.rgb) / 255.0;
+    var color = base;
+    if (globals.flat_mode == 0u) {
+        let srgb = base * base;
+        let margin = 1.0 / max(width, 1.0);
+        let border = ux < margin || ux > 1.0 - margin || from_start < 1.0 || to_end < 1.0;
+        color = select(srgb, srgb * 0.4, border || thin);
+    }
+    if (globals.flat_mode == 2u) {
+        let d = clamp(round(width * 0.075), 1.0, 3.0);
+        let x = ux * width;
+        let border = x < d || x > width - d || from_start < d || to_end < d;
+        color = select(base * mix(1.0, 0.6, ux), base * 0.2, border || thin);
+    }
+    return vec4<f32>(color * globals.brightness, 1.0);
+}

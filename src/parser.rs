@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{Error as IoError, Read};
+use std::collections::HashMap;
 use std::path::Path;
 
 use rayon::prelude::*;
@@ -93,7 +94,7 @@ pub struct Progress {
     /// Uncompressed MIDI bytes parsed so far (repeated tracks included).
     pub midi_bytes: std::sync::atomic::AtomicU64,
     pub notes: std::sync::atomic::AtomicU64,
-    /// The archive layers unwrapped so far, e.g. "7z › xz".
+    /// The archive layers unwrapped so far, e.g. "7z â€º xz".
     pub layers: std::sync::Mutex<String>,
     /// Bytes of an xz layer scanned for repeats so far (see `archive`), and, once a track
     /// has been seen, how many such bytes one track takes (so a total can be guessed).
@@ -368,8 +369,9 @@ impl TrackReader {
 #[derive(Debug)]
 pub struct MidiFile {
     pub division: u16,
-    /// Each track's chunk ids, in order (see format above and `track`).
-    pub tracks: Vec<Vec<u32>>,
+    /// Each track's chunk ids, in order (see format above and `track`). Identical tracks share
+    /// one list: merged black MIDIs are mostly copies, and the lists were most of the memory.
+    pub tracks: Vec<std::sync::Arc<[u32]>>,
     /// For each packed track, the track of the file it came from (a big track may have
     /// been split by channel, see `pack_track_split`).
     pub track_origin: Vec<u32>,
@@ -399,7 +401,7 @@ pub struct MidiFile {
     pub file_bytes: u64,
     /// Time spent parsing and packing the tracks.
     pub parse_time: std::time::Duration,
-    /// When loaded from an archive: its format(s), outermost first ("7z › xz"), and
+    /// When loaded from an archive: its format(s), outermost first ("7z â€º xz"), and
     /// size on disk.
     pub source: Option<(String, u64)>,
     /// How notes packed (see `PackStats`).
@@ -441,7 +443,8 @@ impl PackStats {
 impl MidiFile {
     /// Memory used by the packed song: chunk bytes, chunk table and track chunk lists.
     pub fn packed_bytes(&self) -> u64 {
-        let refs: usize = self.tracks.iter().map(|t| t.len()).sum();
+        let mut lists = std::collections::HashSet::new();
+        let refs: usize = self.tracks.iter().filter(|t| lists.insert(t.as_ptr())).map(|t| t.len()).sum();
         (self.store.len() + self.chunks.len() * std::mem::size_of::<Chunk>() + refs * 4) as u64
     }
 
@@ -574,31 +577,55 @@ impl MidiFile {
         let mut repeats: Vec<(usize, u64)> = Vec::new();
         let dedup = Dedup::new();
         let budget = ByteBudget::new();
-        let (tx, rx) = crossbeam_channel::bounded::<(usize, Vec<u8>)>(rayon::current_num_threads() * 2);
+        // (track, its bytes, whether the reading thread already found it is no copy)
+        let (tx, rx) = crossbeam_channel::bounded::<(usize, Vec<u8>, bool)>(rayon::current_num_threads() * 2);
+        // Track buffers handed back for reuse: allocating each anew page-faulted every byte in.
+        // (Only new tracks need one, so a few will do; each kept one is memory held.)
+        let (free_tx, free_rx) = crossbeam_channel::bounded::<Vec<u8>>(4);
+        // Merged black MIDIs repeat whole tracks, not always in a row (one 17-billion-note file is
+        // 98% copies of 1,390 tracks): a track whose bytes were seen is packed once, then copied.
+        let seen = std::sync::Mutex::new(HashMap::<(u64, u64, usize), (usize, u64)>::new());
         let (read_result, packed) = std::thread::scope(|s| {
-            let (dedup, budget) = (&dedup, &budget);
-            let packer = s.spawn(move || -> Result<Vec<(usize, PackedTrack)>, ParseError> {
+            let (dedup, budget, seen) = (&dedup, &budget, &seen);
+            let packer = s.spawn(move || -> Result<Vec<(usize, Packed)>, ParseError> {
                 let packed = rx
                     .into_iter()
                     .par_bridge()
-                    .map_init(Scratch::default, |scratch, (i, mut raw)| {
-                        let packed = pack_track(&mut Input::whole(&mut raw), vel_levels, scratch, dedup, None).map(|t| (i, t));
-                        if let Ok((_, t)) = &packed {
-                            progress.track_done(raw.len() as u64, 1, t.note_count);
-                        }
-                        scratch.trim();
+                    .map_init(Scratch::default, |scratch, (i, mut raw, new)| {
+                        let key = raw_key(&raw);
+                        // (the first copy, and its notes once packed: for the loading window)
+                        let (first, notes) = if new { (i, 0) } else { *seen.lock().unwrap().entry(key).or_insert((i, 0)) };
+                        let packed = if first != i {
+                            progress.track_done(raw.len() as u64, 1, notes);
+                            Ok((i, Packed::CopyOf(first)))
+                        } else {
+                            let packed = pack_track(&mut Input::whole(&mut raw), vel_levels, scratch, dedup, None);
+                            if let Ok(t) = &packed {
+                                progress.track_done(raw.len() as u64, 1, t.note_count);
+                                seen.lock().unwrap().insert(key, (i, t.note_count));
+                            }
+                            scratch.trim();
+                            packed.map(|t| (i, Packed::Own(t)))
+                        };
                         budget.release(raw.len() as u64);
+                        // Big buffers go back to the system rather than pile up here.
+                        if raw.capacity() <= REUSED_MAX { let _ = free_tx.try_send(raw); }
                         packed
                     })
                     .collect();
                 budget.close();
                 packed
             });
-            // Returns the tracks it packed itself (the big ones).
-            let read_result = (|| -> Result<Vec<(usize, PackedTrack)>, ParseError> {
-                let mut own = Vec::new();
+            // Returns the tracks it packed itself (the big ones) and the copies it found.
+            let read_result = (|| -> Result<(Vec<(usize, PackedTrack)>, Vec<(usize, usize)>), ParseError> {
+                let (mut own, mut copies) = (Vec::new(), Vec::new());
                 let (mut window, mut scratch) = (Vec::new(), Scratch::default());
                 let mut i = 0usize;
+                // Tracks up to `HOT_MAX` are read here and compared with every track before (see
+                // `seen`): a copy goes no further, so its bytes never leave the CPU's cache (writing
+                // every copy out to memory for a worker cost this thread, which all else waits on, a
+                // third of its time).
+                let mut hot = Vec::new();
                 // (start, track, length) of each track read, and the copies counted later
                 let mut placed: Vec<(u64, usize, u64)> = Vec::new();
                 let mut late: Vec<(u64, u64)> = Vec::new();
@@ -632,13 +659,32 @@ impl MidiFile {
                         progress.track_done(len as u64, 1, t.note_count);
                         own.push((i, t));
                         scratch.trim();
+                    } else if len <= HOT_MAX {
+                        // One big read (the decompressor pays per call) into the buffer this thread
+                        // keeps; only its growth is ever zeroed.
+                        if hot.len() < len { hot.resize(len, 0); }
+                        r.read_exact(&mut hot[..len]).map_err(|_| "Truncated MIDI file")?;
+                        let (first, notes) = *seen.lock().unwrap().entry(raw_key(&hot[..len])).or_insert((i, 0));
+                        if first != i {
+                            progress.track_done(len as u64, 1, notes);
+                            copies.push((i, first));
+                        } else {
+                            // A new track: the pool packs a copy of it.
+                            let mut raw = free_rx.try_recv().unwrap_or_default();
+                            raw.clear();
+                            raw.extend_from_slice(&hot[..len]);
+                            if !budget.acquire(len as u64) || tx.send((i, raw, true)).is_err() {
+                                break; // the packer stopped on an error; it reports it
+                            }
+                        }
                     } else {
+                        // Too big to keep here: the pool checks whether it is a copy, and packs it if not.
                         if !budget.acquire(len as u64) {
                             break; // the packer stopped on an error; it reports it
                         }
-                        let mut raw = vec![0u8; len];
+                        let mut raw = vec![0; len];
                         r.read_exact(&mut raw).map_err(|_| "Truncated MIDI file")?;
-                        if tx.send((i, raw)).is_err() {
+                        if tx.send((i, raw, false)).is_err() {
                             break; // the packer stopped on an error; it reports it
                         }
                     }
@@ -662,13 +708,27 @@ impl MidiFile {
                     }
                     progress.track_done(len, extra, 0);
                 }
-                Ok(own)
+                Ok((own, copies))
             })();
             drop(tx);
             (read_result, packer.join().unwrap_or_else(|_| Err("Packing thread panicked".into())))
         });
         let mut packed = packed?;
-        packed.extend(read_result?);
+        let (read_own, read_copies) = read_result?;
+        packed.extend(read_copies.into_iter().map(|(i, first)| (i, Packed::CopyOf(first))));
+        let own: HashMap<usize, usize> = packed.iter().enumerate()
+            .filter_map(|(at, (i, p))| matches!(p, Packed::Own(_)).then_some((*i, at))).collect();
+        let copy = |first: usize| match &packed[own[&first]].1 {
+            Packed::Own(t) => PackedTrack { same_as: Some(first as u32), stats: t.stats, refs: Vec::new(), logical_bytes: t.logical_bytes,
+                tempos: t.tempos.clone(), end_tick: t.end_tick, note_count: t.note_count, pitch_range: t.pitch_range, channels: t.channels },
+            Packed::CopyOf(_) => unreachable!(),
+        };
+        let mut copies: Vec<(usize, PackedTrack)> = packed.iter()
+            .filter_map(|(i, p)| match p { Packed::CopyOf(first) => Some((*i, copy(*first))), Packed::Own(_) => None }).collect();
+        let mut packed: Vec<(usize, PackedTrack)> = packed.into_iter()
+            .filter_map(|(i, p)| match p { Packed::Own(t) => Some((i, t)), Packed::CopyOf(_) => None }).collect();
+        packed.append(&mut copies);
+        packed.extend(read_own);
         packed.sort_unstable_by_key(|(i, _)| *i);
         let packed: Vec<(u32, u64, PackedTrack)> = packed
             .into_iter()
@@ -749,6 +809,22 @@ impl MidiFile {
         parse_time: std::time::Duration,
     ) -> Self {
         let (store, chunks) = dedup.finish(packed.iter_mut().map(|(_, _, t)| &mut t.refs));
+        // One list per distinct track; copies take their original's.
+        let mut lists: std::collections::HashSet<std::sync::Arc<[u32]>> = Default::default();
+        let mut by_origin = HashMap::new();
+        let mut shared: Vec<Option<std::sync::Arc<[u32]>>> = packed.iter_mut().map(|(origin, _, t)| {
+            if t.same_as.is_some() { return None; }
+            let list = match lists.get(&t.refs[..]) {
+                Some(list) => list.clone(),
+                None => { let list: std::sync::Arc<[u32]> = std::mem::take(&mut t.refs).into(); lists.insert(list.clone()); list }
+            };
+            by_origin.insert(*origin, list.clone());
+            Some(list)
+        }).collect();
+        for (list, (_, _, t)) in shared.iter_mut().zip(&packed) {
+            if let Some(origin) = t.same_as { *list = Some(by_origin[&origin].clone()); }
+        }
+        drop((lists, by_origin));
         let mut file = MidiFile {
             division,
             tracks: Vec::new(),
@@ -770,7 +846,7 @@ impl MidiFile {
             pack_stats: PackStats::default(),
         };
         let mut last_with_notes = None;
-        for (origin, copies, t) in packed {
+        for ((origin, copies, t), list) in packed.into_iter().zip(shared) {
             // (a track split by channel is several packed tracks in a row)
             if t.note_count > 0 && last_with_notes != Some(origin) {
                 last_with_notes = Some(origin);
@@ -788,7 +864,7 @@ impl MidiFile {
             file.pack_stats.add(&t.stats);
             file.tempos.extend(t.tempos);
             file.logical_bytes += t.logical_bytes * copies;
-            file.tracks.push(t.refs);
+            file.tracks.push(list.expect("every track has its list"));
         }
         file
     }
@@ -831,6 +907,9 @@ fn parse_header(hdr: &[u8; 14]) -> Result<(u16, u16), ParseError> {
 
 #[derive(Default)]
 struct PackedTrack {
+    /// An exact copy of the file's track with this index (packed once): `refs` is left empty
+    /// and the original's are shared (see `assemble_with`).
+    same_as: Option<u32>,
     stats: PackStats,
     /// Chunk ids from `Dedup::insert` (remapped by `assemble`).
     refs: Vec<u32>,
@@ -1061,8 +1140,39 @@ const SNIFF: usize = 2 << 20;
 const SPLIT_BATCH: usize = 16384;
 
 /// Streams with a track bigger than this pack it on the reading thread, straight off the
-/// stream, instead of reading it into memory whole and handing it to the pool.
-const POOLED_MAX: usize = 64 << 20;
+/// stream, instead of reading it into memory whole and handing it to the pool. (Packing there
+/// stalls the decompressor feeding every other track, so only giant tracks do.)
+const POOLED_MAX: usize = 256 << 20;
+
+/// Track buffers up to this size are kept for the next track read (see `parse_stream_with`).
+const REUSED_MAX: usize = 16 << 20;
+
+/// Tracks up to this size are checked for being copies on the reading thread, in one buffer it
+/// keeps reusing (so it stays in the CPU's cache); bigger ones by the pool.
+const HOT_MAX: usize = 8 << 20;
+
+/// A track the pool packed, or an exact copy of the track `CopyOf` (packed once).
+enum Packed {
+    Own(PackedTrack),
+    CopyOf(usize),
+}
+
+/// A track's raw bytes as a key for spotting copies: length and two independent 64-bit hashes
+/// (a false match among a song's tracks is then far less likely than a RAM fault).
+fn raw_key(raw: &[u8]) -> (u64, u64, usize) {
+    // Four independent lanes keep the multipliers busy: the reading thread hashes every track.
+    const M: [u64; 4] = [0xFF51_AFD7_ED55_8CCD, 0xC4CE_B9FE_1A85_EC53, 0x9FB2_1C65_1E98_DF25, 0xD6E8_FEB8_6659_FD93];
+    let mut h = [0x9E37_79B9_7F4A_7C15u64, 0xD6E8_FEB8_6659_FD93, 0x2545_F491_4F6C_DD1D, 0x94D0_49BB_1331_11EB];
+    let mut words = raw.chunks_exact(32);
+    for w in &mut words {
+        for k in 0..4 {
+            h[k] = (h[k] ^ u64::from_le_bytes(w[k * 8..k * 8 + 8].try_into().unwrap())).wrapping_mul(M[k]).rotate_left(29 + k as u32);
+        }
+    }
+    for &byte in words.remainder() { h[0] = (h[0] ^ byte as u64).wrapping_mul(0x100_0000_01B3); h[1] = (h[1] ^ h[0]).rotate_left(7); }
+    let mix = |x: u64, y: u64| (x ^ y.rotate_left(23)).wrapping_mul(M[0]) ^ (x >> 31);
+    (mix(mix(h[0], h[1]), h[2]), mix(mix(h[3], h[2]), h[1] ^ h[0].rotate_left(11)), raw.len())
+}
 
 /// `Input::left` for a track whose length isn't known: it ends where its source does.
 const UNSIZED: usize = usize::MAX;
@@ -1211,6 +1321,7 @@ impl<'a> Packer<'a> {
 
     fn into_track(self, seq: &Sequencer, tempos: Vec<(u32, u32)>, end_tick: u32) -> PackedTrack {
         PackedTrack {
+            same_as: None,
             stats: self.stats,
             refs: self.refs,
             logical_bytes: self.logical_bytes,
@@ -2121,6 +2232,53 @@ mod tests {
         for (i, want) in wants.iter().enumerate() {
             assert_eq!(&decode(&from_file, i), want, "file, track {i}");
         }
+    }
+    #[test]
+    fn copies_of_earlier_tracks_are_packed_once_and_share_their_list() {
+        // Tracks A B A C B A: copies apart from their originals, as in merged black MIDIs.
+        let mut rng = Rng(42);
+        let tracks: Vec<_> = [500, 300, 700].map(|events| random_track(&mut rng, events)).into();
+        let order = [0, 1, 0, 2, 1, 0];
+        let mut file = b"MThd".to_vec();
+        file.extend_from_slice(&[0, 0, 0, 6, 0, 1, 0, order.len() as u8, 0, 96]);
+        for &t in &order {
+            file.extend_from_slice(b"MTrk");
+            file.extend_from_slice(&(tracks[t].0.len() as u32).to_be_bytes());
+            file.extend_from_slice(&tracks[t].0);
+        }
+        let m = MidiFile::parse_stream(Plain(&file[..]), 127, &Progress::default()).unwrap();
+        assert_eq!(m.tracks.len(), order.len());
+        for (i, &t) in order.iter().enumerate() {
+            assert_eq!(decode(&m, i), tracks[t].1.records, "track {i}");
+        }
+        assert!(std::sync::Arc::ptr_eq(&m.tracks[0], &m.tracks[2]) && std::sync::Arc::ptr_eq(&m.tracks[0], &m.tracks[5]));
+        assert!(std::sync::Arc::ptr_eq(&m.tracks[1], &m.tracks[4]) && !std::sync::Arc::ptr_eq(&m.tracks[0], &m.tracks[1]));
+        let notes: u64 = order.iter().map(|&t| tracks[t].1.records.iter().filter(|(_, r)| matches!(r, Record::Note { .. })).count() as u64).sum();
+        assert_eq!((m.note_count, m.file_bytes), (notes, file.len() as u64));
+    }
+    #[test]
+    fn a_track_starting_like_another_is_still_packed_as_itself() {
+        // Same length and the same bytes up to the last note: no copy, so packed as itself.
+        let body = |last_key: u8| {
+            let mut raw = Vec::new();
+            for _ in 0..20_000 { raw.extend_from_slice(&[0, 0x90, 60, 64, 1, 0x80, 60, 0]); }
+            raw.extend_from_slice(&[0, 0x90, last_key, 64, 1, 0x80, last_key, 0, 0, 0xFF, 0x2F, 0]);
+            raw
+        };
+        let (a, b) = (body(61), body(62));
+        assert!(a.len() == b.len() && a[..a.len() - 12] == b[..b.len() - 12]);
+        let mut file = b"MThd".to_vec();
+        file.extend_from_slice(&[0, 0, 0, 6, 0, 1, 0, 3, 0, 96]);
+        for raw in [&a, &b, &a] {
+            file.extend_from_slice(b"MTrk");
+            file.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+            file.extend_from_slice(raw);
+        }
+        let m = MidiFile::parse_stream(Plain(&file[..]), 127, &Progress::default()).unwrap();
+        let last_key = |i: usize| decode(&m, i).iter().rev().find_map(|(_, r)| match r { Record::Note { key, .. } => Some(*key), _ => None });
+        assert_eq!((last_key(0), last_key(1), last_key(2)), (Some(61), Some(62), Some(61)));
+        assert!(std::sync::Arc::ptr_eq(&m.tracks[0], &m.tracks[2]) && !std::sync::Arc::ptr_eq(&m.tracks[0], &m.tracks[1]));
+        assert_eq!(m.note_count, 3 * 20_001);
     }
     #[test]
     fn tracks_are_read_past_the_headers_count() {

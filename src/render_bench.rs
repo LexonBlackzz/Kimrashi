@@ -151,8 +151,41 @@ fn precision_song(from_us: u64) -> Arc<SongData> {
     Arc::new(SongData { path: String::new(), midi, tempo, load_time: Duration::ZERO, seek: Default::default() })
 }
 
+/// `--benchmark-load <file>`: a once-a-second timeline of a load's progress counters.
+fn load_timeline(path: &str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let progress = Arc::new(Progress::default());
+    let (p, file) = (progress.clone(), path.to_owned());
+    let start = Instant::now();
+    let job = std::thread::spawn(move || SongData::load(&file, 127, &p).map(|s| {
+        let m = &s.midi;
+        let refs: usize = m.tracks.iter().map(|t| t.len()).sum();
+        let distinct: std::collections::HashSet<&[u32]> = m.tracks.iter().map(|t| &t[..]).collect();
+        let distinct_refs: usize = distinct.iter().map(|t| t.len()).sum();
+        println!("store={:.0}MB chunks={} ({:.0}MB) refs={} ({:.0}MB), distinct track lists={} ({:.0}MB of refs), tempos={}",
+            m.store.len() as f64 / 1e6, m.chunks.len(), (m.chunks.len() * 16) as f64 / 1e6, refs, (refs * 4) as f64 / 1e6,
+            distinct.len(), (distinct_refs * 4) as f64 / 1e6, m.tempos.len());
+        (m.tracks.len(), m.note_count, m.packed_bytes())
+    }));
+    let mb = |n: u64| n as f64 / 1e6;
+    while !job.is_finished() {
+        std::thread::sleep(Duration::from_secs(1));
+        let l = |a: &std::sync::atomic::AtomicU64| a.load(Relaxed);
+        println!("{:>5.1}s read={:.0}MB midi={:.0}MB tracks={}/{} notes={}M trusted={} scan={:.0}MB live={}M layers={}",
+            start.elapsed().as_secs_f64(), mb(l(&progress.bytes)), mb(l(&progress.midi_bytes)), l(&progress.tracks_done), l(&progress.tracks_total),
+            l(&progress.notes) / 1_000_000, l(&progress.trusted_tracks), mb(l(&progress.scan_done)), l(&progress.live_notes) / 1_000_000,
+            progress.layers.lock().unwrap());
+    }
+    let (tracks, notes, packed) = job.join().unwrap().unwrap();
+    println!("loaded in {:.1}s: {tracks} packed tracks, {notes} notes, {:.0}MB packed", start.elapsed().as_secs_f64(), mb(packed));
+}
+
 pub fn run_from_args() -> bool {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let Some(i) = args.iter().position(|a| a == "--benchmark-load") {
+        load_timeline(args.get(i + 1).expect("--benchmark-load needs a file"));
+        return true;
+    }
     let Some(i) = args.iter().position(|a| a == "--benchmark-render") else { return false };
     let Some(input) = args.get(i + 1) else { panic!("--benchmark-render needs a file, polyphony, or nps") };
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
@@ -186,7 +219,12 @@ pub fn run_from_args() -> bool {
     let visual = VisualSong::new(song);
     let mut visible = VisibleNotes::default();
     visible.set_max_instances(value("--max-instances").map_or(1_048_576, |s| s.parse().unwrap()));
-    visible.set_collapse(!args.iter().any(|a| a == "--no-collapse-overlaps"));    let mut reference_readers = vec![crate::TrackReader::default(); visual.data.midi.tracks.len()];
+    visible.set_collapse(!args.iter().any(|a| a == "--no-collapse-overlaps"));
+    // --pfa-exact: notes under half a row are not drawn (`Settings::pfa_exact_rows`).
+    let row_mode = if args.iter().any(|a| a == "--pfa-exact") { 2 } else { 1 };
+    visible.row_mode = row_mode;
+    renderer.row_mode = row_mode;
+    let mut reference_readers = vec![crate::TrackReader::default(); visual.data.midi.tracks.len()];
     let mut reference_window = Vec::new();
     let mut instances = Arc::new(gpu::InstanceRing::default());
     let mut keys = [gpu::KeyPosition::zeroed(); 256];
@@ -211,6 +249,7 @@ pub fn run_from_args() -> bool {
         let now = crate::snap_to_row(from_us + f as u64 * 1_000_000 / 60, speed, 900);
         let end = now + future_us;
         let t0 = Instant::now();
+        visible.set_snap(Some(crate::RowGrid::new(speed, 900, row_mode)), true);
         visible.advance(&visual.data, now, end, future_us / 900);
         let t1 = Instant::now();
         crate::build_note_instances(&visual, &mut visible, now, end, speed, 900, true, crate::Perspective::OFF, &mut instances);
@@ -232,7 +271,10 @@ pub fn run_from_args() -> bool {
                 // quads outline and darken there) and where a very short note covers a border.
                 let inside = pixels.chunks_exact(4).zip(expected.chunks_exact(4)).enumerate()
                     .filter(|(i, (a, b))| a != b && (8..892).contains(&(i / 1920))).count();
-                println!("frame {f}: {different} pixels differ, {inside} away from the window edges");
+                // Same hue: the same note, its border or thin darkening differing (edges of clamped quads).
+                let hue = |c: &[u8]| { let m = c[..3].iter().copied().max().unwrap().max(1) as f32; [c[0] as f32 / m, c[1] as f32 / m, c[2] as f32 / m] };
+                let shaded = pixels.chunks_exact(4).zip(expected.chunks_exact(4)).filter(|(a, b)| a != b && hue(a).iter().zip(hue(b)).all(|(x, y)| (x - y).abs() < 0.08)).count();
+                println!("frame {f}: {different} pixels differ, {inside} away from the window edges, {shaded} only in shading");
                 continue;
             }
             assert_eq!(different, 0, "GPU pixels differ from the original unculled relative-time renderer at frame {f}");
@@ -269,6 +311,8 @@ pub fn run_from_args() -> bool {
     println!("build_parts_ms: keyboard={:.4}, rows={:.4}, bitset={:.4}, packing={:.4}",
         ms(build_parts[0]), ms(build_parts[1]), ms(build_parts[2]), ms(build_parts[3]));
     println!("rows_per_frame: reused={} queried={}", row_counts[0] / frames, row_counts[1] / frames);
+    let u = gpu::take_upload();
+    println!("upload_parts_ms (all frames): slots_or_grid={:.4}, bytes={}", u.slots.as_secs_f64() * 1e3 / (frames + 20) as f64, u.bytes / (frames + 20) as u64);
     println!("retain_ms,decode_ms,sort_ms,cull_ms,build_ms,upload_ms,gpu_ms,frame_budget_ms,p95_ms,p99_ms,worst_ms");
     println!("{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}", ms(sums[0]), ms(sums[1]), ms(sums[2]), ms(sums[3]), ms(sums[4]), ms(sums[5]), ms(sums[6]), ms(sums[7]), budgets[(frames * 95 / 100).min(frames - 1)], budgets[(frames * 99 / 100).min(frames - 1)], budgets[frames - 1]);
     true
