@@ -1451,18 +1451,22 @@ pub(crate) fn draw_keyboard(
     active_keys: &[bool; 128],
     active_colors: &[Color32; 128],
 ) {
+    // One mesh of plain quads, the edge colour under the key inset by a point: rounded, anti-aliased
+    // rects and strokes made thousands of thin triangles, ~23 ms a frame on a CPU renderer (WARP).
+    let mut mesh = egui::Mesh::default();
     for (pitch, key_rect) in keyboard_rects(rect, pitch_min, pitch_max, columns, side) {
         let black = is_black_key(pitch);
-        let (idle, lit, edge, round) = if black {
-            (Color32::from_rgb(25, 25, 30), Color32::from_rgb(255, 160, 100), Color32::from_rgb(80, 80, 80), 1)
+        let (idle, lit, edge) = if black {
+            (Color32::from_rgb(25, 25, 30), Color32::from_rgb(255, 160, 100), Color32::from_rgb(80, 80, 80))
         } else {
-            (Color32::from_rgb(245, 245, 250), Color32::from_rgb(255, 220, 140), Color32::from_rgb(150, 150, 160), 2)
+            (Color32::from_rgb(245, 245, 250), Color32::from_rgb(255, 220, 140), Color32::from_rgb(150, 150, 160))
         };
         let channel = active_colors[pitch as usize];
         let color = if !active_keys[pitch as usize] { idle } else if channel == Color32::TRANSPARENT { lit } else { channel };
-        painter.rect_filled(key_rect, CornerRadius::same(1), color);
-        painter.rect_stroke(key_rect, CornerRadius::same(round), Stroke::new(1.0_f32, edge), StrokeKind::Inside);
+        mesh.add_colored_rect(key_rect, edge);
+        mesh.add_colored_rect(key_rect.shrink(1.0), color);
     }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 

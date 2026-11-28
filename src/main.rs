@@ -29,7 +29,7 @@ mod vsync;
 use clock::PlaybackClock;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::{
-    egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2},
+    egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2},
 };
 use omnimidi::OmniMIDI;
 use player::{Player, PlayerCommand, PlayerTelemetry};
