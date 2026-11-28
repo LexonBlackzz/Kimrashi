@@ -934,9 +934,10 @@ pub(crate) fn draw_piano_roll(
         }
     };
 
-    painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(10, 10, 12));
-    painter.rect_filled(note_area, CornerRadius::ZERO, Color32::from_rgb(20, 20, 24));
-    if !persp.is_on() { painter.rect_filled(keyboard_rect, CornerRadius::ZERO, Color32::from_rgb(235, 235, 240)); }
+    // The window clears to the note area's colour (`AppState::clear_color`): a software renderer
+    // pays ~15 ms for each window-sized fill. Only the perspective keyboard's backdrop is darker.
+    painter.rect_filled(keyboard_rect, CornerRadius::ZERO,
+        if persp.is_on() { Color32::from_rgb(10, 10, 12) } else { Color32::from_rgb(235, 235, 240) });
 
     let speed = note_speed_seconds.clamp(0.01, 15.0);
     let future_us = (speed * 1_000_000.0).max(1.0) as u64;

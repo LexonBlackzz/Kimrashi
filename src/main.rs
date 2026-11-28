@@ -197,6 +197,14 @@ fn main() {
                     }
                     desc
                 }),
+                // `KIM_ADAPTER=<part of a name>` picks that adapter, e.g. "Basic Render" for WARP (the
+                // CPU renderer): a stand-in for weak GPUs.
+                native_adapter_selector: std::env::var("KIM_ADAPTER").ok().map(|name| {
+                    Arc::new(move |adapters: &[eframe::wgpu::Adapter], _: Option<&eframe::wgpu::Surface<'_>>| {
+                        adapters.iter().find(|a| a.get_info().name.contains(&name)).cloned().ok_or_else(|| format!(
+                            "KIM_ADAPTER={name}: none of {:?}", adapters.iter().map(|a| a.get_info().name).collect::<Vec<_>>()))
+                    }) as egui_wgpu::NativeAdapterSelectorMethod
+                }),
                 ..Default::default()
             }
             .into(),
@@ -1948,6 +1956,9 @@ enum SettingsTab {
 }
 
 impl eframe::App for AppState {
+    /// The note area's colour, so it needs no fill of its own (see `ui::draw_piano_roll`).
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] { Color32::from_rgb(20, 20, 24).to_normalized_gamma_f32() }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // Before the frame limiter's sleep, so that sleep is not counted as time outside.
         let outside = self.last_update_end.map_or(Duration::ZERO, |end| end.elapsed());

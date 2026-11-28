@@ -170,7 +170,12 @@ pub fn run_from_args() -> bool {
     println!("packed_tracks={}, distinct_render_tracks={}", song.midi.tracks.len(),
         crate::render_tracks(&song).iter().filter(|&&enabled| enabled).count());
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
+    // `KIM_ADAPTER=<part of a name>` as in the app (e.g. "Basic Render" for WARP).
+    let adapter = match std::env::var("KIM_ADAPTER") {
+        Ok(name) => instance.enumerate_adapters(wgpu::Backends::all()).into_iter()
+            .find(|a| a.get_info().name.contains(&name)).expect("KIM_ADAPTER matches no adapter"),
+        Err(_) => block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap(),
+    };
     println!("Renderer benchmark: {input}, from {:.3}s, {frames} frames, 1920x900, piano, bordered, {speed}s window\nGPU: {}", from_us as f64 / 1e6, adapter.get_info().name);
     assert!(adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY), "GPU timestamp queries unavailable");
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -181,8 +186,7 @@ pub fn run_from_args() -> bool {
     let visual = VisualSong::new(song);
     let mut visible = VisibleNotes::default();
     visible.set_max_instances(value("--max-instances").map_or(1_048_576, |s| s.parse().unwrap()));
-    visible.set_collapse(!args.iter().any(|a| a == "--no-collapse-overlaps"));
-    let mut reference_readers = vec![crate::TrackReader::default(); visual.data.midi.tracks.len()];
+    visible.set_collapse(!args.iter().any(|a| a == "--no-collapse-overlaps"));    let mut reference_readers = vec![crate::TrackReader::default(); visual.data.midi.tracks.len()];
     let mut reference_window = Vec::new();
     let mut instances = Arc::new(gpu::InstanceRing::default());
     let mut keys = [gpu::KeyPosition::zeroed(); 256];

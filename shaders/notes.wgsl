@@ -138,6 +138,12 @@ fn vs_notes(input: VertexInput) -> VertexOutput {
     let real_length = abs(note.length);
     let min_length = select(0.0, safe_height / max(time_px, 1.0), flat_view);
     let note_length = select(real_length, max(min_length - real_length, 0.0), extension);
+    if (extension && note_length <= 0.0) {
+        // Already a pixel long: no stretch. Skip the rest (a CPU renderer pays for every vertex).
+        var none: VertexOutput;
+        none.clip_position = vec4<f32>(0.0, 0.0, 2.0, 1.0); // beyond the far plane
+        return none;
+    }
     // Subtract integer microseconds before converting, just as the CPU used to.
     // Absolute f32 seconds would lose visible detail in long songs at close zoom.
     // The top 16 bits of the high word are the whole note's length (bfloat16 seconds).
