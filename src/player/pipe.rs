@@ -29,12 +29,19 @@ const BLOCK: usize = 4096;
 /// Blocks the reader may be ahead.
 const BLOCKS_AHEAD: usize = 8;
 
+/// A block of records, and for each `Rec::Track` in it (in order) where that track's reader
+/// stood before it read them: what `Pipe::finish` hands back.
+type Block = (Vec<Rec>, Vec<TrackReader>);
+
 /// The engine's end of the reader thread.
 pub(super) struct Pipe {
-    rx: Receiver<Vec<Rec>>,
-    spare: Sender<Vec<Rec>>,
+    rx: Receiver<Block>,
+    spare: Sender<Block>,
     pub(super) block: Vec<Rec>,
+    starts: Vec<TrackReader>,
     pub(super) at: usize,
+    stop: Arc<AtomicBool>,
+    reader: Option<thread::JoinHandle<Vec<TrackReader>>>,
 }
 
 impl Pipe {
@@ -42,18 +49,21 @@ impl Pipe {
     pub(super) fn new(song: Arc<SongData>, readers: Vec<TrackReader>, due: RadixHeap<u32>) -> Self {
         let (tx, rx) = crossbeam_channel::bounded(BLOCKS_AHEAD);
         let (spare, spares) = crossbeam_channel::bounded(BLOCKS_AHEAD + 2);
-        thread::Builder::new()
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let reader = thread::Builder::new()
             .name("engine-reader".into())
-            .spawn(move || read(&song, readers, due, tx, spares))
+            .spawn(move || read(&song, readers, due, tx, spares, &flag))
             .expect("spawn reader thread");
-        Self { rx, spare, block: Vec::new(), at: 0 }
+        Self { rx, spare, block: Vec::new(), starts: Vec::new(), at: 0, stop, reader: Some(reader) }
     }
 
     /// The next tick with records (waiting for the reader if it has to).
     pub(super) fn peek_tick(&mut self) -> Option<u32> {
         if self.at == self.block.len() {
-            let next = self.rx.recv().ok()?;
-            let _ = self.spare.try_send(std::mem::replace(&mut self.block, next));
+            let (next, starts) = self.rx.recv().ok()?;
+            let old = (std::mem::replace(&mut self.block, next), std::mem::replace(&mut self.starts, starts));
+            let _ = self.spare.try_send(old);
             self.at = 0;
         }
         match self.block.get(self.at) {
@@ -61,16 +71,52 @@ impl Pipe {
             _ => None,
         }
     }
+
+    /// Stop the reader and give back every track's reader positioned where the engine stands
+    /// (the records it has not taken yet are unread again), without reading the tracks anew.
+    pub(super) fn finish(mut self) -> Vec<TrackReader> {
+        self.stop.store(true, Ordering::Release);
+        // Everything the reader read and the engine did not take: the rest of this block,
+        // then the blocks in the channel and the last one it sends as it stops.
+        let mut rest = vec![(std::mem::take(&mut self.block), std::mem::take(&mut self.starts), self.at)];
+        while let Ok((block, starts)) = self.rx.recv() {
+            rest.push((block, starts, 0));
+        }
+        let mut readers = self.reader.take().expect("reader thread").join().expect("reader thread panicked");
+        let mut seen = vec![false; readers.len()];
+        for (block, starts, from) in &rest {
+            let mut k = block[..*from].iter().filter(|r| matches!(r, Rec::Track(_))).count();
+            for rec in &block[*from..] {
+                if let Rec::Track(i) = *rec {
+                    // A track's first appearance after the engine's position: where its
+                    // reader stood then is where the engine stands.
+                    if !std::mem::replace(&mut seen[i as usize], true) {
+                        readers[i as usize] = starts[k];
+                    }
+                    k += 1;
+                }
+            }
+        }
+        readers
+    }
 }
 
-fn read(song: &SongData, mut readers: Vec<TrackReader>, mut due: RadixHeap<u32>, tx: Sender<Vec<Rec>>, spares: Receiver<Vec<Rec>>) {
+fn read(
+    song: &SongData,
+    mut readers: Vec<TrackReader>,
+    mut due: RadixHeap<u32>,
+    tx: Sender<Block>,
+    spares: Receiver<Block>,
+    stop: &AtomicBool,
+) -> Vec<TrackReader> {
     let (mut tracks, mut keys) = (Vec::new(), [0u8; 16]);
-    let fresh = |spares: &Receiver<Vec<Rec>>| {
-        let mut b = spares.try_recv().unwrap_or_else(|_| Vec::with_capacity(BLOCK * 2));
+    let fresh = |spares: &Receiver<Block>| {
+        let (mut b, mut s) = spares.try_recv().unwrap_or_else(|_| (Vec::with_capacity(BLOCK * 2), Vec::new()));
         b.clear();
-        b
+        s.clear();
+        (b, s)
     };
-    let mut block = fresh(&spares);
+    let (mut block, mut starts) = fresh(&spares);
     while let Some(tick) = due.min_key() {
         due.take_min(&mut tracks);
         tracks.sort_unstable();
@@ -79,6 +125,7 @@ fn read(song: &SongData, mut readers: Vec<TrackReader>, mut due: RadixHeap<u32>,
             let data = song.midi.track(i as usize);
             let r = &mut readers[i as usize];
             block.push(Rec::Track(i));
+            starts.push(*r);
             while let Some(rec) = r.next_at(data, tick) {
                 match rec {
                     Record::Note { ch, key, vel, dur } => {
@@ -96,14 +143,19 @@ fn read(song: &SongData, mut readers: Vec<TrackReader>, mut due: RadixHeap<u32>,
             }
         }
         tracks.clear();
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         if block.len() >= BLOCK {
             let next = fresh(&spares);
-            if tx.send(std::mem::replace(&mut block, next)).is_err() {
-                return; // the engine moved on (a seek)
+            let full = (std::mem::replace(&mut block, next.0), std::mem::replace(&mut starts, next.1));
+            if tx.send(full).is_err() {
+                return readers; // the engine moved on (a seek)
             }
         }
     }
     if !block.is_empty() {
-        let _ = tx.send(block);
+        let _ = tx.send((block, starts));
     }
+    readers
 }
