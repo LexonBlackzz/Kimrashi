@@ -1113,18 +1113,17 @@ impl Engine {
         self.pipe = Some(p);
     }
 
-    /// Read the tracks here again. The reader is ahead, so they are positioned anew at the
-    /// tick it stands at in the queue (as a seek would: records before it are consumed).
+    /// Read the tracks here again, from where the engine stands. The reader is ahead; it
+    /// hands back each track's position from before it read what the engine has not taken.
+    /// No seek: that rescans seconds of a dense song, and ran on every switch to parallel.
     fn leave_pipe(&mut self, song: &SongData) {
-        let Some(mut p) = self.pipe.take() else { return };
-        let at = p.peek_tick().unwrap_or(u32::MAX);
-        drop(p);
+        let Some(p) = self.pipe.take() else { return };
         let (mut due, mut buf) = (RadixHeap::new(), Vec::new());
         while let Some(t) = self.cur.due.min_key() {
             self.cur.due.take_min(&mut buf);
             due.extend_from(t, buf.drain(..).filter(|&d| d != Due::Track(pipe::READER)));
         }
-        self.cur.readers = Cursor::seek(song, at).cursor.readers;
+        self.cur.readers = p.finish();
         for (i, r) in self.cur.readers.iter().enumerate() {
             if let Some(t) = r.peek_tick(song.midi.track(i)) {
                 due.push(t, Due::Track(i as u32));
@@ -1363,6 +1362,11 @@ const HOLD_OFF_MOST: Duration = Duration::from_secs(8);
 /// measures its speed anew (the song may have changed since).
 const PROBE_SERIAL_AFTER: u32 = 16;
 
+/// Notes sounding above which the engine stays in its mode: a switch moves every pending
+/// note-off (about 25 ns each), so with a 100 M-note chord it would cost seconds, more than
+/// either mode can win back.
+const SWITCH_MOST_SOUNDING: u32 = 4_000_000;
+
 /// When the engine goes parallel and back. Parallel only pays while one thread can't keep
 /// up: its threads wake for every slice, which costs far more than a sparse slice's notes,
 /// and the skipper reads that cost as the engine's price per note.
@@ -1386,6 +1390,12 @@ struct ModeSwitch {
 impl ModeSwitch {
     fn new(now: Instant) -> Self {
         Self { behind: 0, since: now, decoded: 0, all_behind: true, hold_until: now, hold: HOLD_OFF_FIRST, windows: 0, serial_ns: None }
+    }
+
+    /// A switch has finished moving the engine's state over: measure from now, so the
+    /// move (seconds with 100 M notes sounding) isn't counted against the new mode.
+    fn settled(&mut self, now: Instant, decoded: u64) {
+        (self.since, self.decoded, self.all_behind) = (now, decoded, true);
     }
 
     /// Before a slice: whether to go parallel (`Some(true)`) or serial (`Some(false)`), given
@@ -1614,9 +1624,10 @@ impl Decoder {
             }
             // Behind the clock: the engine alone is not keeping up, so give it threads; back
             // to one once that would do.
-            if self.threads > 0 {
+            if self.threads > 0 && self.eng.polyphony <= SWITCH_MOST_SOUNDING {
                 let parallel = self.eng.par.is_some();
-                match self.mode.step(parallel, first_us <= now_us, self.eng.decoded, Instant::now()) {
+                let switch = self.mode.step(parallel, first_us <= now_us, self.eng.decoded, Instant::now());
+                match switch {
                     Some(true) => {
                         self.eng.leave_pipe(&self.song);
                         self.eng.enter_parallel(self.threads);
@@ -1628,6 +1639,9 @@ impl Decoder {
                         }
                     }
                     None => {}
+                }
+                if switch.is_some() {
+                    self.mode.settled(Instant::now(), self.eng.decoded);
                 }
             }
 
