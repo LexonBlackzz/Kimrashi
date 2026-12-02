@@ -259,6 +259,10 @@ impl<T: Copy> RadixHeap<T> {
         self.buckets[b].push((key, item));
     }
 
+    fn len(&self) -> usize {
+        self.buckets.iter().map(Vec::len).sum()
+    }
+
     /// The smallest key, if any (gathering its items into bucket 0).
     fn min_key(&mut self) -> Option<u32> {
         if self.buckets[0].is_empty() {
@@ -1362,10 +1366,10 @@ const HOLD_OFF_MOST: Duration = Duration::from_secs(8);
 /// measures its speed anew (the song may have changed since).
 const PROBE_SERIAL_AFTER: u32 = 16;
 
-/// Notes sounding above which the engine stays in its mode: a switch moves every pending
-/// note-off (about 25 ns each), so with a 100 M-note chord it would cost seconds, more than
-/// either mode can win back.
-const SWITCH_MOST_SOUNDING: u32 = 4_000_000;
+/// Pending note-offs above which the engine stays in its mode: a switch moves every one
+/// (about 25 ns each), so with a 100 M-note chord it would cost seconds, more than either
+/// mode can win back.
+const SWITCH_MOST_PENDING: usize = 4_000_000;
 
 /// When the engine goes parallel and back. Parallel only pays while one thread can't keep
 /// up: its threads wake for every slice, which costs far more than a sparse slice's notes,
@@ -1392,10 +1396,11 @@ impl ModeSwitch {
         Self { behind: 0, since: now, decoded: 0, all_behind: true, hold_until: now, hold: HOLD_OFF_FIRST, windows: 0, serial_ns: None }
     }
 
-    /// A switch has finished moving the engine's state over: measure from now, so the
-    /// move (seconds with 100 M notes sounding) isn't counted against the new mode.
+    /// A switch has finished moving the engine's state over, or switching is held off
+    /// (`SWITCH_MOST_PENDING`): measure from now, so neither the move (seconds with 100 M
+    /// notes sounding) nor the held-off stretch is counted for the mode's next decision.
     fn settled(&mut self, now: Instant, decoded: u64) {
-        (self.since, self.decoded, self.all_behind) = (now, decoded, true);
+        (self.since, self.decoded, self.all_behind, self.behind) = (now, decoded, true, 0);
     }
 
     /// Before a slice: whether to go parallel (`Some(true)`) or serial (`Some(false)`), given
@@ -1624,7 +1629,9 @@ impl Decoder {
             }
             // Behind the clock: the engine alone is not keeping up, so give it threads; back
             // to one once that would do.
-            if self.threads > 0 && self.eng.polyphony <= SWITCH_MOST_SOUNDING {
+            if self.threads > 0 && self.eng.pending_offs() > SWITCH_MOST_PENDING {
+                self.mode.settled(Instant::now(), self.eng.decoded);
+            } else if self.threads > 0 {
                 let parallel = self.eng.par.is_some();
                 let switch = self.mode.step(parallel, first_us <= now_us, self.eng.decoded, Instant::now());
                 match switch {
@@ -2870,6 +2877,35 @@ mod tests {
             assert_eq!(skipped, skipped_grouped);
             assert!(interval == 0 || skipped > 0);
             assert!(most_grouped * if interval == 0 { 3 } else { 1 } < most_one * 2, "queue {most_grouped} vs {most_one} entries at interval {interval}");
+        }
+    }
+
+    #[test]
+    fn leaving_the_reader_before_taking_anything_hands_back_the_start() {
+        // The reader is stopped wherever it is, often mid-tick: whatever it read, nothing
+        // was taken, so every track must come back where it started. One note a track, at
+        // ticks of their own: the track it is stopped in shows up nowhere else, and there
+        // are more than the blocks it may read ahead hold, so it is still reading.
+        let mut file = b"MThd".to_vec();
+        file.extend_from_slice(&[0, 0, 0, 6, 0, 1, 0x4E, 0x20, 0, 96]); // 20000 tracks
+        for i in 0..20_000u32 {
+            let d = [(i >> 14) as u8 | 0x80, (i >> 7) as u8 | 0x80, i as u8 & 0x7F];
+            let mut trk = d.to_vec();
+            trk.extend_from_slice(&[0x90, 60, 100, 1, 0x80, 60, 0, 0, 0xFF, 0x2F, 0]);
+            file.extend_from_slice(b"MTrk");
+            file.extend_from_slice(&(trk.len() as u32).to_be_bytes());
+            file.extend_from_slice(&trk);
+        }
+        let path = std::env::temp_dir().join(format!("kimrashi_sparse_{}.mid", std::process::id()));
+        std::fs::write(&path, file).unwrap();
+        let song = SongData::load(&path, 127, &Default::default()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let want = format!("{:?}", Cursor::seek(&song, 0).cursor.readers);
+        for _ in 0..20 {
+            let mut eng = Engine::new(Cursor::seek(&song, 0).cursor, Skipper::new(0, true));
+            eng.enter_pipe(song.clone());
+            eng.leave_pipe(&song);
+            assert_eq!(format!("{:?}", eng.cur.readers), want);
         }
     }
 

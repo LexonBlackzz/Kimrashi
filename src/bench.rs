@@ -76,8 +76,9 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--speed" => a.speed = val()?.parse().map_err(|e| format!("--speed: {e}"))?,
             "--loop-for" => {
                 let s: f64 = val()?.parse().map_err(|e| format!("--loop-for: {e}"))?;
-                if !(s > 0.0) {
-                    return Err("--loop-for needs a positive number of seconds".into());
+                // At most ~31 years: more (or inf) overflows `Duration` / `Instant`.
+                if !(s > 0.0 && s <= 1e9) {
+                    return Err("--loop-for needs a positive number of seconds, at most 1e9".into());
                 }
                 a.loop_for_s = Some(s);
             }
@@ -308,8 +309,15 @@ fn exit_with_parent(pid: u32) {
         use winapi::um::winnt::SYNCHRONIZE;
         let handle = OpenProcess(SYNCHRONIZE, 0, pid) as usize;
         if handle == 0 {
-            eprintln!("parent {pid} is already gone");
-            std::process::exit(0);
+            let e = std::io::Error::last_os_error();
+            // ERROR_INVALID_PARAMETER: no such process. Anything else (access denied) says
+            // nothing about whether it runs, so play on without watching it.
+            if e.raw_os_error() == Some(87) {
+                eprintln!("parent {pid} is already gone");
+                std::process::exit(0);
+            }
+            eprintln!("cannot watch parent {pid} ({e}); playing on");
+            return;
         }
         std::thread::spawn(move || {
             WaitForSingleObject(handle as winapi::um::winnt::HANDLE, INFINITE);
@@ -341,6 +349,9 @@ mod tests {
     fn parse_rejects_bad_loop() {
         assert!(args(&["--play", "a.mid", "--loop-for", "x"]).is_err());
         assert!(args(&["--play", "a.mid", "--loop-for", "0"]).is_err());
+        assert!(args(&["--play", "a.mid", "--loop-for", "inf"]).is_err());
+        assert!(args(&["--play", "a.mid", "--loop-for", "NaN"]).is_err());
+        assert!(args(&["--play", "a.mid", "--loop-for", "1e300"]).is_err());
     }
 
     #[test]

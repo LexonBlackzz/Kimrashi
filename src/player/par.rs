@@ -663,6 +663,16 @@ impl Engine {
         self.par = Some(par);
     }
 
+    /// Note-offs waiting in the queues, at most: what a mode switch has to move. A bulk
+    /// run's entry is counted as 16 (it holds up to that many). Unlike the polyphony, notes
+    /// that never end don't count.
+    pub(super) fn pending_offs(&self) -> usize {
+        match &self.par {
+            Some(par) => par.parts.iter().map(|p| p.lock().unwrap().heap.len()).sum(),
+            None => self.cur.due.len() + 15 * (self.cur.runs.len() - self.cur.free_runs.len()),
+        }
+    }
+
     /// Take everything back (after which the serial `process_tick` carries on).
     pub(super) fn leave_parallel(&mut self) {
         let Some(par) = self.par.take() else { return };
