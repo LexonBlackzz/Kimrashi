@@ -5,6 +5,7 @@ mod bench;
 mod benchmark;
 mod render_bench;
 mod seek;
+mod cjk;
 mod export;
 mod export_ui;
 mod clock;
@@ -229,6 +230,7 @@ fn main() {
         "kimrashi",
         native_options,
         Box::new(move |cc| {
+            cjk::install(&cc.egui_ctx);
             if let Some(rs) = &cc.wgpu_render_state {
                 let (info, limits) = (rs.adapter.get_info(), rs.device.limits());
                 eprintln!("GPU: {} ({:?}, driver {} {}), max texture {} px", info.name, info.backend,
