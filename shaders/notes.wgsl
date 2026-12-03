@@ -108,17 +108,10 @@ fn microseconds_as_float(lo: u32, hi: u32) -> f32 {
 @vertex
 fn vs_notes(input: VertexInput) -> VertexOutput {
     let note = instances[input.slot];
-    let corners = array<vec2<f32>, 6u>(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(1.0, 1.0),
-    );
-
+    // The quad's corners (0,0) (1,0) (0,1), (0,1) (1,0) (1,1), read from bit masks rather than a
+    // local array: old Intel OpenGL drivers (HD 4000) can mis-index local arrays in vertex shaders.
     let vidx = input.vertex_index % 6u;
-    let uv = corners[vidx];
+    let uv = vec2<f32>(f32((0x32u >> vidx) & 1u), f32((0x2Cu >> vidx) & 1u));
 
     // Pitch is the low 7 bits; bit 7 = no start border, a negative length = no end border
     // (the note is a piece of a longer one, cut by or exposed again by a newer note).

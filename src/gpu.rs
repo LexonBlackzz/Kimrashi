@@ -1260,7 +1260,7 @@ impl Offscreen {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
         #[cfg(test)]
         let serial = GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
         let adapter = pollster_block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
             .map_err(|e| format!("no GPU adapter: {e}"))?;
         let (device, queue) = pollster_block_on(adapter.request_device(&wgpu::DeviceDescriptor {
