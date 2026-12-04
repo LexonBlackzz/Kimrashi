@@ -1773,9 +1773,11 @@ impl VisibleNotes {
             let key = &mut self.keys[k];
             if key.compact.is_none() && key.prune {
                 key.prune = false;
+                // Room for the notes still arriving while it runs, and after (see `trim` below).
+                let room = key.indices.len() * 2;
                 key.compact = Some(KeyCompact {
-                    indices: Vec::with_capacity(key.indices.len()), starts: Vec::with_capacity(key.starts.len()),
-                    ends: Vec::with_capacity(key.end_times.len()), cursor: 0,
+                    indices: Vec::with_capacity(room), starts: Vec::with_capacity(room),
+                    ends: Vec::with_capacity(room), cursor: 0,
                 });
             }
             let Some(compact) = &mut key.compact else { continue };
@@ -1795,10 +1797,13 @@ impl VisibleNotes {
                 key.indices = compact.indices;
                 key.starts = compact.starts;
                 key.end_times = compact.ends;
-                // Compaction reserved the old length; most of it is now dead.
-                key.indices.shrink_to(key.indices.len() + key.indices.len() / 4);
-                key.starts.shrink_to(key.starts.len() + key.starts.len() / 4);
-                key.end_times.shrink_to(key.end_times.len() + key.end_times.len() / 4);
+                // Compaction reserved the old length, which the next dense frames refill: trimming
+                // to 25% headroom made them regrow every few frames (~6k reallocations a dense
+                // minute, 40-57 ms intake spikes on a dual-core laptop). Trim only a passage's leftovers.
+                fn trim<T>(v: &mut Vec<T>) { if v.capacity() > 4 * v.len().max(1024) { v.shrink_to(2 * v.len().max(1024)); } }
+                trim(&mut key.indices);
+                trim(&mut key.starts);
+                trim(&mut key.end_times);
                 key.ends.clear();
                 key.ends.extend(key.end_times.chunks(NOTE_BLOCK).map(|block| *block.iter().max().unwrap()));
                 key.tree.clear();
