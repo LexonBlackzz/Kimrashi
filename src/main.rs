@@ -1491,6 +1491,8 @@ struct VisibleNotes {
     /// Keyboard, row queries, bitset collection, instance packing.
     build_profile: [Duration; 6],
     row_counts: [usize; 2],
+    /// Notes the last sparse frame drew; usize::MAX until one has (see `dense`).
+    last_visible: usize,
     /// Where the last `advance` spent its time (for `FrameLog`).
     timing: AdvanceTimes,
     /// Tracks to draw (a parallax step's); None = every track (`render_tracks`).
@@ -1509,6 +1511,7 @@ impl Default for VisibleNotes {
             instance_dirty: false, instance_ring_id: 0, instance_slots: SlotStore::default(), retired_slots: Vec::new(), instance_style: None, revision: 0, instance_revision: 0, instance_height_time: 0, instance_expiry: 0,
             build_profile: [Duration::ZERO; 6],
             row_counts: [0; 2],
+            last_visible: usize::MAX,
             timing: AdvanceTimes::default(),
             tracks: None,
             keys_lit_us: 0,
@@ -1813,6 +1816,7 @@ impl VisibleNotes {
         if first == 0 {
             self.max_len_us = 0;
             self.total_len_us = 0;
+            self.last_visible = usize::MAX;
             let mut sizes = [0usize; 128];
             for (_, note) in self.window.entries_range(0, end) { sizes[note.pitch as usize & 127] += 1; }
             for (key, size) in self.keys.iter_mut().zip(sizes) {
@@ -1871,6 +1875,7 @@ impl VisibleNotes {
             self.selected.extend(self.window.entries()
                 .filter(|(_, n)| n.start_us < window_end && n.end_us + NOTE_HOLD_MICROS > now_us)
                 .map(|(i, _)| i));
+            self.last_visible = self.selected.len();
             return;
         }
         // The bitmap stays zeroed between frames (extraction clears what it reads) and a
@@ -1983,8 +1988,12 @@ impl VisibleNotes {
         // overdraw. An isolated long note must not slow a sparse window down.
         let overlap = ((height_time as f64 * 1e6) as u64).saturating_mul(key_count as u64)
             .saturating_mul(height_px.max(1) as u64) / 4;
-        self.indexed == self.window.len() && self.window.live > 4096 && (self.window.live > height_px as usize * key_count * 2
-            || self.total_len_us > overlap)
+        // The row step costs about a query per key and row, so it only pays when more notes than
+        // that are on screen. `live` and the length total also count ended notes that a long note's
+        // page still holds: at a song's end ~40 visible notes switched it on, cold (3 frames of 40-75 ms).
+        // Once on it stays on while the rest holds, since its own output isn't the visible count.
+        self.indexed == self.window.len() && self.window.live > 4096 && self.last_visible >= height_px as usize * key_count
+            && (self.window.live > height_px as usize * key_count * 2 || self.total_len_us > overlap)
     }
 }
 
@@ -2692,6 +2701,7 @@ fn build_note_instances(
                 .filter(move |(_, n)| !piano_layout || is_black_key(n.pitch) == (pass == 0)))
                 .filter(|(_, n)| n.start_us < window_end && n.end_us + NOTE_HOLD_MICROS > now_us)
                 .map(|(i, _)| i).collect();
+            visible.last_visible = indices.len();
             for i in indices {
                 let note = visible.window[i];
                 let color = song.color_for(&note);
@@ -3191,6 +3201,14 @@ mod tests {
                 if let Some(i) = newest { assert!(selected.contains(&i), "key {pitch} at {time} us: note {i} missing"); }
             }
         }
+    }
+
+    #[test]
+    fn few_visible_notes_skip_the_row_step() {
+        let mut visible = indexed(random_notes(7), true);
+        assert!(visible.dense(5.0, 200));
+        visible.last_visible = 40; // a sparse frame drew 40 notes; held pages still count thousands
+        assert!(!visible.dense(5.0, 200));
     }
 
     #[test]
