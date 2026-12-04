@@ -249,7 +249,7 @@ pub fn run_from_args() -> bool {
     let paced = args.iter().any(|a| a == "--paced");
     let mut paced_since = Instant::now();
     for f in 0..frames + 20 {
-        let now = crate::snap_to_row(from_us + f as u64 * 1_000_000 / 60, speed, 900);
+        let hz: u64 = std::env::var("KIM_BENCH_HZ").ok().and_then(|v| v.parse().ok()).unwrap_or(60); let now = crate::snap_to_row(from_us + f as u64 * 1_000_000 / hz, speed, 900);
         let end = now + future_us;
         let t0 = Instant::now();
         visible.set_snap(Some(crate::RowGrid::new(speed, 900, row_mode)), true);
