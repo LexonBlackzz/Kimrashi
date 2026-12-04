@@ -320,6 +320,8 @@ struct FrameTimes {
     upload: gpu::UploadStats,
     /// Inside `build`: keyboard, rows, bitset, packing, retire, cap (`VisibleNotes::build_profile`).
     profile: [Duration; 6],
+    /// Rows of the row step answered from the cache / queried again (`VisibleNotes::row_counts`).
+    rows: [usize; 2],
 }
 
 /// With `KIM_FRAMELOG=path` set, one line per second of average frame numbers.
@@ -335,6 +337,7 @@ struct FrameLog {
     outside: [Duration; 3],
     upload: gpu::UploadStats,
     profile: [Duration; 6],
+    rows: [usize; 2],
     instances: usize,
     decoded: usize,
 }
@@ -344,7 +347,7 @@ impl FrameLog {
         let mut file = std::fs::File::create(std::env::var_os("KIM_FRAMELOG")?).ok()?;
         let _ = writeln!(
             file,
-            "fps,update_ms,worst_update_ms,retain_ms,decode_ms,sort_ms,cull_ms,build_ms,instances,new_per_frame,outside_ms,prepare_ms,paint_ms,up_slots_ms,up_order_ms,up_writes,up_kb,bp_keyboard,bp_rows,bp_bitset,bp_packing,bp_retire,bp_cap"
+            "fps,update_ms,worst_update_ms,retain_ms,decode_ms,sort_ms,cull_ms,build_ms,instances,new_per_frame,outside_ms,prepare_ms,paint_ms,up_slots_ms,up_order_ms,up_writes,up_kb,bp_keyboard,bp_rows,bp_bitset,bp_packing,bp_retire,bp_cap,rows_reused,rows_queried"
         );
         Some(Self::new(file))
     }
@@ -360,6 +363,7 @@ impl FrameLog {
             outside: [Duration::ZERO; 3],
             upload: Default::default(),
             profile: [Duration::ZERO; 6],
+            rows: [0; 2],
             instances: 0,
             decoded: 0,
         }
@@ -388,6 +392,7 @@ impl FrameLog {
         for (sum, d) in self.profile.iter_mut().zip(t.profile) {
             *sum += d;
         }
+        for (sum, c) in self.rows.iter_mut().zip(t.rows) { *sum += c; }
         let u = &mut self.upload;
         (u.slots, u.order, u.writes, u.bytes) = (u.slots + t.upload.slots, u.order + t.upload.order, u.writes + t.upload.writes, u.bytes + t.upload.bytes);
         self.instances = self.instances.max(t.instances);
@@ -402,7 +407,7 @@ impl FrameLog {
             let ms = |d: Duration| d.as_secs_f64() * 1e3;
             let _ = writeln!(
                 self.file,
-                "{:.1},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
+                "{:.1},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{}",
                 self.frames as f64 / wall.as_secs_f64(),
                 ms(self.update) / n,
                 ms(self.worst),
@@ -425,7 +430,9 @@ impl FrameLog {
                 ms(self.profile[2]) / n,
                 ms(self.profile[3]) / n,
                 ms(self.profile[4]) / n,
-                ms(self.profile[5]) / n
+                ms(self.profile[5]) / n,
+                (self.rows[0] as f64 / n) as u64,
+                (self.rows[1] as f64 / n) as u64
             );
             let _ = self.file.flush();
             if let Ok(file) = self.file.try_clone() {
@@ -1867,6 +1874,7 @@ impl VisibleNotes {
         let t0 = Instant::now();
         self.selected.clear();
         if !self.dense(height_time, height_px) {
+            self.row_counts = [0; 2];
             self.selected.extend(self.window.entries()
                 .filter(|(_, n)| n.start_us < window_end && n.end_us + NOTE_HOLD_MICROS > now_us)
                 .map(|(i, _)| i));
