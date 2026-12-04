@@ -179,8 +179,10 @@ fn main() {
             } else {
                 eframe::wgpu::PresentMode::AutoNoVsync
             },
-            // Let the CPU run only one frame ahead of the display so Fifo really paces it.
-            desired_maximum_frame_latency: Some(1),
+            // With VSync the CPU runs only one frame ahead of the display so Fifo really paces it.
+            // Without it, two: the CPU builds the next frame while the GPU draws this one, instead of
+            // taking turns (an HD 4000 laptop: ~20 ms CPU + ~16 ms GPU a dense frame, 30 fps either way).
+            desired_maximum_frame_latency: Some(if cfg.vsync { 1 } else { 2 }),
             wgpu_setup: egui_wgpu::WgpuSetupCreateNew {
                 // egui asks for wgpu's conservative default limits (256 MB buffers);
                 // take the adapter's real buffer limit so dense songs fit.
@@ -1866,10 +1868,16 @@ impl VisibleNotes {
         bits.resize_with(self.window.len().div_ceil(64) - base / 64, AtomicU64::default);
         summary.resize_with(bits.len().div_ceil(64), AtomicU64::default);
         // An ID below `base` would be an expired note; never index out of range for it.
+        // Most marks repeat (a note spans many rows, and keys share words): a plain load skips
+        // them, and only the bit that makes a word non-zero sets its summary bit. Atomic writes
+        // to shared words cost ~8 ms a frame on a dual-core Ivy Bridge (HD 4000 laptop).
         let mark = |bits: &[AtomicU64], summary: &[AtomicU64], i: usize| if i >= base {
             let word = (i - base) / 64;
-            bits[word].fetch_or(1 << (i % 64), Ordering::Relaxed);
-            summary[word / 64].fetch_or(1 << (word % 64), Ordering::Relaxed);
+            let bit = 1u64 << (i % 64);
+            if bits[word].load(Ordering::Relaxed) & bit != 0 { return; }
+            if bits[word].fetch_or(bit, Ordering::Relaxed) == 0 {
+                summary[word / 64].fetch_or(1 << (word % 64), Ordering::Relaxed);
+            }
         };
         let times = row_times(now_us, height_time, height_px, p);
         // The widest row's time span (all rows are even without perspective; the top is widest with it).
@@ -1912,9 +1920,11 @@ impl VisibleNotes {
                 }
             }
             let (first, last) = rows.split_at_mut(key.row_head);
+            // Notes added since the last frame end every cached answer from their start on.
+            let added = key.added_start.saturating_sub(guard);
             for (row, cached) in last.iter_mut().chain(first).enumerate() {
                 let time = times[row];
-                cached.hi = cached.hi.min(key.added_start.saturating_sub(guard));
+                if cached.hi > added { cached.hi = added; } // no store when nothing changes: the rows stay clean in cache
                 if cached.lo <= time && time < cached.hi && now_us < cached.expiry {
                     counts[0] += 1;
                 } else {
