@@ -195,6 +195,9 @@ fn main() {
                     if gl || std::env::var("KIM_TEXEL_FETCH").is_ok_and(|v| v == "1") {
                         egui_wgpu::TEXEL_FETCH.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
+                    // The same driver sometimes drew egui's text with half-updated buffers (stray
+                    // triangles behind the stats): on OpenGL egui gets new buffers every frame.
+                    egui_wgpu::FRESH_BUFFERS.store(gl, std::sync::atomic::Ordering::Relaxed);
                     desc
                 }),
                 // `KIM_ADAPTER=<part of a name>` picks that adapter, e.g. "Basic Render" for WARP (the

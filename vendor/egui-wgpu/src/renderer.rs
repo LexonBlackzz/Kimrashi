@@ -125,6 +125,11 @@ pub trait CallbackTrait: Send + Sync {
 /// drivers whose samplers return nothing. Set before the renderer is created.
 pub static TEXEL_FETCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Kimrashi patch: new vertex and index buffers every frame instead of rewriting last frame's. An
+/// HD 4000's OpenGL driver now and then drew a mesh with half of the next frame's data (the stats
+/// text, which changes every frame, as a fan of stretched glyph triangles). Set before rendering.
+pub static FRESH_BUFFERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Kimrashi patch: a texture's size for the texel-fetch shaders (which must not ask the texture:
 /// on the HD 4000 that fails like sampling does).
 fn texture_size_buffer(device: &wgpu::Device, [w, h]: [u32; 2]) -> wgpu::Buffer {
@@ -932,6 +937,8 @@ impl Renderer {
                 self.index_buffer.capacity =
                     (self.index_buffer.capacity * 2).at_least(required_index_buffer_size);
                 self.index_buffer.buffer = create_index_buffer(device, self.index_buffer.capacity);
+            } else if FRESH_BUFFERS.load(std::sync::atomic::Ordering::Relaxed) {
+                self.index_buffer.buffer = create_index_buffer(device, self.index_buffer.capacity);
             }
 
             let index_buffer_staging = queue.write_buffer_with(
@@ -973,6 +980,9 @@ impl Renderer {
                 // Resize vertex buffer if needed.
                 self.vertex_buffer.capacity =
                     (self.vertex_buffer.capacity * 2).at_least(required_vertex_buffer_size);
+                self.vertex_buffer.buffer =
+                    create_vertex_buffer(device, self.vertex_buffer.capacity);
+            } else if FRESH_BUFFERS.load(std::sync::atomic::Ordering::Relaxed) {
                 self.vertex_buffer.buffer =
                     create_vertex_buffer(device, self.vertex_buffer.capacity);
             }
