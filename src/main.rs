@@ -614,8 +614,10 @@ impl NoteWindow {
         // due entry re-checks the page's real expiry.
         page.expiry = page.expiry.max(note.end_us + NOTE_HOLD_MICROS);
     }
-    fn expire(&mut self, now: u64) -> [u64; 2] {
+    /// Releases due pages. Returns the pitches they held and their notes' total length (see `total_len_us`).
+    fn expire(&mut self, now: u64) -> ([u64; 2], u64) {
         let mut pitches = [0; 2];
+        let mut len_us = 0u64;
         // Only pages that are due are visited; scanning every page grew with the song.
         // A page is ~50 KB to free; a sustained note ending can expire tens of thousands at
         // once, so release a bounded number per frame (dead notes lingering a few frames
@@ -629,11 +631,12 @@ impl NoteWindow {
             budget -= 1;
             let page = self.pages[p].take().unwrap();
             self.live -= page.notes.len() - page.first;
+            len_us = page.notes[page.first..].iter().fold(len_us, |a, n| a.saturating_add(n.end_us.saturating_sub(n.start_us)));
             for k in 0..2 { pitches[k] |= page.pitches[k]; }
             self.retired.push_back((p * NOTE_PAGE + page.first, p * NOTE_PAGE + page.notes.len()));
         }
         while self.pages.get(self.first_live).is_some_and(|page| page.is_none()) { self.first_live += 1; }
-        pitches
+        (pitches, len_us)
     }
     /// First note ID that can still be live (a multiple of 64).
     fn live_base(&self) -> usize { self.first_live * NOTE_PAGE }
@@ -1738,7 +1741,10 @@ impl VisibleNotes {
         if self.last_batch > 0 { self.revision = self.revision.wrapping_add(1); }
         let retain = Instant::now();
         // Notes that ended since the last frame stay one more, for the keyboard (see `lit_since`).
-        let pitches = self.window.expire(self.lit_since(now_us));
+        let (pitches, len_us) = self.window.expire(self.lit_since(now_us));
+        // Expired notes leave the total: it only grew before, so after seconds of a dense song with a
+        // short view (0.05 s) every frame took the row step, ~13 ms on an HD 4000 laptop, for ~20k notes.
+        self.total_len_us = self.total_len_us.saturating_sub(len_us);
         for (k, key) in self.keys.iter_mut().enumerate() {
             if pitches[k / 64] & (1 << (k % 64)) != 0 { key.prune = true; }
         }
@@ -3505,7 +3511,8 @@ mod tests {
             track: 0, channel: 0, pitch: 60,
         };
         let mut window = NoteWindow::from((0..count).map(note).collect::<Vec<_>>());
-        window.expire(20_000);
+        // The first page's notes are each 10 us long: their total leaves with them.
+        assert_eq!(window.expire(20_000).1, NOTE_PAGE as u64 * 10);
         assert!(window.get(0).is_none());
         assert_eq!(window[NOTE_PAGE], note(NOTE_PAGE));
         assert_eq!(window.iter().count(), NOTE_PAGE + 37);

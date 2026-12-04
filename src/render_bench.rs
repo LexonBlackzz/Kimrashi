@@ -248,8 +248,10 @@ pub fn run_from_args() -> bool {
     // --paced: wall-clock 60 Hz like the app, so the decode worker gets real time to run ahead.
     let paced = args.iter().any(|a| a == "--paced");
     let mut paced_since = Instant::now();
+    // KIM_BENCH_HZ: frames per second of song time (and of wall time with --paced), 60 by default.
+    let hz: u64 = std::env::var("KIM_BENCH_HZ").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
     for f in 0..frames + 20 {
-        let hz: u64 = std::env::var("KIM_BENCH_HZ").ok().and_then(|v| v.parse().ok()).unwrap_or(60); let now = crate::snap_to_row(from_us + f as u64 * 1_000_000 / hz, speed, 900);
+        let now = crate::snap_to_row(from_us + f as u64 * 1_000_000 / hz, speed, 900);
         let end = now + future_us;
         let t0 = Instant::now();
         visible.set_snap(Some(crate::RowGrid::new(speed, 900, row_mode)), true);
@@ -291,7 +293,7 @@ pub fn run_from_args() -> bool {
         }
         if paced {
             if f == 0 { paced_since = Instant::now(); }
-            else if let Some(wait) = Duration::from_micros(f as u64 * 1_000_000 / 60).checked_sub(paced_since.elapsed()) { std::thread::sleep(wait); }
+            else if let Some(wait) = Duration::from_micros(f as u64 * 1_000_000 / hz).checked_sub(paced_since.elapsed()) { std::thread::sleep(wait); }
         }
         if f >= 20 && cpu.as_secs_f64() > 0.025 {
             let b = visible.build_profile.map(|d| (d.as_secs_f64() * 1e3 * 10.0).round() / 10.0);
