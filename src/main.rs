@@ -791,6 +791,19 @@ const MAX_QUEUED_NOTES: usize = 4_000_000;
 
 const NOTE_BLOCK: usize = 64;
 
+/// The row step on the calling thread instead of rayon's pool, on machines with 4 logical cores or
+/// fewer (`KIM_SERIAL_ROWS=0/1` overrides). There the note decoder's pool keeps the cores busy in dense
+/// passages, and the frame waited for pool workers to get a turn: 2 ms of work took 12 ms on average,
+/// up to 70 ms, on a dual-core Ivy Bridge.
+fn serial_rows() -> bool {
+    static SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SERIAL.get_or_init(|| match std::env::var("KIM_SERIAL_ROWS").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => std::thread::available_parallelism().map_or(true, |n| n.get() <= 4),
+    })
+}
+
 fn rendered_end(note: &NoteSegment) -> u64 {
     note.end_us.max(note.start_us.saturating_add(100)) // shader's minimum length
 }
@@ -1893,7 +1906,7 @@ impl VisibleNotes {
         let grid = if p.is_on() { RowGrid::EXACT } else { RowGrid { px: px_us, mode: self.row_mode } };
         // Keys are independent: each queries its own rows and sets bits atomically.
         let window = &self.window;
-        let counts: Vec<[usize; 2]> = self.keys.par_iter_mut().map(|key| {
+        let work = |key: &mut KeyNotes| {
             let mut counts = [0usize; 2];
             if key.indices.is_empty() { return counts; }
             let last = *key.indices.last().unwrap();
@@ -1940,7 +1953,8 @@ impl VisibleNotes {
             key.row_view = view;
             key.added_start = u64::MAX;
             counts
-        }).collect();
+        };
+        let counts: Vec<[usize; 2]> = if serial_rows() { self.keys.iter_mut().map(work).collect() } else { self.keys.par_iter_mut().map(work).collect() };
         self.row_counts = counts.iter().fold([0; 2], |a, c| [a[0] + c[0], a[1] + c[1]]);
         self.build_profile[1] = t0.elapsed();
         let t0 = Instant::now();
