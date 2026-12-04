@@ -207,7 +207,10 @@ pub fn run_from_args() -> bool {
     let adapter = match std::env::var("KIM_ADAPTER") {
         Ok(name) => instance.enumerate_adapters(wgpu::Backends::all()).into_iter()
             .find(|a| a.get_info().name.contains(&name)).expect("KIM_ADAPTER matches no adapter"),
-        Err(_) => block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap(),
+        // A real GPU before WARP: wgpu's default pick took WARP (DX12) over an HD 4000 that only has OpenGL.
+        Err(_) => instance.enumerate_adapters(wgpu::Backends::all()).into_iter()
+            .find(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
+            .unwrap_or_else(|| block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap()),
     };
     println!("Renderer benchmark: {input}, from {:.3}s, {frames} frames, 1920x900, piano, bordered, {speed}s window\nGPU: {}", from_us as f64 / 1e6, adapter.get_info().name);
     assert!(adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY), "GPU timestamp queries unavailable");
