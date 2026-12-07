@@ -144,7 +144,7 @@ fn title_band(height: u32) -> (u32, u32, u32) {
 }
 
 /// ffmpeg drawtext for the title and watermark (text goes through files, so no escaping).
-/// Uses egui's own font. ponytail: its Latin/Cyrillic/Greek glyphs only, so CJK titles come out blank.
+/// Uses egui's own font, or an installed CJK one (see `crate::cjk`) for a title it has no glyphs for.
 fn overlay_filter(cfg: &Settings, height: u32) -> Option<String> {
     let dir = std::env::temp_dir();
     let font_path = dir.join("kimrashi-font.ttf");
@@ -158,18 +158,22 @@ fn overlay_filter(cfg: &Settings, height: u32) -> Option<String> {
     let font = escape(&font_path);
     let l = cfg.lead;
     let alpha = format!("if(lt(t,0.6),t/0.6,if(lt(t,{l}-0.6),1,max(0,({l}-t)/0.6)))");
-    let text = |file: &str, size: u32, alpha: &str, y: &str| format!(
+    let text = |font: &str, file: &str, size: u32, alpha: &str, y: &str| format!(
         "drawtext=fontfile='{font}':textfile='{file}':fontsize={size}:fontcolor=white:alpha='{alpha}':x=(w-text_w)/2:y={y}:shadowcolor=black@0.6:shadowx=2:shadowy=2:enable='lt(t,{l})'");
     let mut parts = Vec::new();
     if cfg.lead >= 1.0 {
         if cfg.title {
             let name = std::path::Path::new(&cfg.input).file_stem()?.to_string_lossy().into_owned();
             let (top, band, size) = title_band(height);
-            parts.push(text(&write("title", &name)?, size, &alpha, &format!("{top}+({band}-text_h)/2")));
+            let title_font = if name.is_ascii() { font.clone() } else {
+                let cjk = dir.join("kimrashi-font-cjk.ttc");
+                crate::cjk::font_for(&name).and_then(|(d, _)| std::fs::write(&cjk, d).ok()).map_or_else(|| font.clone(), |_| escape(&cjk))
+            };
+            parts.push(text(&title_font, &write("title", &name)?, size, &alpha, &format!("{top}+({band}-text_h)/2")));
         }
         if cfg.watermark {
             let line = format!("Rendered with Kimrashi v{}", env!("CARGO_PKG_VERSION"));
-            parts.push(text(&write("watermark", &line)?, (height / 45).max(10), &format!("0.8*({alpha})"), "h/60"));
+            parts.push(text(&font, &write("watermark", &line)?, (height / 45).max(10), &format!("0.8*({alpha})"), "h/60"));
         }
     }
     (!parts.is_empty()).then(|| parts.join(","))
