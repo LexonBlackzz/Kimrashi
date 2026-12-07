@@ -101,6 +101,14 @@ impl Pipe {
     }
 }
 
+impl Drop for Pipe {
+    /// Dropped without `finish` (a seek): the reader stops at its next record instead of
+    /// reading on until it next sends.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
 fn read(
     song: &SongData,
     mut readers: Vec<TrackReader>,
@@ -117,9 +125,10 @@ fn read(
         (b, s)
     };
     let (mut block, mut starts) = fresh(&spares);
-    while let Some(tick) = due.min_key() {
+    'ticks: while let Some(tick) = due.min_key() {
         due.take_min(&mut tracks);
         tracks.sort_unstable();
+        let (tick_at, starts_at) = (block.len(), starts.len());
         block.push(Rec::Tick(tick));
         for &i in &tracks {
             let data = song.midi.track(i as usize);
@@ -136,6 +145,16 @@ fn read(
                     }
                     Record::Other { status, d1, d2 } => block.push(Rec::Other { status, d1, d2 }),
                     Record::Sysex { status, at, len } => block.push(Rec::Sysex { status, at, len }),
+                }
+                if stop.load(Ordering::Relaxed) {
+                    // Stopped mid-tick (a dense one takes long to read, and the engine waits
+                    // in `finish`): unread it, so the hand-back sees it as never read.
+                    for (&i, s) in tracks.iter().zip(&starts[starts_at..]) {
+                        readers[i as usize] = *s;
+                    }
+                    block.truncate(tick_at);
+                    starts.truncate(starts_at);
+                    break 'ticks;
                 }
             }
             if let Some(t) = r.peek_tick(data) {

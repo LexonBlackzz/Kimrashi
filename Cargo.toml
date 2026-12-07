@@ -45,7 +45,7 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 
 [target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3", features = ["timeapi", "dwmapi", "dxgi", "winerror", "mmeapi", "mmsystem", "sysinfoapi", "processthreadsapi", "winbase"] }
+winapi = { version = "0.3", features = ["timeapi", "dwmapi", "dxgi", "winerror", "mmeapi", "mmsystem", "sysinfoapi", "processthreadsapi", "winbase", "synchapi", "winnt"] }
 
 [profile.release]
 # No whole-program LTO or single codegen unit: neither measurably changed load or
