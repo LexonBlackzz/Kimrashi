@@ -179,8 +179,10 @@ fn main() {
             } else {
                 eframe::wgpu::PresentMode::AutoNoVsync
             },
-            // Let the CPU run only one frame ahead of the display so Fifo really paces it.
-            desired_maximum_frame_latency: Some(1),
+            // With VSync the CPU runs only one frame ahead of the display so Fifo really paces it.
+            // Without it, two: the CPU builds the next frame while the GPU draws this one, instead of
+            // taking turns (an HD 4000 laptop: ~20 ms CPU + ~16 ms GPU a dense frame, 30 fps either way).
+            desired_maximum_frame_latency: Some(if cfg.vsync { 1 } else { 2 }),
             wgpu_setup: egui_wgpu::WgpuSetupCreateNew {
                 // egui asks for wgpu's conservative default limits (256 MB buffers);
                 // take the adapter's real buffer limit so dense songs fit.
@@ -195,6 +197,9 @@ fn main() {
                     if gl || std::env::var("KIM_TEXEL_FETCH").is_ok_and(|v| v == "1") {
                         egui_wgpu::TEXEL_FETCH.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
+                    // The same driver sometimes drew egui's text with half-updated buffers (stray
+                    // triangles behind the stats): on OpenGL egui gets new buffers every frame.
+                    egui_wgpu::FRESH_BUFFERS.store(gl, std::sync::atomic::Ordering::Relaxed);
                     desc
                 }),
                 // `KIM_ADAPTER=<part of a name>` picks that adapter, e.g. "Basic Render" for WARP (the
@@ -315,6 +320,8 @@ struct FrameTimes {
     upload: gpu::UploadStats,
     /// Inside `build`: keyboard, rows, bitset, packing, retire, cap (`VisibleNotes::build_profile`).
     profile: [Duration; 6],
+    /// Rows of the row step answered from the cache / queried again (`VisibleNotes::row_counts`).
+    rows: [usize; 2],
 }
 
 /// With `KIM_FRAMELOG=path` set, one line per second of average frame numbers.
@@ -330,6 +337,7 @@ struct FrameLog {
     outside: [Duration; 3],
     upload: gpu::UploadStats,
     profile: [Duration; 6],
+    rows: [usize; 2],
     instances: usize,
     decoded: usize,
 }
@@ -339,7 +347,7 @@ impl FrameLog {
         let mut file = std::fs::File::create(std::env::var_os("KIM_FRAMELOG")?).ok()?;
         let _ = writeln!(
             file,
-            "fps,update_ms,worst_update_ms,retain_ms,decode_ms,sort_ms,cull_ms,build_ms,instances,new_per_frame,outside_ms,prepare_ms,paint_ms,up_slots_ms,up_order_ms,up_writes,up_kb,bp_keyboard,bp_rows,bp_bitset,bp_packing,bp_retire,bp_cap"
+            "fps,update_ms,worst_update_ms,retain_ms,decode_ms,sort_ms,cull_ms,build_ms,instances,new_per_frame,outside_ms,prepare_ms,paint_ms,up_slots_ms,up_order_ms,up_writes,up_kb,bp_keyboard,bp_rows,bp_bitset,bp_packing,bp_retire,bp_cap,rows_reused,rows_queried"
         );
         Some(Self::new(file))
     }
@@ -355,6 +363,7 @@ impl FrameLog {
             outside: [Duration::ZERO; 3],
             upload: Default::default(),
             profile: [Duration::ZERO; 6],
+            rows: [0; 2],
             instances: 0,
             decoded: 0,
         }
@@ -383,6 +392,7 @@ impl FrameLog {
         for (sum, d) in self.profile.iter_mut().zip(t.profile) {
             *sum += d;
         }
+        for (sum, c) in self.rows.iter_mut().zip(t.rows) { *sum += c; }
         let u = &mut self.upload;
         (u.slots, u.order, u.writes, u.bytes) = (u.slots + t.upload.slots, u.order + t.upload.order, u.writes + t.upload.writes, u.bytes + t.upload.bytes);
         self.instances = self.instances.max(t.instances);
@@ -397,7 +407,7 @@ impl FrameLog {
             let ms = |d: Duration| d.as_secs_f64() * 1e3;
             let _ = writeln!(
                 self.file,
-                "{:.1},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
+                "{:.1},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{}",
                 self.frames as f64 / wall.as_secs_f64(),
                 ms(self.update) / n,
                 ms(self.worst),
@@ -420,7 +430,9 @@ impl FrameLog {
                 ms(self.profile[2]) / n,
                 ms(self.profile[3]) / n,
                 ms(self.profile[4]) / n,
-                ms(self.profile[5]) / n
+                ms(self.profile[5]) / n,
+                (self.rows[0] as f64 / n) as u64,
+                (self.rows[1] as f64 / n) as u64
             );
             let _ = self.file.flush();
             if let Ok(file) = self.file.try_clone() {
@@ -602,8 +614,10 @@ impl NoteWindow {
         // due entry re-checks the page's real expiry.
         page.expiry = page.expiry.max(note.end_us + NOTE_HOLD_MICROS);
     }
-    fn expire(&mut self, now: u64) -> [u64; 2] {
+    /// Releases due pages. Returns the pitches they held and their notes' total length (see `total_len_us`).
+    fn expire(&mut self, now: u64) -> ([u64; 2], u64) {
         let mut pitches = [0; 2];
+        let mut len_us = 0u64;
         // Only pages that are due are visited; scanning every page grew with the song.
         // A page is ~50 KB to free; a sustained note ending can expire tens of thousands at
         // once, so release a bounded number per frame (dead notes lingering a few frames
@@ -617,11 +631,12 @@ impl NoteWindow {
             budget -= 1;
             let page = self.pages[p].take().unwrap();
             self.live -= page.notes.len() - page.first;
+            len_us = page.notes[page.first..].iter().fold(len_us, |a, n| a.saturating_add(n.end_us.saturating_sub(n.start_us)));
             for k in 0..2 { pitches[k] |= page.pitches[k]; }
             self.retired.push_back((p * NOTE_PAGE + page.first, p * NOTE_PAGE + page.notes.len()));
         }
         while self.pages.get(self.first_live).is_some_and(|page| page.is_none()) { self.first_live += 1; }
-        pitches
+        (pitches, len_us)
     }
     /// First note ID that can still be live (a multiple of 64).
     fn live_base(&self) -> usize { self.first_live * NOTE_PAGE }
@@ -1476,6 +1491,8 @@ struct VisibleNotes {
     /// Keyboard, row queries, bitset collection, instance packing.
     build_profile: [Duration; 6],
     row_counts: [usize; 2],
+    /// Notes the last sparse frame drew; usize::MAX until one has (see `dense`).
+    last_visible: usize,
     /// Where the last `advance` spent its time (for `FrameLog`).
     timing: AdvanceTimes,
     /// Tracks to draw (a parallax step's); None = every track (`render_tracks`).
@@ -1494,6 +1511,7 @@ impl Default for VisibleNotes {
             instance_dirty: false, instance_ring_id: 0, instance_slots: SlotStore::default(), retired_slots: Vec::new(), instance_style: None, revision: 0, instance_revision: 0, instance_height_time: 0, instance_expiry: 0,
             build_profile: [Duration::ZERO; 6],
             row_counts: [0; 2],
+            last_visible: usize::MAX,
             timing: AdvanceTimes::default(),
             tracks: None,
             keys_lit_us: 0,
@@ -1713,7 +1731,10 @@ impl VisibleNotes {
         if self.last_batch > 0 { self.revision = self.revision.wrapping_add(1); }
         let retain = Instant::now();
         // Notes that ended since the last frame stay one more, for the keyboard (see `lit_since`).
-        let pitches = self.window.expire(self.lit_since(now_us));
+        let (pitches, len_us) = self.window.expire(self.lit_since(now_us));
+        // Expired notes leave the total: it only grew before, so after seconds of a dense song with a
+        // short view (0.05 s) every frame took the row step, ~13 ms on an HD 4000 laptop, for ~20k notes.
+        self.total_len_us = self.total_len_us.saturating_sub(len_us);
         for (k, key) in self.keys.iter_mut().enumerate() {
             if pitches[k / 64] & (1 << (k % 64)) != 0 { key.prune = true; }
         }
@@ -1752,9 +1773,11 @@ impl VisibleNotes {
             let key = &mut self.keys[k];
             if key.compact.is_none() && key.prune {
                 key.prune = false;
+                // Room for the notes still arriving while it runs, and after (see `trim` below).
+                let room = key.indices.len() * 2;
                 key.compact = Some(KeyCompact {
-                    indices: Vec::with_capacity(key.indices.len()), starts: Vec::with_capacity(key.starts.len()),
-                    ends: Vec::with_capacity(key.end_times.len()), cursor: 0,
+                    indices: Vec::with_capacity(room), starts: Vec::with_capacity(room),
+                    ends: Vec::with_capacity(room), cursor: 0,
                 });
             }
             let Some(compact) = &mut key.compact else { continue };
@@ -1774,10 +1797,13 @@ impl VisibleNotes {
                 key.indices = compact.indices;
                 key.starts = compact.starts;
                 key.end_times = compact.ends;
-                // Compaction reserved the old length; most of it is now dead.
-                key.indices.shrink_to(key.indices.len() + key.indices.len() / 4);
-                key.starts.shrink_to(key.starts.len() + key.starts.len() / 4);
-                key.end_times.shrink_to(key.end_times.len() + key.end_times.len() / 4);
+                // Compaction reserved the old length, which the next dense frames refill: trimming
+                // to 25% headroom made them regrow every few frames (~6k reallocations a dense
+                // minute, 40-57 ms intake spikes on a dual-core laptop). Trim only a passage's leftovers.
+                fn trim<T>(v: &mut Vec<T>) { if v.capacity() > 4 * v.len().max(1024) { v.shrink_to(2 * v.len().max(1024)); } }
+                trim(&mut key.indices);
+                trim(&mut key.starts);
+                trim(&mut key.end_times);
                 key.ends.clear();
                 key.ends.extend(key.end_times.chunks(NOTE_BLOCK).map(|block| *block.iter().max().unwrap()));
                 key.tree.clear();
@@ -1795,6 +1821,7 @@ impl VisibleNotes {
         if first == 0 {
             self.max_len_us = 0;
             self.total_len_us = 0;
+            self.last_visible = usize::MAX;
             let mut sizes = [0usize; 128];
             for (_, note) in self.window.entries_range(0, end) { sizes[note.pitch as usize & 127] += 1; }
             for (key, size) in self.keys.iter_mut().zip(sizes) {
@@ -1849,9 +1876,11 @@ impl VisibleNotes {
         let t0 = Instant::now();
         self.selected.clear();
         if !self.dense(height_time, height_px) {
+            self.row_counts = [0; 2];
             self.selected.extend(self.window.entries()
                 .filter(|(_, n)| n.start_us < window_end && n.end_us + NOTE_HOLD_MICROS > now_us)
                 .map(|(i, _)| i));
+            self.last_visible = self.selected.len();
             return;
         }
         // The bitmap stays zeroed between frames (extraction clears what it reads) and a
@@ -1863,10 +1892,16 @@ impl VisibleNotes {
         bits.resize_with(self.window.len().div_ceil(64) - base / 64, AtomicU64::default);
         summary.resize_with(bits.len().div_ceil(64), AtomicU64::default);
         // An ID below `base` would be an expired note; never index out of range for it.
+        // Most marks repeat (a note spans many rows, and keys share words): a plain load skips
+        // them, and only the bit that makes a word non-zero sets its summary bit. Atomic writes
+        // to shared words cost ~8 ms a frame on a dual-core Ivy Bridge (HD 4000 laptop).
         let mark = |bits: &[AtomicU64], summary: &[AtomicU64], i: usize| if i >= base {
             let word = (i - base) / 64;
-            bits[word].fetch_or(1 << (i % 64), Ordering::Relaxed);
-            summary[word / 64].fetch_or(1 << (word % 64), Ordering::Relaxed);
+            let bit = 1u64 << (i % 64);
+            if bits[word].load(Ordering::Relaxed) & bit != 0 { return; }
+            if bits[word].fetch_or(bit, Ordering::Relaxed) == 0 {
+                summary[word / 64].fetch_or(1 << (word % 64), Ordering::Relaxed);
+            }
         };
         let times = row_times(now_us, height_time, height_px, p);
         // The widest row's time span (all rows are even without perspective; the top is widest with it).
@@ -1909,9 +1944,11 @@ impl VisibleNotes {
                 }
             }
             let (first, last) = rows.split_at_mut(key.row_head);
+            // Notes added since the last frame end every cached answer from their start on.
+            let added = key.added_start.saturating_sub(guard);
             for (row, cached) in last.iter_mut().chain(first).enumerate() {
                 let time = times[row];
-                cached.hi = cached.hi.min(key.added_start.saturating_sub(guard));
+                if cached.hi > added { cached.hi = added; } // no store when nothing changes: the rows stay clean in cache
                 if cached.lo <= time && time < cached.hi && now_us < cached.expiry {
                     counts[0] += 1;
                 } else {
@@ -1956,8 +1993,12 @@ impl VisibleNotes {
         // overdraw. An isolated long note must not slow a sparse window down.
         let overlap = ((height_time as f64 * 1e6) as u64).saturating_mul(key_count as u64)
             .saturating_mul(height_px.max(1) as u64) / 4;
-        self.indexed == self.window.len() && self.window.live > 4096 && (self.window.live > height_px as usize * key_count * 2
-            || self.total_len_us > overlap)
+        // The row step costs about a query per key and row, so it only pays when more notes than
+        // that are on screen. `live` and the length total also count ended notes that a long note's
+        // page still holds: at a song's end ~40 visible notes switched it on, cold (3 frames of 40-75 ms).
+        // Once on it stays on while the rest holds, since its own output isn't the visible count.
+        self.indexed == self.window.len() && self.window.live > 4096 && self.last_visible >= height_px as usize * key_count
+            && (self.window.live > height_px as usize * key_count * 2 || self.total_len_us > overlap)
     }
 }
 
@@ -2665,6 +2706,7 @@ fn build_note_instances(
                 .filter(move |(_, n)| !piano_layout || is_black_key(n.pitch) == (pass == 0)))
                 .filter(|(_, n)| n.start_us < window_end && n.end_us + NOTE_HOLD_MICROS > now_us)
                 .map(|(i, _)| i).collect();
+            visible.last_visible = indices.len();
             for i in indices {
                 let note = visible.window[i];
                 let color = song.color_for(&note);
@@ -3167,6 +3209,14 @@ mod tests {
     }
 
     #[test]
+    fn few_visible_notes_skip_the_row_step() {
+        let mut visible = indexed(random_notes(7), true);
+        assert!(visible.dense(5.0, 200));
+        visible.last_visible = 40; // a sparse frame drew 40 notes; held pages still count thousands
+        assert!(!visible.dense(5.0, 200));
+    }
+
+    #[test]
     fn switching_row_sampling_rebuilds_the_rows() {
         let mut visible = indexed(random_notes(9), true);
         for far in [0.0, 0.3, 0.0] { visible.select_pixels(0, 5_000_000, 5.0, 200, Perspective { far, ..Perspective::OFF }); }
@@ -3470,7 +3520,8 @@ mod tests {
             track: 0, channel: 0, pitch: 60,
         };
         let mut window = NoteWindow::from((0..count).map(note).collect::<Vec<_>>());
-        window.expire(20_000);
+        // The first page's notes are each 10 us long: their total leaves with them.
+        assert_eq!(window.expire(20_000).1, NOTE_PAGE as u64 * 10);
         assert!(window.get(0).is_none());
         assert_eq!(window[NOTE_PAGE], note(NOTE_PAGE));
         assert_eq!(window.iter().count(), NOTE_PAGE + 37);

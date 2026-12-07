@@ -207,7 +207,10 @@ pub fn run_from_args() -> bool {
     let adapter = match std::env::var("KIM_ADAPTER") {
         Ok(name) => instance.enumerate_adapters(wgpu::Backends::all()).into_iter()
             .find(|a| a.get_info().name.contains(&name)).expect("KIM_ADAPTER matches no adapter"),
-        Err(_) => block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap(),
+        // A real GPU before WARP: wgpu's default pick took WARP (DX12) over an HD 4000 that only has OpenGL.
+        Err(_) => instance.enumerate_adapters(wgpu::Backends::all()).into_iter()
+            .find(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
+            .unwrap_or_else(|| block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap()),
     };
     println!("Renderer benchmark: {input}, from {:.3}s, {frames} frames, 1920x900, piano, bordered, {speed}s window\nGPU: {}", from_us as f64 / 1e6, adapter.get_info().name);
     assert!(adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY), "GPU timestamp queries unavailable");
@@ -245,8 +248,10 @@ pub fn run_from_args() -> bool {
     // --paced: wall-clock 60 Hz like the app, so the decode worker gets real time to run ahead.
     let paced = args.iter().any(|a| a == "--paced");
     let mut paced_since = Instant::now();
+    // KIM_BENCH_HZ: frames per second of song time (and of wall time with --paced), 60 by default.
+    let hz: u64 = std::env::var("KIM_BENCH_HZ").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
     for f in 0..frames + 20 {
-        let now = crate::snap_to_row(from_us + f as u64 * 1_000_000 / 60, speed, 900);
+        let now = crate::snap_to_row(from_us + f as u64 * 1_000_000 / hz, speed, 900);
         let end = now + future_us;
         let t0 = Instant::now();
         visible.set_snap(Some(crate::RowGrid::new(speed, 900, row_mode)), true);
@@ -288,7 +293,7 @@ pub fn run_from_args() -> bool {
         }
         if paced {
             if f == 0 { paced_since = Instant::now(); }
-            else if let Some(wait) = Duration::from_micros(f as u64 * 1_000_000 / 60).checked_sub(paced_since.elapsed()) { std::thread::sleep(wait); }
+            else if let Some(wait) = Duration::from_micros(f as u64 * 1_000_000 / hz).checked_sub(paced_since.elapsed()) { std::thread::sleep(wait); }
         }
         if f >= 20 && cpu.as_secs_f64() > 0.025 {
             let b = visible.build_profile.map(|d| (d.as_secs_f64() * 1e3 * 10.0).round() / 10.0);

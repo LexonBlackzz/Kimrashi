@@ -1036,6 +1036,7 @@ pub(crate) fn draw_piano_roll(
 
             times.build = t0.elapsed();
             times.profile = visible.build_profile;
+            times.rows = visible.row_counts;
             times.instances = instances.len();
             if let Some(state) = frame.wgpu_render_state() {
                 if !instances.is_empty() && !gpu::no_notes() {
