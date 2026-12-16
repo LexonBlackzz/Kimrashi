@@ -1279,13 +1279,39 @@ impl Feedback {
     }
 }
 
+/// How far above normal a playback thread runs. A synth that renders on every core at
+/// normal priority (SVMS does) otherwise shares the CPU evenly with the player, and the
+/// player's sends wait a scheduler slice or two (10-30 ms) behind its render threads.
+/// The player needs little CPU, so running above them costs the synth next to nothing.
+enum ThreadRank {
+    AboveNormal,
+    Highest,
+}
+
+#[cfg(windows)]
+fn raise_thread_priority(rank: ThreadRank) {
+    use winapi::um::processthreadsapi::{GetCurrentThread, SetThreadPriority};
+    use winapi::um::winbase::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST};
+    let level = match rank {
+        ThreadRank::AboveNormal => THREAD_PRIORITY_ABOVE_NORMAL,
+        ThreadRank::Highest => THREAD_PRIORITY_HIGHEST,
+    };
+    unsafe { SetThreadPriority(GetCurrentThread(), level as i32) };
+}
+
+#[cfg(not(windows))]
+fn raise_thread_priority(_: ThreadRank) {}
+
 /// Decoded song time is kept this far ahead of the clock (wall µs): enough that a slice
 /// is ready when its time comes, little enough that the skipper sees what's happening
 /// now rather than the future.
 const AHEAD_US: u64 = 3_000;
 /// With timestamps: slices go to the synth this far ahead of their time (wall µs). A
-/// seek or stop waits this long for what was already handed over to play out.
-const TIMED_LEAD_US: u64 = 4_000;
+/// seek or stop waits this long for what was already handed over to play out. The lead
+/// rides out stalls on the player's side (a busy CPU, a slow slice): at 4 ms, DYHTM's
+/// densest stretch at 650k voices still reached the synth late thousands of times; at
+/// 50 ms it never did.
+const TIMED_LEAD_US: u64 = 50_000;
 /// Decoded messages waiting for the sender at most, so that when it falls behind the
 /// skipper hears about it soon.
 const MAX_QUEUED_MSGS: u64 = 4 * MAX_SLICE_MSGS as u64;
@@ -1464,7 +1490,10 @@ impl Decoder {
         let (out, slices) = crossbeam_channel::bounded(SLICES_IN_FLIGHT);
         let (spare_tx, spare) = crossbeam_channel::bounded(SLICES_IN_FLIGHT * 2);
         let d = Decoder { song, eng, cmds, out, spare, clock, feedback, epoch: 0, costs: Costs::default(), seg_idx: 0, ended: false, threads: engine_threads(), reader: engine_reader(), mode: ModeSwitch::new(Instant::now()), ends: Vec::new(), render_ns: 0.0, render_calm: 0, synth_seq: 0, learn_render: std::env::var("KIM_SYNTH_FEEDBACK").map_or(true, |v| v != "0") };
-        thread::Builder::new().name("player-decode".into()).spawn(move || d.run()).expect("spawn decoder");
+        thread::Builder::new().name("player-decode".into()).spawn(move || {
+            raise_thread_priority(ThreadRank::AboveNormal);
+            d.run()
+        }).expect("spawn decoder");
         (cmd_tx, slices, spare_tx)
     }
 
@@ -1756,6 +1785,7 @@ impl Player {
         // decoder thread (see `Decoder`) keeps slices coming a few ms ahead, so seeks and
         // stops still take effect at once.
         thread::spawn(move || {
+            raise_thread_priority(ThreadRank::Highest);
             let mut player = Self {
                 omni,
                 choice,
