@@ -27,6 +27,9 @@ use super::*;
 
 /// `NoteEv::dur` of a note that is never released.
 const NO_DUR: u32 = u32::MAX;
+/// Bits of a slot (`SLOTS` = 16 channels x 256 keys).
+const SLOT_BITS: u32 = 12;
+
 /// Most ticks in a window (a tick is a 16 bit number inside one).
 const MAX_WINDOW_TICKS: u32 = 1 << 16;
 /// Most threads.
@@ -171,12 +174,12 @@ struct NoteEv {
     dur: u32,
     /// Its place in its chunk's records.
     seq: u32,
-    /// Tick in the window << 11 | slot.
+    /// Tick in the window << `SLOT_BITS` | slot.
     at: u32,
 }
 
-/// A note-off to send: where it goes among a window's messages (tick in the window << 13
-/// | step << 11 | slot) and the message.
+/// A note-off to send: where it goes among a window's messages (tick in the window << (`SLOT_BITS` + 2)
+/// | step << `SLOT_BITS` | slot) and the message.
 #[derive(Clone, Copy)]
 struct OffOut {
     key: u32,
@@ -267,7 +270,7 @@ pub(super) struct Parallel {
 pub(super) type TimeOf<'a> = &'a (dyn Fn(u32, &mut usize) -> (u64, f32) + Sync);
 
 fn off_key(rel: u32, step: u32, slot: usize) -> u32 {
-    rel << 13 | step << 11 | slot as u32
+    rel << (SLOT_BITS + 2) | step << SLOT_BITS | slot as u32
 }
 
 impl Parallel {
@@ -470,7 +473,7 @@ impl Chunk {
                         self.buckets[part_of[slot] as usize].push(NoteEv {
                             dur: dur.unwrap_or(NO_DUR),
                             seq,
-                            at: rel << 11 | slot as u32,
+                            at: rel << SLOT_BITS | slot as u32,
                         });
                     }};
                 }
@@ -597,17 +600,17 @@ impl Part {
         let interval = self.skipper.interval_us;
         let mut events_at = u32::MAX;
         loop {
-            let Some(rel) = heads.iter().filter_map(|h| h.first()).map(|e| e.at >> 11).min() else { break };
+            let Some(rel) = heads.iter().filter_map(|h| h.first()).map(|e| e.at >> SLOT_BITS).min() else { break };
             let t = first + rel;
             self.offs_below(t + 1, events_at, first);
             events_at = t;
             let (tick_us, us_per_tick) = time(t, &mut self.seg);
             for (c, head) in heads.iter_mut().enumerate() {
-                let n = head.iter().take_while(|e| e.at >> 11 == rel).count();
+                let n = head.iter().take_while(|e| e.at >> SLOT_BITS == rel).count();
                 let (now, rest) = head.split_at(n);
                 *head = rest;
                 for e in now {
-                    let slot = (e.at & 0x7FF) as usize;
+                    let slot = (e.at & (1 << SLOT_BITS) - 1) as usize;
                     let off_at = (e.dur != NO_DUR).then(|| t + e.dur);
                     let dur_us = match off_at {
                         Some(_) if interval > 0 => (e.dur as f32 * us_per_tick) as u64,
@@ -617,7 +620,7 @@ impl Part {
                         self.sent += 1;
                         self.poly += 1;
                         if let Some(off_at) = off_at {
-                            self.heap.push(off_at, ((slot >> 7) as u8, (slot & 0x7F) as u8));
+                            self.heap.push(off_at, ((slot >> 8) as u8, slot as u8));
                         }
                         self.sent_bits[c][(e.seq >> 6) as usize] |= 1 << (e.seq & 63);
                     }
@@ -794,7 +797,7 @@ impl Engine {
             let mut next = u64::MAX;
             for (part, &i) in parts.iter().zip(&par.off_cursors) {
                 if let Some(o) = part.offs.get(i) {
-                    next = next.min((o.key >> 11) as u64);
+                    next = next.min((o.key >> SLOT_BITS) as u64);
                 }
             }
             for (chunk, &i) in chunks.iter().zip(&par.cursors) {
@@ -828,7 +831,7 @@ impl Engine {
                 // Each partition has a range of slots and its note-offs are by slot, so they
                 // follow one another in order.
                 for (part, i) in parts.iter().zip(par.off_cursors.iter_mut()) {
-                    while let Some(o) = part.offs.get(*i).filter(|o| (o.key >> 11) as u64 == next) {
+                    while let Some(o) = part.offs.get(*i).filter(|o| (o.key >> SLOT_BITS) as u64 == next) {
                         batch.push(o.msg);
                         *i += 1;
                     }

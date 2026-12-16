@@ -37,19 +37,19 @@ pub struct GlowLook {
 const LAYERS: i32 = 4;
 
 pub struct Glow {
-    level: [f32; 128],
-    color: [[f32; 3]; 128],
+    level: [f32; crate::KEYS],
+    color: [[f32; 3]; crate::KEYS],
     last_us: Option<u64>,
 }
 
 impl Default for Glow {
-    fn default() -> Self { Self { level: [0.0; 128], color: [[0.0; 3]; 128], last_us: None } }
+    fn default() -> Self { Self { level: [0.0; crate::KEYS], color: [[0.0; 3]; crate::KEYS], last_us: None } }
 }
 
 impl Glow {
     /// Sounding keys are held at `intensity`, in their note's colour; released ones decay. Going
     /// back in time (a seek) starts over.
-    pub fn update(&mut self, now_us: u64, active: &[bool; 128], colors: &[Color32; 128], look: &GlowLook) {
+    pub fn update(&mut self, now_us: u64, active: &[bool; crate::KEYS], colors: &[Color32; crate::KEYS], look: &GlowLook) {
         let dt = match self.last_us {
             Some(last) if now_us >= last => (now_us - last) as f32 / 1e6,
             _ => { *self = Self::default(); 0.0 }
@@ -75,19 +75,19 @@ impl Glow {
 
     /// Tone-mapped light (0..1 per channel) for each of `width` columns; `columns[p]` is key p's
     /// (left, right) as fractions of the width.
-    pub fn strip(&self, columns: &[(f32, f32); 128], width: usize, look: &GlowLook) -> Vec<[f32; 3]> {
+    pub fn strip(&self, columns: &[(f32, f32); crate::KEYS], width: usize, look: &GlowLook) -> Vec<[f32; 3]> {
         self.strip_with(columns, width, look.spread, 0.0, look.tail)
     }
 
     /// The bloom over the keys: three times as wide as the halo above them (no tail: stacked on
     /// this width it would wash the whole keyboard).
-    pub fn wide(&self, columns: &[(f32, f32); 128], width: usize, look: &GlowLook) -> Vec<[f32; 3]> {
+    pub fn wide(&self, columns: &[(f32, f32); crate::KEYS], width: usize, look: &GlowLook) -> Vec<[f32; 3]> {
         self.strip_with(columns, width, look.spread * 3.0, 0.0, 0.0)
     }
 
     /// The rainbow bar's colour (0..1) for each of `width` columns: a rainbow across the width,
     /// shifted by `phase` turns, dim at rest and flaring bright and whiter over lit keys.
-    pub fn bar(&self, columns: &[(f32, f32); 128], width: usize, look: &GlowLook, phase: f32) -> Vec<[f32; 3]> {
+    pub fn bar(&self, columns: &[(f32, f32); crate::KEYS], width: usize, look: &GlowLook, phase: f32) -> Vec<[f32; 3]> {
         let mut lit = vec![0.0f32; width];
         for p in 0..128 {
             let level = self.level[p] / look.intensity.max(1e-3);
@@ -110,11 +110,11 @@ impl Glow {
     }
 
     /// The hot spot where notes meet the keys: a narrow strip, its colour 60 % of the way to white.
-    pub fn core(&self, columns: &[(f32, f32); 128], width: usize, _look: &GlowLook) -> Vec<[f32; 3]> {
+    pub fn core(&self, columns: &[(f32, f32); crate::KEYS], width: usize, _look: &GlowLook) -> Vec<[f32; 3]> {
         self.strip_with(columns, width, 0.35, 0.6, 0.0)
     }
 
-    fn strip_with(&self, columns: &[(f32, f32); 128], width: usize, spread: f32, whiten: f32, tail: f32) -> Vec<[f32; 3]> {
+    fn strip_with(&self, columns: &[(f32, f32); crate::KEYS], width: usize, spread: f32, whiten: f32, tail: f32) -> Vec<[f32; 3]> {
         let mut light = vec![[0.0f32; 3]; width];
         for p in 0..128 {
             let level = self.level[p];
@@ -197,7 +197,7 @@ mod tests {
 
     const LOOK: GlowLook = GlowLook { glow: true, intensity: 1.0, decay: 0.3, spread: 2.0, reach: 0.25, on_keys: 0.8, glass: false, bar_height: 0.1, bar_speed: 0.2, tail: 0.0, bar_rest: 0.35, bar_color: None };
 
-    fn one_key(p: usize) -> [bool; 128] { let mut a = [false; 128]; a[p] = true; a }
+    fn one_key(p: usize) -> [bool; crate::KEYS] { let mut a = [false; crate::KEYS]; a[p] = true; a }
 
     #[test]
     fn light_is_hottest_at_the_line_and_blooms_down_into_the_keys() {
@@ -207,9 +207,9 @@ mod tests {
         let (halo_down, core_down) = weights(-10.0, reach, keys, 0.0);
         assert!(core_up < 0.2 && core_down < 0.5, "the core is tight: {core_up} {core_down}");
         assert!(halo_down > halo_up, "the halo reaches further into the keys than up: {halo_down} {halo_up}");
-        let columns: [(f32, f32); 128] = std::array::from_fn(|p| (p as f32 / 128.0, (p + 1) as f32 / 128.0));
+        let columns: [(f32, f32); crate::KEYS] = std::array::from_fn(|p| (p as f32 / 128.0, (p + 1) as f32 / 128.0));
         let mut g = Glow::default();
-        g.update(0, &one_key(64), &[Color32::RED; 128], &LOOK);
+        g.update(0, &one_key(64), &[Color32::RED; crate::KEYS], &LOOK);
         let (halo, core) = (g.strip(&columns, 1280, &LOOK), g.core(&columns, 1280, &LOOK));
         assert!(halo[645][1] == 0.0 && core[645][1] > 0.1, "the core is whiter: {:?} {:?}", halo[645], core[645]);
         assert!(core[665][0] < halo[665][0], "and narrower");
@@ -217,9 +217,9 @@ mod tests {
 
     #[test]
     fn the_keys_bloom_wide_and_deep() {
-        let columns: [(f32, f32); 128] = std::array::from_fn(|p| (p as f32 / 128.0, (p + 1) as f32 / 128.0));
+        let columns: [(f32, f32); crate::KEYS] = std::array::from_fn(|p| (p as f32 / 128.0, (p + 1) as f32 / 128.0));
         let mut g = Glow::default();
-        g.update(0, &one_key(64), &[Color32::WHITE; 128], &LOOK);
+        g.update(0, &one_key(64), &[Color32::WHITE; crate::KEYS], &LOOK);
         let (halo, wide) = (g.strip(&columns, 1280, &LOOK), g.wide(&columns, 1280, &LOOK));
         assert!(halo[700][0] < 0.01 && wide[700][0] > 0.1, "four keys out the keys still glow: {} {}", halo[700][0], wide[700][0]);
         let (deep, _) = weights(-36.0, 20.0, 40.0, 0.0);
@@ -229,17 +229,17 @@ mod tests {
 
     #[test]
     fn bright_light_keeps_its_colour() {
-        let columns: [(f32, f32); 128] = std::array::from_fn(|p| (p as f32 / 128.0, (p + 1) as f32 / 128.0));
+        let columns: [(f32, f32); crate::KEYS] = std::array::from_fn(|p| (p as f32 / 128.0, (p + 1) as f32 / 128.0));
         let mut g = Glow::default();
         let hot = GlowLook { intensity: 3.0, ..LOOK };
-        g.update(0, &one_key(64), &[Color32::from_rgb(255, 128, 51); 128], &hot);
+        g.update(0, &one_key(64), &[Color32::from_rgb(255, 128, 51); crate::KEYS], &hot);
         let [r, gr, b] = g.strip(&columns, 1280, &hot)[645];
         assert!(r < 1.0 && (gr / r - 0.5).abs() < 0.02 && (b / r - 0.2).abs() < 0.02, "orange stays orange, not pastel: {r} {gr} {b}");
     }
 
     #[test]
     fn the_rainbow_bar_moves_and_flares_at_hit_keys() {
-        let columns: [(f32, f32); 128] = std::array::from_fn(|p| (p as f32 / 128.0, (p + 1) as f32 / 128.0));
+        let columns: [(f32, f32); crate::KEYS] = std::array::from_fn(|p| (p as f32 / 128.0, (p + 1) as f32 / 128.0));
         let mut g = Glow::default();
         let rest = g.bar(&columns, 1280, &LOOK, 0.0);
         let luma = |c: [f32; 3]| c[0] + c[1] + c[2];
@@ -247,7 +247,7 @@ mod tests {
         assert!(rest.iter().all(|&c| luma(c) < 1.2), "dim at rest");
         let moved = g.bar(&columns, 1280, &LOOK, 0.25);
         for c in 0..3 { assert!((moved[100][c] - rest[420][c]).abs() < 0.02, "a quarter turn moves the rainbow a quarter of the way"); }
-        g.update(0, &one_key(64), &[Color32::RED; 128], &LOOK);
+        g.update(0, &one_key(64), &[Color32::RED; crate::KEYS], &LOOK);
         let lit = g.bar(&columns, 1280, &LOOK, 0.0);
         assert!(luma(lit[645]) > luma(rest[645]) + 0.8, "the hit key flares: {:?} {:?}", lit[645], rest[645]);
         assert!((luma(lit[100]) - luma(rest[100])).abs() < 1e-3, "far keys don't");
@@ -255,10 +255,10 @@ mod tests {
 
     #[test]
     fn a_tail_stacks_wider_glows_like_sapphire() {
-        let columns: [(f32, f32); 128] = std::array::from_fn(|p| (p as f32 / 128.0, (p + 1) as f32 / 128.0));
+        let columns: [(f32, f32); crate::KEYS] = std::array::from_fn(|p| (p as f32 / 128.0, (p + 1) as f32 / 128.0));
         let tailed = GlowLook { tail: 0.5, ..LOOK };
         let mut g = Glow::default();
-        g.update(0, &one_key(64), &[Color32::RED; 128], &LOOK);
+        g.update(0, &one_key(64), &[Color32::RED; crate::KEYS], &LOOK);
         let (plain, long) = (g.strip(&columns, 1280, &LOOK), g.strip(&columns, 1280, &tailed));
         assert!(plain[760][0] < 0.001 && long[760][0] > 0.05, "a soft tail far out: {} {}", plain[760][0], long[760][0]);
         assert!(long[760][1] == 0.0, "still red");
@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn the_bar_can_be_brighter_or_one_colour() {
-        let columns: [(f32, f32); 128] = std::array::from_fn(|p| (p as f32 / 128.0, (p + 1) as f32 / 128.0));
+        let columns: [(f32, f32); crate::KEYS] = std::array::from_fn(|p| (p as f32 / 128.0, (p + 1) as f32 / 128.0));
         let g = Glow::default();
         let bright = g.bar(&columns, 1280, &GlowLook { bar_rest: 1.0, ..LOOK }, 0.0);
         assert!(bright[10][0] > 0.95, "fully lit at rest: {:?}", bright[10]);
@@ -281,27 +281,27 @@ mod tests {
 
     #[test]
     fn released_light_decays_and_seeks_clear_it() {
-        let (mut g, red) = (Glow::default(), [Color32::RED; 128]);
+        let (mut g, red) = (Glow::default(), [Color32::RED; crate::KEYS]);
         g.update(0, &one_key(60), &red, &LOOK);
         assert_eq!(g.level[60], 1.0);
         let half = (0.3 * std::f32::consts::LN_2 * 1e6) as u64;
-        g.update(half, &[false; 128], &red, &LOOK);
+        g.update(half, &[false; crate::KEYS], &red, &LOOK);
         assert!((g.level[60] - 0.5).abs() < 0.01, "{}", g.level[60]);
-        g.update(10, &[false; 128], &red, &LOOK);
+        g.update(10, &[false; crate::KEYS], &red, &LOOK);
         assert!(g.is_dark(), "a jump back starts over");
     }
 
     #[test]
     fn the_strip_peaks_at_the_key_and_tone_maps_below_one() {
-        let columns: [(f32, f32); 128] = std::array::from_fn(|p| (p as f32 / 128.0, (p + 1) as f32 / 128.0));
+        let columns: [(f32, f32); crate::KEYS] = std::array::from_fn(|p| (p as f32 / 128.0, (p + 1) as f32 / 128.0));
         let mut g = Glow::default();
-        g.update(0, &one_key(64), &[Color32::WHITE; 128], &LOOK);
+        g.update(0, &one_key(64), &[Color32::WHITE; crate::KEYS], &LOOK);
         let s = g.strip(&columns, 1280, &LOOK);
         let (at, near, far) = (s[645][0], s[665][0], s[700][0]);
         assert!(at > near && near > far, "{at} {near} {far}");
         assert!(far < 0.01, "two spreads (40 px) out it has faded: {far}");
         let bright = GlowLook { intensity: 3.0, ..LOOK };
-        g.update(0, &one_key(64), &[Color32::WHITE; 128], &bright);
+        g.update(0, &one_key(64), &[Color32::WHITE; crate::KEYS], &bright);
         let hot = g.strip(&columns, 1280, &bright)[645][0];
         assert!(hot > at && hot < 1.0, "more light is brighter but never past white: {at} {hot}");
     }

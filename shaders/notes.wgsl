@@ -113,9 +113,9 @@ fn vs_notes(input: VertexInput) -> VertexOutput {
     let vidx = input.vertex_index % 6u;
     let uv = vec2<f32>(f32((0x32u >> vidx) & 1u), f32((0x2Cu >> vidx) & 1u));
 
-    // Pitch is the low 7 bits; bit 7 = no start border, a negative length = no end border
+    // Pitch is the low 7 bits (bit 7 of a 256-key file's keys is the sign bit of start_us.y); bit 7 = no start border, a negative length = no end border
     // (the note is a piece of a longer one, cut by or exposed again by a newer note).
-    let key = note.key_color & 0x7Fu;
+    let key = (note.key_color & 0x7Fu) | ((note.start_us.y >> 24u) & 0x80u);
     let edges = select(1u, 0u, (note.key_color & 0x80u) != 0u) | select(2u, 0u, note.length < 0.0);
     let color_packed = note.key_color >> 8u;
     let key_pos = key_positions[key];
@@ -131,7 +131,7 @@ fn vs_notes(input: VertexInput) -> VertexOutput {
     // Absolute f32 seconds would lose visible detail in long songs at close zoom.
     // The top 16 bits of the high word are the whole note's length (bfloat16 seconds).
     let note_start = vec2<u32>(note.start_us.x, note.start_us.y & 0xFFFFu);
-    let whole_seconds = bitcast<f32>(note.start_us.y & 0xFFFF0000u);
+    let whole_seconds = bitcast<f32>(note.start_us.y & 0x7FFF0000u);
     let negative = note_start.y < globals.now_hi ||
         (note_start.y == globals.now_hi && note_start.x < globals.now_lo);
     let later = select(note_start, vec2<u32>(globals.now_lo, globals.now_hi), negative);

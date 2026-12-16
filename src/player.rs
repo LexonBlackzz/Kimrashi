@@ -617,7 +617,8 @@ impl Cursor {
     }
 }
 
-const SLOTS: usize = 16 * 128;
+/// A slot per channel and key (keys are 8 bits: 256-key files).
+const SLOTS: usize = 16 * 256;
 
 /// What to do with a due note-off of a sent note.
 #[derive(Debug, PartialEq)]
@@ -727,7 +728,7 @@ impl Skipper {
     }
 
     fn slot(ch: u8, key: u8) -> usize {
-        (ch as usize & 0x0F) * 128 + (key as usize & 0x7F)
+        (ch as usize & 0x0F) * 256 + key as usize
     }
 
     /// Decide whether to send a note-on at `time_us`. `end` is its end tick (None =
@@ -1854,6 +1855,7 @@ impl Player {
         if !self.out.is_open() {
             self.out = Output::open(&self.choice, self.omni.as_ref(), &self.svms);
         }
+        self.out.prepare_song(song.midi.pitch_range.map_or(0, |r| r.1));
 
         const UI_UPDATE: Duration = Duration::from_millis(33);
 
@@ -1952,6 +1954,7 @@ impl Player {
                         self.out = Output::Closed;
                         self.choice = choice;
                         self.out = Output::open(&self.choice, self.omni.as_ref(), &self.svms);
+                        self.out.prepare_song(song.midi.pitch_range.map_or(0, |r| r.1));
                         pending_seek = Some(self.clock.now_us());
                     }
                     PlayerCommand::SetSynthLimit(limit) => {
@@ -2647,7 +2650,7 @@ mod tests {
         for _ in 0..3 {
             // (tick, 0 = note-off, which goes first in a tick, and the message)
             let mut events: Vec<(u32, u8, u32)> = vec![];
-            let mut busy_until = [0u32; 16 * 128];
+            let mut busy_until = [0u32; SLOTS];
             let mut tick = 0u32;
             for _ in 0..300 {
                 tick += rnd(6) as u32;
@@ -2726,7 +2729,7 @@ mod tests {
         let (song, want) = load_random_song("engine_skip");
         let mut eng = Engine::new(Cursor::seek(&song, 0).cursor, Skipper::new(0, true));
         eng.skipper.interval_us = 600; // 100 us per tick: a key can sound every 6th tick
-        let (mut ons, mut offs) = ([0i32; 16 * 128], [0i32; 16 * 128]);
+        let (mut ons, mut offs) = ([0i32; SLOTS], [0i32; SLOTS]);
         let mut sent = 0;
         while let Some(tick) = eng.cur.next_tick() {
             let mut batch = vec![];

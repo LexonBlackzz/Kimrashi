@@ -91,6 +91,9 @@ fn create_timer_guard() -> TimerGuard {
     None
 }
 
+/// Keys a note can be on: 256-key MIDIs use the whole byte (see `parser::data_byte`).
+pub(crate) const KEYS: usize = 256;
+
 const DEFAULT_PITCH_MIN: u8 = 21;
 const DEFAULT_PITCH_MAX: u8 = 108;
 /// Arrow-key seek step.
@@ -519,8 +522,8 @@ impl NoteSegment {
 /// Push `note`, or merge it into the last note pushed on its key (see `absorb`).
 /// `last` holds, per key, the index in `out` of the last note pushed there; only
 /// those from `base` on count (earlier ones belong to other tracks).
-fn push_culled(out: &mut Vec<NoteSegment>, last: &mut [usize; 128], base: usize, note: NoteSegment) {
-    let k = note.pitch as usize & 127;
+fn push_culled(out: &mut Vec<NoteSegment>, last: &mut [usize; crate::KEYS], base: usize, note: NoteSegment) {
+    let k = note.pitch as usize;
     let prev = if last[k] >= base { out.get_mut(last[k]) } else { None };
     if !prev.is_some_and(|prev| note.absorb(prev)) {
         last[k] = out.len();
@@ -531,7 +534,7 @@ fn push_culled(out: &mut Vec<NoteSegment>, last: &mut [usize; 128], base: usize,
 /// What one worker decoded, over a run of tracks.
 struct Decoded {
     notes: Vec<NoteSegment>,
-    last: [usize; 128],
+    last: [usize; crate::KEYS],
     /// Records looked at.
     scanned: usize,
     updates: Vec<NoteSegment>,
@@ -539,7 +542,7 @@ struct Decoded {
 
 impl Decoded {
     fn new(notes: Vec<NoteSegment>) -> Self {
-        Self { notes, last: [usize::MAX; 128], scanned: 0, updates: Vec::new() }
+        Self { notes, last: [usize::MAX; crate::KEYS], scanned: 0, updates: Vec::new() }
     }
 }
 
@@ -550,7 +553,7 @@ struct NotePage {
     notes: Vec<NoteSegment>,
     first: usize,
     expiry: u64,
-    pitches: [u64; 2],
+    pitches: [u64; 4],
 }
 
 #[derive(Default, Debug)]
@@ -595,7 +598,7 @@ impl NoteWindow {
             self.first_live = self.first_live.min(p);
             let page = self.pages[p].get_or_insert_with(|| NotePage {
                 notes: vec![NoteSegment { source: 0, start_us: 0, end_us: 0, track: 0, channel: 0, pitch: 0 }; offset],
-                first: offset, expiry: 0, pitches: [0; 2],
+                first: offset, expiry: 0, pitches: [0; 4],
             });
             let count = notes.len().min(NOTE_PAGE - offset);
             page.notes.reserve(count);
@@ -617,8 +620,8 @@ impl NoteWindow {
         page.expiry = page.expiry.max(note.end_us + NOTE_HOLD_MICROS);
     }
     /// Releases due pages. Returns the pitches they held and their notes' total length (see `total_len_us`).
-    fn expire(&mut self, now: u64) -> ([u64; 2], u64) {
-        let mut pitches = [0; 2];
+    fn expire(&mut self, now: u64) -> ([u64; 4], u64) {
+        let mut pitches = [0; 4];
         let mut len_us = 0u64;
         // Only pages that are due are visited; scanning every page grew with the song.
         // A page is ~50 KB to free; a sustained note ending can expire tens of thousands at
@@ -634,7 +637,7 @@ impl NoteWindow {
             let page = self.pages[p].take().unwrap();
             self.live -= page.notes.len() - page.first;
             len_us = page.notes[page.first..].iter().fold(len_us, |a, n| a.saturating_add(n.end_us.saturating_sub(n.start_us)));
-            for k in 0..2 { pitches[k] |= page.pitches[k]; }
+            for k in 0..4 { pitches[k] |= page.pitches[k]; }
             self.retired.push_back((p * NOTE_PAGE + page.first, p * NOTE_PAGE + page.notes.len()));
         }
         while self.pages.get(self.first_live).is_some_and(|page| page.is_none()) { self.first_live += 1; }
@@ -1140,12 +1143,12 @@ fn decode_keys(song: &SongData, readers: &mut [TrackReader], now_us: u64, reach:
     let scanned = parts.iter().map(|p| p.scanned).sum();
     let group = parts.len().div_ceil(64).max(1);
     let groups: Vec<Vec<Vec<NoteSegment>>> = parts.par_chunks(group).map(|tracks| {
-        let mut keys: Vec<Vec<NoteSegment>> = vec![Vec::new(); 128];
-        for t in tracks { for &n in &t.notes { keys[n.pitch as usize & 127].push(n); } }
+        let mut keys: Vec<Vec<NoteSegment>> = vec![Vec::new(); crate::KEYS];
+        for t in tracks { for &n in &t.notes { keys[n.pitch as usize].push(n); } }
         keys
     }).collect();
     drop(parts); // the per-key copies replace them; don't hold both
-    let keys = (0..128usize).into_par_iter().map(|k| {
+    let keys = (0..crate::KEYS).into_par_iter().map(|k| {
         let mut v = Vec::with_capacity(groups.iter().map(|g| g[k].len()).sum());
         for g in &groups { v.extend_from_slice(&g[k]); }
         v.sort_by_key(|n| n.start_us); // stable: ties keep track order
@@ -1172,11 +1175,11 @@ fn decode_tracks_from(song: &SongData, readers: &mut [TrackReader], now_us: u64,
     out.notes.reserve(parts.iter().map(|p| p.notes.len()).sum());
     for part in parts { out.notes.extend(part.notes); }
     out.notes.par_sort_by_key(|n| n.start_us);
-    let mut last = [usize::MAX; 128];
+    let mut last = [usize::MAX; crate::KEYS];
     let mut w = 0;
     for r in 0..out.notes.len() {
         let note = out.notes[r];
-        let k = note.pitch as usize & 127;
+        let k = note.pitch as usize;
         if last[k] == usize::MAX || !note.absorb(&mut out.notes[last[k]]) {
             out.notes[w] = note;
             last[k] = w;
@@ -1290,7 +1293,7 @@ impl FlattenKey {
 /// Turn a chunk of decoded notes (sorted by start) into the visible segments of every key.
 fn flatten_chunk(keys: &mut [FlattenKey], decoded: Decoded, horizon: u64, now: u64) -> Decoded {
     let mut buckets: Vec<Vec<NoteSegment>> = vec![Vec::new(); keys.len()];
-    for note in decoded.notes { buckets[note.pitch as usize & 127].push(note); }
+    for note in decoded.notes { buckets[note.pitch as usize].push(note); }
     flatten_buckets(keys, buckets, decoded.scanned, horizon, now)
 }
 
@@ -1471,7 +1474,7 @@ struct VisibleNotes {
     /// Notes in `window` after the last sweep of finished ones, and frames since.
     alive: usize,
     frames_since_sweep: u32,
-    keys: [KeyNotes; 128],
+    keys: [KeyNotes; crate::KEYS],
     indexed: usize,
     compact_from: usize,
     max_len_us: u64,
@@ -1611,7 +1614,7 @@ impl VisibleNotes {
             let resume = song.seek.get().and_then(|index| index.resume(song.tempo.time_to_tick(now_us)));
             let mut readers = resume.as_ref().map_or_else(|| vec![TrackReader::default(); song.midi.tracks.len()], |r| r.readers.to_vec());
             let enabled = self.tracks.as_deref().map_or_else(|| render_tracks(song), <[bool]>::to_vec);
-            let mut flatten = self.collapse_overlaps.then(|| (0..128).map(|_| FlattenKey::default()).collect::<Vec<_>>());
+            let mut flatten = self.collapse_overlaps.then(|| (0..crate::KEYS).map(|_| FlattenKey::default()).collect::<Vec<_>>());
             let snap = self.snap.filter(|_| flatten.is_some());
             let reach = window_end.saturating_add(SYNC_AHEAD_US);
             let reach = snap.map_or(reach, |g| g.split(reach, 0));
@@ -1621,7 +1624,7 @@ impl VisibleNotes {
             let cutoff = song.tempo.tick_to_time_approx(song.tempo.time_to_tick(window_end), &mut 0);
             let first_future = decoded.notes.partition_point(|n| n.start_us < cutoff);
             let prepared = decoded.notes.split_off(first_future);
-            let mut sizes = [0usize; 128];
+            let mut sizes = [0usize; crate::KEYS];
             for note in decoded.notes.iter().chain(&prepared) { sizes[note.pitch as usize] += 1; }
             for (key, size) in self.keys.iter_mut().zip(sizes) {
                 let size = size.saturating_mul(2);
@@ -1769,8 +1772,8 @@ impl VisibleNotes {
         let window = &mut self.window;
         // Resume where the last frame ran out: restarting at key 0 starved the high keys,
         // since a finished key is re-armed by the next expiring page.
-        for n in 0..128 {
-            let k = (self.compact_from + n) % 128;
+        for n in 0..KEYS {
+            let k = (self.compact_from + n) % KEYS;
             if budget == 0 { self.compact_from = k; break; }
             let key = &mut self.keys[k];
             if key.compact.is_none() && key.prune {
@@ -1819,19 +1822,19 @@ impl VisibleNotes {
     }
 
     fn index_until(&mut self, first: usize, end: usize) {
-        let counts: [usize; 128] = std::array::from_fn(|k| self.keys[k].indices.len());
+        let counts: [usize; crate::KEYS] = std::array::from_fn(|k| self.keys[k].indices.len());
         if first == 0 {
             self.max_len_us = 0;
             self.total_len_us = 0;
             self.last_visible = usize::MAX;
-            let mut sizes = [0usize; 128];
-            for (_, note) in self.window.entries_range(0, end) { sizes[note.pitch as usize & 127] += 1; }
+            let mut sizes = [0usize; crate::KEYS];
+            for (_, note) in self.window.entries_range(0, end) { sizes[note.pitch as usize] += 1; }
             for (key, size) in self.keys.iter_mut().zip(sizes) {
                 key.indices.reserve(size);
             }
             if end > 50_000 {
                 for (i, note) in self.window.entries_range(0, end) {
-                    self.keys[note.pitch as usize & 127].indices.push(i);
+                    self.keys[note.pitch as usize].indices.push(i);
                     self.max_len_us = self.max_len_us.max(note.end_us - note.start_us);
                     self.total_len_us = self.total_len_us.saturating_add(note.end_us - note.start_us);
                 }
@@ -1850,9 +1853,9 @@ impl VisibleNotes {
         }
         if end - first > 20_000 {
             // A dense passage: bucket the new notes by key, then each key takes its own.
-            let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); 128];
+            let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); crate::KEYS];
             for (i, note) in self.window.entries_range(first, end) {
-                buckets[note.pitch as usize & 127].push(i);
+                buckets[note.pitch as usize].push(i);
                 self.max_len_us = self.max_len_us.max(note.end_us - note.start_us);
                 self.total_len_us = self.total_len_us.saturating_add(note.end_us - note.start_us);
             }
@@ -1865,7 +1868,7 @@ impl VisibleNotes {
             return;
         }
         for (i, note) in self.window.entries_range(first, end) {
-            self.keys[note.pitch as usize & 127].push(i, note);
+            self.keys[note.pitch as usize].push(i, note);
             self.max_len_us = self.max_len_us.max(note.end_us - note.start_us);
             self.total_len_us = self.total_len_us.saturating_add(note.end_us - note.start_us);
         }
@@ -2669,7 +2672,7 @@ fn build_note_instances(
     // Rows at the perspective view's times (see `row_times`); `Perspective::OFF` = even rows.
     perspective: Perspective,
     instances: &mut Arc<gpu::InstanceRing>,
-) -> ([bool; 128], [Color32; 128]) {
+) -> ([bool; crate::KEYS], [Color32; crate::KEYS]) {
     if visible.instance_ring_id != instances.id() {
         *instances = Arc::new(gpu::InstanceRing::default());
         visible.instance_ring_id = instances.id();
@@ -2684,8 +2687,8 @@ fn build_note_instances(
         for slot in visible.retired_slots.drain(..) { ring.release(slot.id, slot.version); }
     }
     visible.build_profile[4] = t_retire.elapsed();
-    let mut active_keys = [false; 128];
-    let mut active_colors = [Color32::TRANSPARENT; 128];
+    let mut active_keys = [false; crate::KEYS];
+    let mut active_colors = [Color32::TRANSPARENT; crate::KEYS];
     // A key lights for a note sounding now or started since the last frame: notes shorter than a
     // frame would otherwise light it only when one happens to span a frame's instant.
     let since = visible.lit_since(now_us);
@@ -2886,7 +2889,7 @@ mod tests {
     fn culls_only_fully_hidden_notes() {
         let n = |start_us, end_us, pitch| NoteSegment { source: 0, start_us, end_us, track: 0, channel: 0, pitch };
         let mut out = vec![];
-        let mut last = [usize::MAX; 128];
+        let mut last = [usize::MAX; crate::KEYS];
         push_culled(&mut out, &mut last, 0, n(0, 500, 60));
         push_culled(&mut out, &mut last, 0, n(10, 500, 60)); // visible sliver stays
         push_culled(&mut out, &mut last, 0, n(20, 300, 60));
@@ -2910,6 +2913,33 @@ mod tests {
         ).unwrap());
         let tempo = Arc::new(song::TempoMap::from_midi(&midi));
         VisualSong::new(Arc::new(SongData { path: String::new(), midi, tempo, load_time: Duration::ZERO, seek: Default::default() }))
+    }
+
+    /// A 256-key file decodes to notes on keys 128..=255, the pitch range covers them, and
+    /// every key lands in its own column (the keyboard is 256 wide).
+    #[test]
+    fn keys_above_127_are_decoded_and_laid_out() {
+        let keys = [60u8, 128, 155, 200, 255];
+        let mut file = b"MThd\0\0\0\x06\0\x01\0\x01\x01\xe0".to_vec();
+        let mut body = vec![];
+        for &k in &keys { body.extend_from_slice(&[0, 0x90, k, 100, 0x9e, 0, 0x80, k, 0]); }
+        body.extend_from_slice(&[0, 0xff, 0x2f, 0]);
+        file.extend_from_slice(b"MTrk");
+        file.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        file.extend_from_slice(&body);
+        let midi = Arc::new(parser::MidiFile::parse_stream(
+            Box::new(parser::Plain(std::io::Cursor::new(file))), 127, &parser::Progress::default(),
+        ).unwrap());
+        assert_eq!(midi.pitch_range, Some((60, 255)));
+        let tempo = Arc::new(song::TempoMap::from_midi(&midi));
+        let song = VisualSong::new(Arc::new(SongData { path: String::new(), midi, tempo, load_time: Duration::ZERO, seek: Default::default() }));
+        assert_eq!((song.pitch_min, song.pitch_max), (21, 255));
+        let mut readers = vec![TrackReader::default(); song.data.midi.tracks.len()];
+        let (by_key, _) = decode_keys(&song.data, &mut readers, 0, 100_000_000, None);
+        for &k in &keys { assert_eq!(by_key[k as usize].len(), 1, "key {k}"); assert!(by_key[k as usize].iter().all(|n| n.pitch == k)); }
+        assert_eq!(by_key.iter().map(|v| v.len()).sum::<usize>(), keys.len());
+        let columns = ui::key_columns(true, song.pitch_min, song.pitch_max);
+        for w in keys.windows(2) { assert!(columns[w[0] as usize].0 < columns[w[1] as usize].0); }
     }
 
     fn indexed(mut notes: Vec<NoteSegment>, force_pixels: bool) -> VisibleNotes {
@@ -3249,7 +3279,7 @@ mod tests {
     }
 
     fn flatten_all(notes: &[NoteSegment], horizon: u64) -> Vec<NoteSegment> {
-        let mut keys: Vec<_> = (0..128).map(|_| FlattenKey::default()).collect();
+        let mut keys: Vec<_> = (0..crate::KEYS).map(|_| FlattenKey::default()).collect();
         let mut sorted = notes.to_vec();
         sorted.sort_by_key(|n| n.start_us); // stable: ties keep track order
         flatten_chunk(&mut keys, Decoded::new(sorted), horizon, 0).notes
@@ -3283,7 +3313,7 @@ mod tests {
     #[test]
     fn flatten_extends_an_open_segment_across_chunks() {
         let n = |start_us, end_us| NoteSegment { source: 0, start_us, end_us, track: 0, channel: 0, pitch: 60 };
-        let mut keys: Vec<_> = (0..128).map(|_| FlattenKey::default()).collect();
+        let mut keys: Vec<_> = (0..crate::KEYS).map(|_| FlattenKey::default()).collect();
         let first = flatten_chunk(&mut keys, Decoded::new(vec![n(10, 300)]), 100, 0);
         assert_eq!(first.notes.len(), 1);
         assert_eq!((first.notes[0].start_us, first.notes[0].end_us), (10, 100));
@@ -3365,7 +3395,7 @@ mod tests {
         notes.sort_by_key(|n| (n.start_us, n.source));
         let mut whole = flatten_all(&notes, 10_000_000);
         // Same notes fed 7 ms at a time; a consumer keeps segments by id and applies updates.
-        let mut keys: Vec<_> = (0..128).map(|_| FlattenKey::default()).collect();
+        let mut keys: Vec<_> = (0..crate::KEYS).map(|_| FlattenKey::default()).collect();
         let mut store: std::collections::HashMap<NoteId, NoteSegment> = Default::default();
         let step = 7_000u64;
         let mut horizon = step;

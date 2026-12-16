@@ -31,7 +31,7 @@ pub fn key_height(total_h: f32, w: f32, lo: u8, hi: u8) -> f32 {
 
 /// Pixel columns `(pitch, left, right)` of the white and the sharp keys across `(x0, w)`: from the notes'
 /// `columns` when they follow the keys, else whites evenly spread with sharps on the lines between.
-pub fn layout(columns: Option<&[(f32, f32); 128]>, lo: u8, hi: u8, x0: f32, w: f32) -> (Vec<(u8, f32, f32)>, Vec<(u8, f32, f32)>) {
+pub fn layout(columns: Option<&[(f32, f32); crate::KEYS]>, lo: u8, hi: u8, x0: f32, w: f32) -> (Vec<(u8, f32, f32)>, Vec<(u8, f32, f32)>) {
     let black = crate::is_black_key;
     let count = (lo..=hi).filter(|&p| !black(p)).count().max(1) as f32;
     let white_w = w / count;

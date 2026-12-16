@@ -41,7 +41,12 @@ pub struct NoteInstance {
 }
 
 impl NoteInstance {
+    /// The key (0..=255).
+    #[inline(always)]
+    pub fn key(&self) -> usize { (self.key_color & 0x7F | self.start_us[1] >> 24 & 0x80) as usize }
+
     /// Pitch fills the low 7 bits of `key_color` (bit 7 = no start border), colour the top 24.
+    /// Pitch bit 7 (keys 128..255 of a 256-key file) rides in the sign bit of the start's high word.
     /// A negative `len` means no end border (a piece of a longer note). The top 16 bits of
     /// the start's high word hold the whole note's length in seconds as a bfloat16, which the
     /// shader uses to darken thin notes; starts therefore must fit in 48 bits.
@@ -49,11 +54,11 @@ impl NoteInstance {
         let len = ((note.end_us - note.start_us) as f32 / 1e6).max(0.000_1);
         let whole = (whole_us as f32 / 1e6).to_bits() >> 16;
         Self {
-            start_us: [note.start_us as u32, ((note.start_us >> 32) as u32 & 0xFFFF) | whole << 16],
+            start_us: [note.start_us as u32, ((note.start_us >> 32) as u32 & 0xFFFF) | whole << 16 | (note.pitch as u32 >> 7) << 31],
             // A cut end runs 2 us under the newer note that cut it (drawn in front), so a pixel
             // centre on the cut belongs to the newer note whatever the f32 rounding of the edge.
             len: if note.channel & crate::NO_END_BORDER != 0 { -(len + 2e-6) } else { len },
-            key_color: note.pitch as u32 | if note.channel & crate::NO_START_BORDER != 0 { 0x80 } else { 0 }
+            key_color: (note.pitch & 0x7F) as u32 | if note.channel & crate::NO_START_BORDER != 0 { 0x80 } else { 0 }
                 | ((color.r() as u32) << 24) | ((color.g() as u32) << 16) | ((color.b() as u32) << 8),
         }
     }
@@ -223,7 +228,7 @@ impl InstanceRing {
         let mut found: [Vec<usize>; 2] = Default::default();
         for pos in 0..self.order.len() {
             let note = &self.slots[self.order[pos] as usize];
-            let class = !(piano && crate::is_black_key((note.key_color & 0x7F) as u8)) as usize;
+            let class = !(piano && crate::is_black_key(note.key() as u8)) as usize;
             if found[class].len() < want {
                 found[class].push(pos);
                 if class == 0 && found[0].len() == want { break; }
@@ -917,14 +922,14 @@ impl GridState {
         let (rows, cols) = (rows as u32, cols as u32);
         let max = device.limits().max_texture_dimension_2d;
         if rows == 0 || cols == 0 || rows > max || cols > max { return false; }
-        let bits: Vec<u32> = keys[..128].iter().flat_map(|k| [k.left.to_bits(), k.right.to_bits()]).collect();
+        let bits: Vec<u32> = keys[..crate::KEYS].iter().flat_map(|k| [k.left.to_bits(), k.right.to_bits()]).collect();
         if self.textures.as_ref().is_none_or(|t| t.0 != rows || t.1 != cols) {
             let texture = |label, width, height| device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label), size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
                 mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Uint,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
             });
-            let (grid, column) = (texture("grid.cells", rows, 128), texture("grid.columns", cols, 1));
+            let (grid, column) = (texture("grid.cells", rows, crate::KEYS as u32), texture("grid.columns", cols, 1));
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("grid.bind_group"), layout: &self.pipeline.get_bind_group_layout(0),
                 entries: &[
@@ -962,7 +967,7 @@ impl GridState {
         self.painted_from = Some((Arc::downgrade(data), view));
         UPLOAD[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if self.painted {
-            write(grid, &self.texels, rows, 128);
+            write(grid, &self.texels, rows, crate::KEYS as u32);
             UPLOAD[2].fetch_add(1, Ordering::Relaxed);
             UPLOAD[3].fetch_add(self.texels.len() as u64 * 4, Ordering::Relaxed);
         }
@@ -986,8 +991,10 @@ fn grid_columns(keys: &[KeyPosition; 256], cols: usize, out: &mut Vec<[u8; 4]>) 
     out.clear();
     out.resize(cols, [255, 255, 0, 0]);
     let n = cols as f32;
-    for (key, k) in keys[..128].iter().enumerate() {
+    for (key, k) in keys[..crate::KEYS].iter().enumerate() {
         let (lo, hi) = (pixel_span(k.left * n, cols), pixel_span(k.right * n, cols));
+        // 255 means none in `out`, so key 255 can't be drawn from the grid.
+        if key == 255 && hi > lo { return false; }
         let kind = crate::is_black_key(key as u8) as usize;
         for c in &mut out[lo..hi.max(lo)] {
             if c[kind] != 255 { return false; }
@@ -1008,18 +1015,18 @@ fn rows_up_to_3(d: f32) -> u8 { (d >= 1.0) as u8 + (d >= 2.0) as u8 + (d >= 3.0)
 #[derive(Default)]
 struct KeyCells { notes: Vec<NoteInstance>, done: Vec<u64> }
 
-/// Fills `texels` (128 keys x `rows`) with the frontmost of `ring`'s notes at each row, its ends
+/// Fills `texels` (`KEYS` keys x `rows`) with the frontmost of `ring`'s notes at each row, its ends
 /// computed as the note shader computes them: RGB colour; alpha bits 0-1 whole rows from its start
 /// border to the row's centre (up to 3; 3 without a border), bits 2-3 the same to its end border, bit
 /// 4 thin, bit 5 a note. False if no note shows. Keys are painted in parallel, each from its own
 /// notes, so a key's work stays in a few kilobytes.
 fn paint_grid(ring: &InstanceRing, g: &GlobalsUniform, rows: usize, texels: &mut Vec<[u8; 4]>, keys: &mut Vec<KeyCells>) -> bool {
     use rayon::prelude::*;
-    keys.resize_with(128, Default::default);
+    keys.resize_with(crate::KEYS, Default::default);
     for key in keys.iter_mut() { key.notes.clear(); }
-    for note in ring.iter() { keys[(note.key_color & 0x7F) as usize].notes.push(*note); }
+    for note in ring.iter() { keys[note.key()].notes.push(*note); }
     texels.clear();
-    texels.resize(rows * 128, [0; 4]);
+    texels.resize(rows * crate::KEYS, [0; 4]);
     texels.par_chunks_mut(rows).zip(keys.par_iter_mut())
         .map(|(cells, key)| !key.notes.is_empty() && paint_key(&key.notes, &mut key.done, g, cells))
         .reduce(|| false, |a, b| a || b)
@@ -1063,7 +1070,7 @@ fn paint_key_with(notes: &[NoteInstance], done: &mut Vec<u64>, g: &GlobalsUnifor
     // Instances come front to back: the first to reach a row keeps it, as the depth test does.
     for note in notes {
         let start = note.start_us[0] as u64 | ((note.start_us[1] & 0xFFFF) as u64) << 32;
-        let whole = f32::from_bits(note.start_us[1] & 0xFFFF_0000);
+        let whole = f32::from_bits(note.start_us[1] & 0x7FFF_0000);
         let edges = (note.key_color & 0x80 == 0) as u32 | ((note.len >= 0.0) as u32) << 1;
         let length = note.len.abs();
         let delta = start.abs_diff(now) as f32;
@@ -1385,6 +1392,22 @@ mod tests {
         let mut columns = Vec::new();
         assert!(grid_columns(&positions, 1920, &mut columns));
         assert!(columns.iter().any(|c| c[0] != 255 && c[1] != 255));
+    }
+
+    /// Key bit 7 rides in the start's sign bit and does not disturb the rest of the instance.
+    #[test]
+    fn instance_keeps_all_eight_key_bits() {
+        for pitch in [0u8, 60, 127, 128, 155, 200, 255] {
+            for (start, whole) in [(0u64, 0u64), (123_456_789_012, 7_000_000)] {
+                let note = crate::NoteSegment { source: 0, start_us: start, end_us: start + 2_000_000, track: 0, channel: 0, pitch };
+                let n = NoteInstance::new(&note, egui::Color32::from_rgb(10, 20, 30), whole);
+                assert_eq!(n.key(), pitch as usize);
+                assert_eq!(n.key_color & 0x80, 0, "no start border bit");
+                assert_eq!(n.start_us[0] as u64 | ((n.start_us[1] & 0xFFFF) as u64) << 32, start);
+                let w = f32::from_bits(n.start_us[1] & 0x7FFF_0000);
+                assert!(w >= 0.0 && (whole == 0) == (w == 0.0));
+            }
+        }
     }
 
     #[test]

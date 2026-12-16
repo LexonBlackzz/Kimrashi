@@ -328,8 +328,8 @@ impl TrackReader {
         }
         let status = self.running;
         let rec = match status & 0xF0 {
-            0x90 => {
-                let key = data[p];
+            0x80 | 0x90 => {
+                let key = data[p] | (!status & 0x10) << 3;
                 p += 1;
                 if v & 1 != 0 {
                     self.vel = data[p];
@@ -1369,12 +1369,16 @@ impl<'a> Packer<'a> {
         let new_dur = dur != self.running_dur;
         put_vlv(data, delta | new_vel as u64 | (new_dur as u64) << 1);
         let long_delta = data.len() - start > 1;
-        let new_status = p.status != self.running;
+        // A key from 128 up (a 256-key file) is stored as status 0x8n and key - 128: the
+        // high bit of the key byte tells a status byte from data. Note-offs are never
+        // stored, so 0x8n is free here.
+        let status = if p.d1 >= 128 { p.status & 0x0F | 0x80 } else { p.status };
+        let new_status = status != self.running;
         if new_status {
-            data.push(p.status);
-            self.running = p.status;
+            data.push(status);
+            self.running = status;
         }
-        data.push(p.d1);
+        data.push(p.d1 & 0x7F);
         if new_vel {
             data.push(vel);
             self.running_vel = vel;
@@ -1575,8 +1579,8 @@ struct Sequencer<'a> {
     arena: Vec<u8>,
     /// Open notes per channel+key: a FIFO as a linked list through `Pending::next`
     /// (head/tail sequence numbers; the queue's front is `base`).
-    head: [u32; 16 * 128],
-    tail: [u32; 16 * 128],
+    head: [u32; 16 * 256],
+    tail: [u32; 16 * 256],
     base: u32,
     note_count: u64,
     pitch_range: Option<(u8, u8)>,
@@ -1592,8 +1596,8 @@ impl<'a> Sequencer<'a> {
         Sequencer {
             queue,
             arena: Vec::new(),
-            head: [Self::NONE; 16 * 128],
-            tail: [Self::NONE; 16 * 128],
+            head: [Self::NONE; 16 * 256],
+            tail: [Self::NONE; 16 * 256],
             base: 0,
             note_count: 0,
             pitch_range: None,
@@ -1604,7 +1608,7 @@ impl<'a> Sequencer<'a> {
     #[inline]
     fn event(&mut self, tick: u32, status: u8, d1: u8, d2: u8, emit: &mut impl FnMut(&Pending, &[u8])) {
         const NONE: u32 = Sequencer::NONE;
-        let slot = (status as usize & 0x0F) * 128 + (d1 as usize & 0x7F);
+        let slot = (status as usize & 0x0F) * 256 + d1 as usize;
         let mut p = Pending { tick, end: 0, next: NONE, status, d1, d2 };
         match status & 0xF0 {
             0x90 if d2 > 0 => {
@@ -1677,7 +1681,7 @@ impl<'a> Sequencer<'a> {
             // (every queue entry before the first open note has been emitted)
             let Some(front) = self.queue.front_mut() else { return };
             front.end = tick;
-            let slot = (front.status as usize & 0x0F) * 128 + (front.d1 as usize & 0x7F);
+            let slot = (front.status as usize & 0x0F) * 256 + front.d1 as usize;
             self.head[slot] = front.next;
             if front.next == Self::NONE {
                 self.tail[slot] = Self::NONE;
@@ -1702,6 +1706,13 @@ impl<'a> Sequencer<'a> {
             emit(&p, &self.arena);
         }
     }
+}
+
+/// A channel event's first data byte. Note events keep all 8 bits: 256-key files put keys
+/// 128..255 there (after an explicit status byte). Everything else is 7-bit.
+#[inline(always)]
+fn data_byte(status: u8, b: u8) -> u8 {
+    if status & 0xE0 == 0x80 { b } else { b & 0x7F }
 }
 
 /// Walk a track, calling `f` for channel events and tempo changes.
@@ -1732,7 +1743,7 @@ fn walk_raw_track<R: Read>(
             }
             let s = w[c + 1];
             let (status, at) = if s >= 0x80 { (s, c + 2) } else { (running_status, c + 1) };
-            let d1 = w[at] & 0x7F;
+            let d1 = data_byte(status, w[at]);
             let (d2, used) = match status & 0xF0 {
                 0x80 | 0x90 | 0xA0 | 0xB0 | 0xE0 => (w[at + 1] & 0x7F, 2),
                 0xC0 | 0xD0 => (0, 1),
@@ -1776,7 +1787,7 @@ fn walk_raw_track<R: Read>(
                 if cursor + 2 > len {
                     return Err("Unexpected end of track in 2-byte MIDI event".into());
                 }
-                let (d1, d2) = (w[cursor] & 0x7F, w[cursor + 1] & 0x7F);
+                let (d1, d2) = (data_byte(status, w[cursor]), w[cursor + 1] & 0x7F);
                 f(abs_tick, RawEvent::Channel { status, d1, d2 });
                 cursor += 2;
             }
@@ -2055,6 +2066,50 @@ mod tests {
                 n += 1;
             }
             assert_eq!(n, 2000);
+        }
+    }
+
+    /// A 256-key file: keys 128..=255 are the whole note byte after an explicit status. They keep
+    /// their key through packing (stored as status 0x8n), whichever way the track is read, and
+    /// ordinary notes around them are unaffected.
+    #[test]
+    fn keys_above_127_survive_packing() {
+        let keys = [60u8, 128, 200, 255, 127, 130, 255, 61];
+        let mut raw = vec![];
+        let mut want = vec![];
+        for (i, &key) in keys.iter().enumerate() {
+            let ch = (i % 2) as u8;
+            // note-on, note-off after 5 ticks (the second one as note-on with velocity 0)
+            raw.extend_from_slice(&[0x00, 0x90 | ch, key, 100, 0x05]);
+            raw.extend_from_slice(&if i % 3 == 0 { [0x90 | ch, key, 0] } else { [0x80 | ch, key, 64] });
+            want.push((i as u32 * 5, ch, key));
+        }
+        // a controller value with the high bit set stays 7 bits
+        raw.extend_from_slice(&[0x00, 0xB0, 7, 0x85]);
+        // a delta that needs the general path
+        raw.extend_from_slice(&[0x81, 0x00, 0x90, 250, 90, 0x01, 0x80, 250, 0]);
+        want.push((8 * 5 + 128, 0, 250));
+        for window in [16usize, 1 << 10] {
+            let dedup = Dedup::new();
+            let t = pack_raw(&raw, window, &mut Scratch::default(), &dedup);
+            let m = MidiFile::assemble(96, [vec![t]], dedup, 0, Default::default());
+            assert_eq!(m.pitch_range, Some((60, 255)), "window {window}");
+            assert_eq!(m.note_count, keys.len() as u64 + 1);
+            let mut r = TrackReader::default();
+            let mut got = vec![];
+            while let Some((tick, rec)) = r.next(m.track(0)) {
+                match rec {
+                    Record::Note { ch, key, vel, dur } => {
+                        assert_eq!(vel, 127.min(if key == 250 { 90 } else { 100 }));
+                        assert_eq!(dur, Some(if key == 250 { 1 } else { 5 }));
+                        got.push((tick, ch, key));
+                    }
+                    Record::Other { status, d1, d2 } => assert_eq!((status, d1, d2), (0xB0, 7, 5)),
+                    Record::Sysex { .. } => panic!(),
+                }
+            }
+            assert_eq!(got.len(), want.len(), "window {window}");
+            assert_eq!(got, want, "window {window}");
         }
     }
 
