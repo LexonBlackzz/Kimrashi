@@ -124,6 +124,8 @@ pub struct Settings {
     pub skip_notes: bool,
     /// One synth voice per channel+key: overlapping notes on a sounding key merge into it.
     pub collapse_stacks: bool,
+    /// Collapse stacks' minimum re-strike gap per channel+key (ms).
+    pub collapse_ms: f32,
     /// Max note-ons/s to the synth; `SYNTH_LIMIT_OFF` = no limit.
     pub synth_limit: f64,
     pub svms_batch: bool,
@@ -190,6 +192,7 @@ impl Default for Settings {
             output: String::new(),
             skip_notes: true,
             collapse_stacks: false,
+            collapse_ms: 1.0,
             synth_limit: SYNTH_LIMIT_OFF,
             svms_batch: false,
             svms_direct: true,
@@ -209,6 +212,11 @@ fn dir() -> Option<std::path::PathBuf> {
 }
 
 impl Settings {
+    /// What `PlayerCommand::SetCollapse` takes: the gap in us, 0 = off.
+    pub fn collapse_us(&self) -> u64 {
+        if self.collapse_stacks { (self.collapse_ms * 1000.0) as u64 } else { 0 }
+    }
+
     /// The key glow's look, when it or the rainbow bar (which runs on the same key light) is on.
     pub fn glow_look(&self) -> Option<crate::glow::GlowLook> {
         (self.glow || self.glow_bar).then_some(crate::glow::GlowLook { glow: self.glow, intensity: self.glow_intensity, decay: self.glow_decay,

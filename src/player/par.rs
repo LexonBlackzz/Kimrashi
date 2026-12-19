@@ -743,7 +743,7 @@ impl Engine {
         let par = self.par.as_mut().expect("process_window needs enter_parallel");
         let Some(first) = par.next_tick() else { return };
         let end = end_tick.min(first.saturating_add(MAX_WINDOW_TICKS)).max(first + 1);
-        let (interval, collapse) = (self.skipper.interval_us, self.skipper.collapse);
+        let interval = self.skipper.interval_us;
         let mut clock = Instant::now();
         let mut lap = |par: &mut Parallel, i: usize| {
             par.spent[i] += clock.elapsed();
@@ -763,7 +763,6 @@ impl Engine {
             team.run(&|p| {
                 let mut part = parts[p].lock().unwrap();
                 part.skipper.interval_us = interval;
-                part.skipper.collapse = collapse;
                 part.run(&views, p, first, end, time);
             });
         }

@@ -566,19 +566,32 @@ impl AppState {
                         ui.end_row();
                         shown += 1;
                     }
-                    if show(Audio, "Collapse stacks overlapping notes voices") {
+                    if show(Audio, "Collapse stacks overlapping notes voices gap") {
                         ui.label("Collapse stacks");
-                        if ui
-                            .checkbox(&mut c.collapse_stacks, "One voice per channel and key")
+                        let mut changed = ui
+                            .checkbox(&mut c.collapse_stacks, "")
                             .on_hover_text(
-                                "A note that starts while the same channel and key is already \
-                                 sounding joins that voice instead of starting another; the key is \
-                                 released when the last of them ends. Stacked notes stop eating \
-                                 polyphony, which often sounds fuller.",
+                                "Each channel and key is struck at most once per gap: quicker \
+                                 re-strikes join the sounding voice (released when the last of them \
+                                 ends). Like a notes-per-second limit that follows the song's \
+                                 density, so there's nothing to retune between dense and light \
+                                 passages.",
                             )
-                            .changed()
-                        {
-                            let _ = self.cmd_tx.send(PlayerCommand::SetCollapse(c.collapse_stacks));
+                            .changed();
+                        ui.end_row();
+                        ui.label("Collapse gap");
+                        changed |= ui
+                            .add_enabled(
+                                c.collapse_stacks,
+                                egui::Slider::new(&mut c.collapse_ms, 0.1..=100.0)
+                                    .logarithmic(true)
+                                    .suffix(" ms")
+                                    .max_decimals(2),
+                            )
+                            .on_hover_text("Shortest time between two strikes of one channel and key. Longer = thinner and lighter on the synth.")
+                            .changed();
+                        if changed {
+                            let _ = self.cmd_tx.send(PlayerCommand::SetCollapse(c.collapse_us()));
                         }
                         ui.end_row();
                         shown += 1;

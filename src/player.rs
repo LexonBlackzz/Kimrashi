@@ -32,9 +32,9 @@ pub enum PlayerCommand {
     SetSynthLimit(u32),
     /// Smart note skipping on/off. Off sends every note (for stress-testing a synth).
     SetSkipping(bool),
-    /// Collapse stacks: a note-on on a channel+key that is already sounding is merged into
-    /// that voice instead of starting another (see `Skipper::collapse`).
-    SetCollapse(bool),
+    /// Collapse stacks: the minimum re-strike gap per channel+key, in us; 0 = off (see
+    /// `Skipper::collapse_us`).
+    SetCollapse(u64),
     /// Write the per-second stats to a CSV file (see `StatsLog`).
     SetStatsLog(bool),
     /// Submit through SVMS's native batch API instead of one `SendDirectData` per message.
@@ -682,10 +682,12 @@ struct Skipper {
     limit_nps: u32,
     /// Off: never skip (interval stays 0).
     enabled: bool,
-    /// One voice per channel+key: a note-on on a sounding slot is always merged into it
-    /// (its note-off waits for the merged note's end), whatever the interval. Stacked
-    /// copies of a note then don't eat the synth's polyphony or phase against each other.
-    collapse: bool,
+    /// Collapse stacks (0 = off): the interval never drops below this, so a channel+key is
+    /// struck at most this often (us) and quicker re-strikes merge into the sounding voice.
+    /// A fixed per-key gap thins dense and light passages alike, where a fixed NPS limit
+    /// needs retuning as density changes (it is shared by however many keys are busy).
+    /// Independent of `enabled`.
+    collapse_us: u64,
     window_start: Instant,
     /// Scales the time budget: lower when behind the clock.
     gain: f32,
@@ -721,7 +723,7 @@ impl Skipper {
     fn new(limit_nps: u32, enabled: bool) -> Self {
         Self {
             enabled,
-            collapse: false,
+            collapse_us: 0,
             interval_us: 0,
             keys: Box::new([KeyState::NEW; SLOTS]),
             demand: Box::new([0; SLOTS]),
@@ -746,7 +748,7 @@ impl Skipper {
         self.demand[slot] += 1;
         let k = &mut self.keys[slot];
         let too_soon = k.last_on_us != u64::MAX && time_us.saturating_sub(k.last_on_us) < self.interval_us;
-        if too_soon || (self.collapse && k.sounding > 0) {
+        if too_soon {
             if k.sounding > 0 {
                 let end = end.unwrap_or(Self::NEVER);
                 k.hold_until = k.hold_until.max(end);
@@ -786,8 +788,9 @@ impl Skipper {
     /// behind the clock sending is (`lag_us`) and what sending costs. Does nothing
     /// until `STEP` has passed since the last time.
     fn regulate(&mut self, lag_us: u64, now: Instant, costs: Costs) {
+        let floor = self.collapse_us;
         if !self.enabled {
-            self.interval_us = 0;
+            self.interval_us = floor;
             return;
         }
         let elapsed = now.saturating_duration_since(self.window_start).as_secs_f32();
@@ -820,23 +823,23 @@ impl Skipper {
             can_send = can_send.min(self.limit_nps as f32);
         }
         // Once limiting, stay until the demand is clearly under, so it doesn't flap.
-        let slack = if self.interval_us > 0 { 0.9 } else { 1.0 };
+        let slack = if self.interval_us > floor { 0.9 } else { 1.0 };
         if asked <= can_send * slack {
-            self.interval_us = 0;
+            self.interval_us = floor;
             return;
         }
         let per_key = fair_share(&self.rate[..], can_send);
         // Wall-clock rate to a song-time interval.
         let interval = 1e6 / per_key.max(1.0) as f64 * costs.speed;
-        self.interval_us = (interval as u64).clamp(100, 500_000);
+        self.interval_us = (interval as u64).clamp(100, 500_000).max(floor);
     }
 
     /// Forget all per-key state (after a seek or output change); `chase` are the
     /// note-ons sent to restore the sound at `time_us`.
     fn reset(&mut self, chase: &[u32], time_us: u64) {
-        let (gain, collapse) = (self.gain, self.collapse);
+        let (gain, collapse_us) = (self.gain, self.collapse_us);
         *self = Self::new(self.limit_nps, self.enabled);
-        (self.gain, self.collapse) = (gain, collapse);
+        (self.gain, self.collapse_us) = (gain, collapse_us);
         for &msg in chase {
             let slot = Self::slot(msg as u8, (msg >> 8) as u8);
             self.keys[slot].sounding += 1;
@@ -1256,7 +1259,7 @@ enum ToDecoder {
     Seek { epoch: u32, cursor: Cursor, chase: Vec<u32>, started: u64, time_us: u64 },
     SynthLimit(u32),
     Skipping(bool),
-    Collapse(bool),
+    Collapse(u64),
 }
 
 /// What the sender tells the decoder, for the skipper's budget.
@@ -1535,8 +1538,8 @@ impl Decoder {
                 self.eng.skipper.enabled = on;
                 false
             }
-            ToDecoder::Collapse(on) => {
-                self.eng.skipper.collapse = on;
+            ToDecoder::Collapse(us) => {
+                self.eng.skipper.collapse_us = us;
                 false
             }
         }
@@ -1769,7 +1772,7 @@ pub struct Player {
     out: Output,
     synth_limit: u32,
     skipping: bool,
-    collapse: bool,
+    collapse_us: u64,
     log_stats: bool,
     /// See `PlayerCommand::SetLongData`, and the scratch its bytes are built in.
     long_data: bool,
@@ -1807,7 +1810,7 @@ impl Player {
                 out: Output::Closed,
                 synth_limit: 0,
                 skipping: true,
-                collapse: false,
+                collapse_us: 0,
                 log_stats: false,
                 long_data: false,
                 stream_buf: Vec::new(),
@@ -1855,8 +1858,8 @@ impl Player {
                         self.skipping = on;
                         continue;
                     }
-                    Ok(PlayerCommand::SetCollapse(on)) => {
-                        self.collapse = on;
+                    Ok(PlayerCommand::SetCollapse(us)) => {
+                        self.collapse_us = us;
                         continue;
                     }
                     Ok(PlayerCommand::SetStatsLog(on)) => {
@@ -1921,7 +1924,7 @@ impl Player {
         });
         let mut timed_on = false;
         let mut skipper = Skipper::new(self.synth_limit, self.skipping);
-        skipper.collapse = self.collapse;
+        skipper.collapse_us = self.collapse_us;
         let eng = Engine::new(Cursor::seek(&song, 0).cursor, skipper);
         // Dropping `to_decoder` (when this returns) ends the decoder thread.
         let (to_decoder, slices, spare) = Decoder::spawn(song.clone(), eng, self.clock.clone(), feedback.clone());
@@ -2016,9 +2019,9 @@ impl Player {
                         self.skipping = on;
                         let _ = to_decoder.send(ToDecoder::Skipping(on));
                     }
-                    PlayerCommand::SetCollapse(on) => {
-                        self.collapse = on;
-                        let _ = to_decoder.send(ToDecoder::Collapse(on));
+                    PlayerCommand::SetCollapse(us) => {
+                        self.collapse_us = us;
+                        let _ = to_decoder.send(ToDecoder::Collapse(us));
                     }
                     PlayerCommand::SetStatsLog(on) => {
                         self.log_stats = on;
@@ -2689,18 +2692,30 @@ mod tests {
 
     #[test]
     fn collapse_keeps_one_voice_per_key() {
-        let mut s = Skipper::new(0, false); // skipping off: only collapse acts
-        s.collapse = true;
+        let costs = Costs::default();
+        let later = Instant::now() + std::time::Duration::from_secs(1);
+        // A floor under the interval, with or without skipping, and none without collapse.
+        for enabled in [false, true] {
+            let mut s = Skipper::new(0, enabled);
+            s.regulate(0, later, costs);
+            assert_eq!(s.interval_us, 0);
+            s.collapse_us = 16_000;
+            s.regulate(0, later + std::time::Duration::from_secs(1), costs);
+            assert_eq!(s.interval_us, 16_000);
+        }
+        let mut s = Skipper::new(0, false);
+        s.collapse_us = 16_000;
+        s.regulate(0, later, costs);
+        let gap = 16_000;
         let slot = Skipper::slot(3, 60);
-        assert!(s.note_on(slot, 0, Some(100), 0)); // the voice
-        assert!(!s.note_on(slot, 1_000_000, Some(50), 0)); // stacked, ends earlier
-        assert!(!s.note_on(slot, 2_000_000, Some(300), 0)); // stacked, ends later
-        assert!(s.note_on(Skipper::slot(4, 60), 0, Some(10), 0)); // other channel: own voice
-        // Released when the last stacked note ends, once.
-        assert_eq!(s.note_off(slot, 100), OffAction::Postpone(300));
-        assert_eq!(s.note_off(slot, 300), OffAction::Send);
-        // Silent again: the next note starts a voice.
-        assert!(s.note_on(slot, 3_000_000, Some(400), 0));
+        assert!(s.note_on(slot, 0, Some(100), gap * 2)); // the voice
+        assert!(!s.note_on(slot, gap / 2, Some(300), gap * 2)); // re-strike within the gap: merged
+        assert!(s.note_on(Skipper::slot(4, 60), 1, Some(10), 0)); // other channel: own voice
+        assert!(s.note_on(slot, gap, Some(400), gap * 2)); // a gap later: struck again
+        // Two voices; the merged note (to 300) is covered by the later one (to 400).
+        assert_eq!(s.note_off(slot, 100), OffAction::Send);
+        assert_eq!(s.note_off(slot, 400), OffAction::Send);
+        assert_eq!(s.keys[slot].sounding, 0);
     }
     /// What a tick should send: its note-offs (sorted), then its messages in track order.
     type Tick = (Vec<u32>, Vec<u32>);

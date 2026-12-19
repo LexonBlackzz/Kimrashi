@@ -157,7 +157,7 @@ fn main() {
     );
 
     let _ = cmd_tx.send(PlayerCommand::SetSkipping(cfg.skip_notes));
-    let _ = cmd_tx.send(PlayerCommand::SetCollapse(cfg.collapse_stacks));
+    let _ = cmd_tx.send(PlayerCommand::SetCollapse(cfg.collapse_us()));
     let _ = cmd_tx.send(PlayerCommand::SetSvmsBatch(cfg.svms_batch));
     let _ = cmd_tx.send(PlayerCommand::SetSvmsDirect(cfg.svms_direct));
     let _ = cmd_tx.send(PlayerCommand::SetLongData(cfg.long_data));
