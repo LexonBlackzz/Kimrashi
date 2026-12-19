@@ -1,6 +1,6 @@
 //! Audio render: `kimrashi --render <midi> <out.wav> --soundfont <sf2> [--dll <SVMSAPI.dll>]`
 //! `[--from m:ss] [--to m:ss] [--rate 48000] [--voices n] [--block frames] [--threads n]`
-//! `[--tail s] [--gpu n] [--volume x] [--v3] [--performance]`
+//! `[--tail s] [--gpu n] [--volume x] [--v3] [--performance] [--limiter]`
 //! Plays the song into an SVMS offline session block by block, with no clock: a slow stretch
 //! just takes longer, a quick one finishes sooner, and nothing is ever late. The result is a
 //! stereo 32-bit float WAV. Needs SVMSAPI.dll with offline sessions; the v4 core is used unless
@@ -86,12 +86,13 @@ struct Args {
     volume: f32,
     v3: bool,
     performance: bool,
+    limiter: bool,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args {
         midi: String::new(), out: String::new(), soundfont: String::new(), dll: "SVMSAPI.dll".into(),
-        from_us: 0, to_us: None, rate: 48000, voices: 1_000_000, block: 4096, threads: 0, tail_s: 6.0, gpu: 0, volume: 1.0, v3: false, performance: false,
+        from_us: 0, to_us: None, rate: 48000, voices: 1_000_000, block: 4096, threads: 0, tail_s: 6.0, gpu: 0, volume: 1.0, v3: false, performance: false, limiter: false,
     };
     let mut positional = Vec::new();
     while let Some(arg) = args.next() {
@@ -114,6 +115,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--volume" => a.volume = num("--volume", val()?)?,
             "--v3" => a.v3 = true,
             "--performance" => a.performance = true,
+            "--limiter" => a.limiter = true,
             _ if !arg.starts_with("--") => positional.push(arg),
             _ => return Err(format!("unknown option {arg}")),
         }
@@ -278,8 +280,9 @@ fn run(a: Args) -> Result<(), String> {
         render_threads: a.threads,
         max_block_frames: a.block,
         master_volume: a.volume,
-        limiter_enabled: 0,
-        limiter_threshold: 0.95,
+        limiter_enabled: a.limiter as u32,
+        limiter_algorithm: 1, // adaptive
+        limiter_threshold: 1.0,
         limiter_lookahead_ms: 3.0,
         limiter_attack_ms: 0.5,
         limiter_release_ms: 100.0,
