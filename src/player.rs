@@ -32,6 +32,9 @@ pub enum PlayerCommand {
     SetSynthLimit(u32),
     /// Smart note skipping on/off. Off sends every note (for stress-testing a synth).
     SetSkipping(bool),
+    /// Collapse stacks: a note-on on a channel+key that is already sounding is merged into
+    /// that voice instead of starting another (see `Skipper::collapse`).
+    SetCollapse(bool),
     /// Write the per-second stats to a CSV file (see `StatsLog`).
     SetStatsLog(bool),
     /// Submit through SVMS's native batch API instead of one `SendDirectData` per message.
@@ -679,6 +682,10 @@ struct Skipper {
     limit_nps: u32,
     /// Off: never skip (interval stays 0).
     enabled: bool,
+    /// One voice per channel+key: a note-on on a sounding slot is always merged into it
+    /// (its note-off waits for the merged note's end), whatever the interval. Stacked
+    /// copies of a note then don't eat the synth's polyphony or phase against each other.
+    collapse: bool,
     window_start: Instant,
     /// Scales the time budget: lower when behind the clock.
     gain: f32,
@@ -714,6 +721,7 @@ impl Skipper {
     fn new(limit_nps: u32, enabled: bool) -> Self {
         Self {
             enabled,
+            collapse: false,
             interval_us: 0,
             keys: Box::new([KeyState::NEW; SLOTS]),
             demand: Box::new([0; SLOTS]),
@@ -738,7 +746,7 @@ impl Skipper {
         self.demand[slot] += 1;
         let k = &mut self.keys[slot];
         let too_soon = k.last_on_us != u64::MAX && time_us.saturating_sub(k.last_on_us) < self.interval_us;
-        if too_soon {
+        if too_soon || (self.collapse && k.sounding > 0) {
             if k.sounding > 0 {
                 let end = end.unwrap_or(Self::NEVER);
                 k.hold_until = k.hold_until.max(end);
@@ -826,9 +834,9 @@ impl Skipper {
     /// Forget all per-key state (after a seek or output change); `chase` are the
     /// note-ons sent to restore the sound at `time_us`.
     fn reset(&mut self, chase: &[u32], time_us: u64) {
-        let gain = self.gain;
+        let (gain, collapse) = (self.gain, self.collapse);
         *self = Self::new(self.limit_nps, self.enabled);
-        self.gain = gain;
+        (self.gain, self.collapse) = (gain, collapse);
         for &msg in chase {
             let slot = Self::slot(msg as u8, (msg >> 8) as u8);
             self.keys[slot].sounding += 1;
@@ -1248,6 +1256,7 @@ enum ToDecoder {
     Seek { epoch: u32, cursor: Cursor, chase: Vec<u32>, started: u64, time_us: u64 },
     SynthLimit(u32),
     Skipping(bool),
+    Collapse(bool),
 }
 
 /// What the sender tells the decoder, for the skipper's budget.
@@ -1526,6 +1535,10 @@ impl Decoder {
                 self.eng.skipper.enabled = on;
                 false
             }
+            ToDecoder::Collapse(on) => {
+                self.eng.skipper.collapse = on;
+                false
+            }
         }
     }
 
@@ -1756,6 +1769,7 @@ pub struct Player {
     out: Output,
     synth_limit: u32,
     skipping: bool,
+    collapse: bool,
     log_stats: bool,
     /// See `PlayerCommand::SetLongData`, and the scratch its bytes are built in.
     long_data: bool,
@@ -1793,6 +1807,7 @@ impl Player {
                 out: Output::Closed,
                 synth_limit: 0,
                 skipping: true,
+                collapse: false,
                 log_stats: false,
                 long_data: false,
                 stream_buf: Vec::new(),
@@ -1838,6 +1853,10 @@ impl Player {
                     }
                     Ok(PlayerCommand::SetSkipping(on)) => {
                         self.skipping = on;
+                        continue;
+                    }
+                    Ok(PlayerCommand::SetCollapse(on)) => {
+                        self.collapse = on;
                         continue;
                     }
                     Ok(PlayerCommand::SetStatsLog(on)) => {
@@ -1901,7 +1920,9 @@ impl Player {
             parked: Default::default(),
         });
         let mut timed_on = false;
-        let eng = Engine::new(Cursor::seek(&song, 0).cursor, Skipper::new(self.synth_limit, self.skipping));
+        let mut skipper = Skipper::new(self.synth_limit, self.skipping);
+        skipper.collapse = self.collapse;
+        let eng = Engine::new(Cursor::seek(&song, 0).cursor, skipper);
         // Dropping `to_decoder` (when this returns) ends the decoder thread.
         let (to_decoder, slices, spare) = Decoder::spawn(song.clone(), eng, self.clock.clone(), feedback.clone());
         let mut epoch = 0u32;
@@ -1994,6 +2015,10 @@ impl Player {
                     PlayerCommand::SetSkipping(on) => {
                         self.skipping = on;
                         let _ = to_decoder.send(ToDecoder::Skipping(on));
+                    }
+                    PlayerCommand::SetCollapse(on) => {
+                        self.collapse = on;
+                        let _ = to_decoder.send(ToDecoder::Collapse(on));
                     }
                     PlayerCommand::SetStatsLog(on) => {
                         self.log_stats = on;
@@ -2660,6 +2685,22 @@ mod tests {
         assert!(s.note_on(slot, 0, Some(10), 100));
         assert!(!s.note_on(slot, 10, None, 0));
         assert_eq!(s.note_off(slot, 10), OffAction::Hold);
+    }
+
+    #[test]
+    fn collapse_keeps_one_voice_per_key() {
+        let mut s = Skipper::new(0, false); // skipping off: only collapse acts
+        s.collapse = true;
+        let slot = Skipper::slot(3, 60);
+        assert!(s.note_on(slot, 0, Some(100), 0)); // the voice
+        assert!(!s.note_on(slot, 1_000_000, Some(50), 0)); // stacked, ends earlier
+        assert!(!s.note_on(slot, 2_000_000, Some(300), 0)); // stacked, ends later
+        assert!(s.note_on(Skipper::slot(4, 60), 0, Some(10), 0)); // other channel: own voice
+        // Released when the last stacked note ends, once.
+        assert_eq!(s.note_off(slot, 100), OffAction::Postpone(300));
+        assert_eq!(s.note_off(slot, 300), OffAction::Send);
+        // Silent again: the next note starts a voice.
+        assert!(s.note_on(slot, 3_000_000, Some(400), 0));
     }
     /// What a tick should send: its note-offs (sorted), then its messages in track order.
     type Tick = (Vec<u32>, Vec<u32>);

@@ -566,6 +566,23 @@ impl AppState {
                         ui.end_row();
                         shown += 1;
                     }
+                    if show(Audio, "Collapse stacks overlapping notes voices") {
+                        ui.label("Collapse stacks");
+                        if ui
+                            .checkbox(&mut c.collapse_stacks, "One voice per channel and key")
+                            .on_hover_text(
+                                "A note that starts while the same channel and key is already \
+                                 sounding joins that voice instead of starting another; the key is \
+                                 released when the last of them ends. Stacked notes stop eating \
+                                 polyphony, which often sounds fuller.",
+                            )
+                            .changed()
+                        {
+                            let _ = self.cmd_tx.send(PlayerCommand::SetCollapse(c.collapse_stacks));
+                        }
+                        ui.end_row();
+                        shown += 1;
+                    }
                     if show(Audio, "Synth limit notes per second") {
                         ui.label("Synth limit");
                         let response = ui
