@@ -127,7 +127,7 @@ fn analyze(a: &Args) -> Result<(), String> {
     let secs = ((end_us - a.from_us) / 1_000_000 + 1) as usize;
     #[derive(Default, Clone)]
     struct Sec { ons: u64, keys: Vec<u64>, len_us: f64, chans: u16, other: std::collections::BTreeMap<String, u64> }
-    let mut per = vec![Sec { keys: vec![0; 128], ..Default::default() }; secs];
+    let mut per = vec![Sec { keys: vec![0; crate::KEYS], ..Default::default() }; secs];
     for i in 0..song.midi.tracks.len() {
         let t = song.midi.track(i);
         let mut r = TrackReader::default();
@@ -140,7 +140,7 @@ fn analyze(a: &Args) -> Result<(), String> {
             match rec {
                 Record::Note { ch, key, dur, .. } => {
                     s.ons += 1;
-                    s.keys[key as usize & 127] += 1;
+                    s.keys[key as usize] += 1;
                     s.chans |= 1 << ch;
                     if let Some(d) = dur {
                         s.len_us += (tempo.tick_to_time_with_cache(tick + d, &mut cache) - us) as f64;

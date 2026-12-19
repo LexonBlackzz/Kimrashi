@@ -68,6 +68,16 @@ pub struct Svms {
     scratch: RefCell<Vec<svms::ShortEvent>>,
 }
 
+/// Set while a song with keys above 127 (a 256-key file) plays on a synth that cannot take them:
+/// those notes are left out (see `Output::prepare_song`).
+static DROP_WIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A note-on or note-off whose key has the eighth bit set.
+#[inline(always)]
+fn is_wide_note(msg: u32) -> bool {
+    msg & 0xE0 == 0x80 && msg & 0x8000 != 0
+}
+
 /// An open output. Closes itself on drop.
 pub enum Output {
     Closed,
@@ -109,12 +119,27 @@ impl Output {
         }
     }
 
+    /// Whether this synth takes keys 128..=255 as the eighth bit of the key byte: SVMS does (see
+    /// its README, "Extended keys"); other synths and WinMM drop or mask that bit.
+    pub fn takes_wide_keys(&self) -> bool {
+        matches!(self, Output::Kdmapi(omni, _) if omni.svms_get_interface.is_some())
+    }
+
+    /// Call when a song starts or the output changes, with the song's highest key. A song within
+    /// 0..=127 is never touched; a wider one has its keys above 127 left out where the synth can't play them.
+    pub fn prepare_song(&self, highest_key: u8) {
+        DROP_WIDE.store(highest_key >= 128 && !self.takes_wide_keys(), std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn is_open(&self) -> bool {
         !matches!(self, Output::Closed)
     }
 
     #[inline]
     pub fn send(&self, msg: u32) {
+        if DROP_WIDE.load(std::sync::atomic::Ordering::Relaxed) && is_wide_note(msg) {
+            return;
+        }
         match self {
             Output::Closed => {}
             Output::Kdmapi(omni, _) => unsafe { omni.send_short(msg) },
@@ -207,6 +232,15 @@ impl Output {
     /// synth's `SendDirectDataBatch` export, otherwise one call per message.
     #[inline]
     pub fn send_batch(&self, msgs: &[u32]) {
+        if DROP_WIDE.load(std::sync::atomic::Ordering::Relaxed) && msgs.iter().any(|&m| is_wide_note(m)) {
+            let kept: Vec<u32> = msgs.iter().copied().filter(|&m| !is_wide_note(m)).collect();
+            return self.send_batch_all(&kept);
+        }
+        self.send_batch_all(msgs)
+    }
+
+    #[inline]
+    fn send_batch_all(&self, msgs: &[u32]) {
         #[cfg(test)]
         if matches!(self, Output::Closed) {
             if let Some(v) = CAPTURE.lock().unwrap().as_mut() {
@@ -287,6 +321,16 @@ impl Drop for Output {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wide_notes_are_only_note_events_with_key_bit_7() {
+        use crate::omnimidi::pack_short;
+        assert!(super::is_wide_note(pack_short(0x90, 200, 100)));
+        assert!(super::is_wide_note(pack_short(0x85, 255, 0)));
+        assert!(!super::is_wide_note(pack_short(0x90, 127, 100)));
+        assert!(!super::is_wide_note(pack_short(0xB0, 200, 5))); // not a note
+        assert!(!super::is_wide_note(pack_short(0xA0, 200, 5)));
+    }
+
     use super::*;
 
     /// Needs a real SVMS: `SVMS_DLL=path\to\OmniMIDI.dll cargo test -- --ignored`.

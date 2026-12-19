@@ -38,13 +38,13 @@ struct Piece {
 
 pub struct Confetti {
     pieces: Vec<Piece>,
-    was: [bool; 128],
+    was: [bool; crate::KEYS],
     last_us: Option<u64>,
     rng: u64,
 }
 
 impl Default for Confetti {
-    fn default() -> Self { Self { pieces: Vec::new(), was: [false; 128], last_us: None, rng: 0x5eed_c0ff_ee15_600d } }
+    fn default() -> Self { Self { pieces: Vec::new(), was: [false; crate::KEYS], last_us: None, rng: 0x5eed_c0ff_ee15_600d } }
 }
 
 impl Confetti {
@@ -60,7 +60,7 @@ impl Confetti {
     /// Moves the pieces on to `now_us` and throws a burst from each key whose note just started.
     /// `columns[p]` is key p's (left, right) as fractions of the width. Going back in time (a
     /// seek) starts over.
-    pub fn update(&mut self, now_us: u64, active: &[bool; 128], colors: &[Color32; 128], columns: &[(f32, f32); 128], look: &ConfettiLook) {
+    pub fn update(&mut self, now_us: u64, active: &[bool; crate::KEYS], colors: &[Color32; crate::KEYS], columns: &[(f32, f32); crate::KEYS], look: &ConfettiLook) {
         let dt = match self.last_us {
             Some(last) if now_us >= last => (now_us - last) as f32 / 1e6,
             _ => { let rng = self.rng; *self = Self { rng, ..Self::default() }; 0.0 }
@@ -127,26 +127,26 @@ mod tests {
 
     const LOOK: ConfettiLook = ConfettiLook { amount: 6, size: 0.02, gravity: 1.5, life: 1.5, rainbow: false };
 
-    fn columns() -> [(f32, f32); 128] { std::array::from_fn(|p| (p as f32 / 128.0, (p + 1) as f32 / 128.0)) }
-    fn one_key(p: usize) -> [bool; 128] { let mut a = [false; 128]; a[p] = true; a }
+    fn columns() -> [(f32, f32); crate::KEYS] { std::array::from_fn(|p| (p as f32 / 128.0, (p + 1) as f32 / 128.0)) }
+    fn one_key(p: usize) -> [bool; crate::KEYS] { let mut a = [false; crate::KEYS]; a[p] = true; a }
 
     #[test]
     fn a_note_start_throws_a_burst_from_its_key_and_holding_throws_no_more() {
         let mut c = Confetti::default();
-        c.update(0, &one_key(64), &[Color32::RED; 128], &columns(), &LOOK);
+        c.update(0, &one_key(64), &[Color32::RED; crate::KEYS], &columns(), &LOOK);
         assert_eq!(c.len(), 6);
         assert!(c.pieces.iter().all(|q| (0.5..64.0 / 128.0 + 1.0 / 128.0).contains(&q.x) && q.y == 0.0 && q.vy > 0.0 && q.color == [255, 0, 0]));
-        c.update(10_000, &one_key(64), &[Color32::RED; 128], &columns(), &LOOK);
+        c.update(10_000, &one_key(64), &[Color32::RED; crate::KEYS], &columns(), &LOOK);
         assert_eq!(c.len(), 6, "held: no new burst");
-        c.update(20_000, &[false; 128], &[Color32::RED; 128], &columns(), &LOOK);
-        c.update(30_000, &one_key(64), &[Color32::RED; 128], &columns(), &LOOK);
+        c.update(20_000, &[false; crate::KEYS], &[Color32::RED; crate::KEYS], &columns(), &LOOK);
+        c.update(30_000, &one_key(64), &[Color32::RED; crate::KEYS], &columns(), &LOOK);
         assert_eq!(c.len(), 12, "struck again: another burst");
     }
 
     #[test]
     fn pieces_rise_fall_and_die_and_a_seek_clears_them() {
         let mut c = Confetti::default();
-        let (none, red) = ([false; 128], [Color32::RED; 128]);
+        let (none, red) = ([false; crate::KEYS], [Color32::RED; crate::KEYS]);
         c.update(0, &one_key(64), &red, &columns(), &LOOK);
         c.update(100_000, &none, &red, &columns(), &LOOK);
         assert!(c.pieces.iter().all(|q| q.y > 0.0), "they rise");
@@ -170,8 +170,8 @@ mod tests {
         let mut c = Confetti::default();
         let look = ConfettiLook { amount: 40, rainbow: true, ..LOOK };
         for f in 0..20u64 {
-            let active: [bool; 128] = std::array::from_fn(|_| f % 2 == 0);
-            c.update(f * 1000, &active, &[Color32::RED; 128], &columns(), &look);
+            let active: [bool; crate::KEYS] = std::array::from_fn(|_| f % 2 == 0);
+            c.update(f * 1000, &active, &[Color32::RED; crate::KEYS], &columns(), &look);
         }
         assert_eq!(c.len(), MAX);
         assert!(c.pieces.iter().any(|q| q.color != c.pieces[0].color), "rainbow pieces differ");

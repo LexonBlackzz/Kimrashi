@@ -122,6 +122,8 @@ pub struct Settings {
     /// Display name of the MIDI output; empty = the first one.
     pub output: String,
     pub skip_notes: bool,
+    /// One synth voice per channel+key: overlapping notes on a sounding key merge into it.
+    pub collapse_stacks: bool,
     /// Max note-ons/s to the synth; `SYNTH_LIMIT_OFF` = no limit.
     pub synth_limit: f64,
     pub svms_batch: bool,
@@ -187,6 +189,7 @@ impl Default for Settings {
             synth_stats: false,
             output: String::new(),
             skip_notes: true,
+            collapse_stacks: false,
             synth_limit: SYNTH_LIMIT_OFF,
             svms_batch: false,
             svms_direct: true,

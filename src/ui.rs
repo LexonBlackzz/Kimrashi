@@ -566,6 +566,23 @@ impl AppState {
                         ui.end_row();
                         shown += 1;
                     }
+                    if show(Audio, "Collapse stacks overlapping notes voices") {
+                        ui.label("Collapse stacks");
+                        if ui
+                            .checkbox(&mut c.collapse_stacks, "One voice per channel and key")
+                            .on_hover_text(
+                                "A note that starts while the same channel and key is already \
+                                 sounding joins that voice instead of starting another; the key is \
+                                 released when the last of them ends. Stacked notes stop eating \
+                                 polyphony, which often sounds fuller.",
+                            )
+                            .changed()
+                        {
+                            let _ = self.cmd_tx.send(PlayerCommand::SetCollapse(c.collapse_stacks));
+                        }
+                        ui.end_row();
+                        shown += 1;
+                    }
                     if show(Audio, "Synth limit notes per second") {
                         ui.label("Synth limit");
                         let response = ui
@@ -954,8 +971,8 @@ pub(crate) fn draw_piano_roll(
 
     let pitch_span_i = (pitch_max as i32 - pitch_min as i32 + 1).max(1);
 
-    let mut active_keys = [false; 128];
-    let mut active_colors = [Color32::TRANSPARENT; 128];
+    let mut active_keys = [false; crate::KEYS];
+    let mut active_colors = [Color32::TRANSPARENT; crate::KEYS];
     let mut gpu_key_positions = [gpu::KeyPosition {
         left: 0.0,
         right: 0.0,
@@ -1199,9 +1216,9 @@ Lag:    {:.1} ms",
 /// the same width, sharps narrower and centred on the line between their neighbours
 /// (C#, F# nudged left and D#, A# right, as on a real keyboard), so a sharp's column
 /// overlaps the naturals beside it.
-pub(crate) fn key_columns(piano: bool, pitch_min: u8, pitch_max: u8) -> [(f32, f32); 128] {
+pub(crate) fn key_columns(piano: bool, pitch_min: u8, pitch_max: u8) -> [(f32, f32); crate::KEYS] {
     const SHARP: f32 = 0.65; // a sharp's width as a fraction of a white key's
-    let mut out = [(0.0, 0.0); 128];
+    let mut out = [(0.0, 0.0); crate::KEYS];
     if pitch_min > pitch_max {
         return out;
     }
@@ -1213,14 +1230,14 @@ pub(crate) fn key_columns(piano: bool, pitch_min: u8, pitch_max: u8) -> [(f32, f
         }
         return out;
     }
-    let whites_below = |p: u8| (0..p).filter(|&q| !is_black_key(q)).count() as f32;
+    let whites_below = |p: u16| (0..p).filter(|&q| !is_black_key(q as u8)).count() as f32;
     let first_sharp = is_black_key(pitch_min);
     // Room for half a sharp past each end if that end is a sharp.
     let buffer = (first_sharp as u8 + is_black_key(pitch_max) as u8) as f32 * SHARP / 2.0;
-    let whites = whites_below(pitch_max + 1) - whites_below(pitch_min);
+    let whites = whites_below(pitch_max as u16 + 1) - whites_below(pitch_min as u16);
     let white_cx = 1.0 / (whites + buffer);
     for p in pitch_min..=pitch_max {
-        let index = whites_below(p) - whites_below(pitch_min);
+        let index = whites_below(p as u16) - whites_below(pitch_min as u16);
         let (offset, width) = if is_black_key(p) {
             let nudge = match p % 12 {
                 1 | 6 => -SHARP / 5.0,
@@ -1238,8 +1255,8 @@ pub(crate) fn key_columns(piano: bool, pitch_min: u8, pitch_max: u8) -> [(f32, f
 }
 
 /// `draw_keyboard` in Piano From Above's style (see `pfa`).
-fn draw_pfa_keyboard(painter: &egui::Painter, rect: Rect, lo: u8, hi: u8, columns: Option<&[(f32, f32); 128]>,
-    active: &[bool; 128], colors: &[Color32; 128])
+fn draw_pfa_keyboard(painter: &egui::Painter, rect: Rect, lo: u8, hi: u8, columns: Option<&[(f32, f32); crate::KEYS]>,
+    active: &[bool; crate::KEYS], colors: &[Color32; crate::KEYS])
 {
     if lo > hi { return; }
     let (whites, sharps) = crate::pfa::layout(columns, lo, hi, rect.left(), rect.width());
@@ -1269,7 +1286,7 @@ fn up_rows(reach: f32, room: f32, tail: f32) -> Vec<f32> {
 
 /// The key glow as additive gradients (premultiplied colours with alpha 0 add to what is below):
 /// columns 2 points wide, blended onto the keys (`glow::on_keys`) and falling off up into the notes.
-fn paint_glow(painter: &egui::Painter, glow: &crate::glow::Glow, columns: &[(f32, f32); 128], notes: Rect, keys: Rect,
+fn paint_glow(painter: &egui::Painter, glow: &crate::glow::Glow, columns: &[(f32, f32); crate::KEYS], notes: Rect, keys: Rect,
     look: &crate::glow::GlowLook)
 {
     let bins = (notes.width() / 2.0).ceil().max(1.0) as usize;
@@ -1310,7 +1327,7 @@ fn paint_glow(painter: &egui::Painter, glow: &crate::glow::Glow, columns: &[(f32
 }
 
 /// The rainbow bar (`Glow::bar`) over the top of the keys, and its glow up into the notes.
-fn paint_bar(painter: &egui::Painter, glow: &crate::glow::Glow, columns: &[(f32, f32); 128], notes: Rect, keys: Rect,
+fn paint_bar(painter: &egui::Painter, glow: &crate::glow::Glow, columns: &[(f32, f32); crate::KEYS], notes: Rect, keys: Rect,
     look: &crate::glow::GlowLook, now_us: u64)
 {
     let bins = (notes.width() / 2.0).ceil().max(1.0) as usize;
@@ -1353,7 +1370,7 @@ pub(crate) fn glass_colors(black: bool, level: f32, col: [f32; 3]) -> GlassKey {
 
 /// The glass keyboard (see `glass_colors`) in `rect`, lit by `glow` (levels relative to `intensity`),
 /// as quads for the live mesh and for export.
-pub(crate) fn glass_quads(rect: Rect, lo: u8, hi: u8, columns: Option<&[(f32, f32); 128]>, glow: &crate::glow::Glow,
+pub(crate) fn glass_quads(rect: Rect, lo: u8, hi: u8, columns: Option<&[(f32, f32); crate::KEYS]>, glow: &crate::glow::Glow,
     intensity: f32) -> Vec<crate::pfa::Quad>
 {
     let quad = |r: Rect, top: crate::pfa::Rgb, bottom: crate::pfa::Rgb| crate::pfa::Quad {
@@ -1392,8 +1409,8 @@ fn paint_quads(painter: &egui::Painter, quads: &[crate::pfa::Quad]) {
 
 /// The classic keyboard (see `draw_keyboard`) as quads: per key an edge, then its body inset by
 /// a pixel on every side but the one facing the notes. For drawing it bent (`Perspective::bend`).
-pub(crate) fn classic_quads(rect: Rect, lo: u8, hi: u8, columns: Option<&[(f32, f32); 128]>,
-    active: &[bool; 128], colors: &[Color32; 128], with_black: bool) -> Vec<crate::pfa::Quad>
+pub(crate) fn classic_quads(rect: Rect, lo: u8, hi: u8, columns: Option<&[(f32, f32); crate::KEYS]>,
+    active: &[bool; crate::KEYS], colors: &[Color32; crate::KEYS], with_black: bool) -> Vec<crate::pfa::Quad>
 {
     let quad = |r: Rect, c: crate::pfa::Rgb| crate::pfa::Quad {
         p: [[r.left(), r.top()], [r.right(), r.top()], [r.right(), r.bottom()], [r.left(), r.bottom()]], c: [c; 4] };
@@ -1412,13 +1429,13 @@ pub(crate) fn classic_quads(rect: Rect, lo: u8, hi: u8, columns: Option<&[(f32, 
 /// facing the notes, 65 % of the way across.
 // Where the notes' columns are, when they follow the keys (see `key_columns`);
 // otherwise the notes are on an even grid and the keys are laid out on their own.
-pub(crate) fn keyboard_rects(rect: Rect, pitch_min: u8, pitch_max: u8, columns: Option<&[(f32, f32); 128]>,
+pub(crate) fn keyboard_rects(rect: Rect, pitch_min: u8, pitch_max: u8, columns: Option<&[(f32, f32); crate::KEYS]>,
     side: Option<KeyboardSide>) -> Vec<(u8, Rect)>
 {
     let mut keys = Vec::new();
     if pitch_min > pitch_max { return keys; }
     // White-key index per pitch (None for black keys).
-    let mut white_index = [None::<u32>; 128];
+    let mut white_index = [None::<u32>; crate::KEYS];
     let mut whites = 0;
     for pitch in pitch_min..=pitch_max {
         if !is_black_key(pitch) { white_index[pitch as usize] = Some(whites); whites += 1; }
@@ -1464,10 +1481,10 @@ pub(crate) fn draw_keyboard(
     rect: Rect,
     pitch_min: u8,
     pitch_max: u8,
-    columns: Option<&[(f32, f32); 128]>,
+    columns: Option<&[(f32, f32); crate::KEYS]>,
     side: Option<KeyboardSide>,
-    active_keys: &[bool; 128],
-    active_colors: &[Color32; 128],
+    active_keys: &[bool; crate::KEYS],
+    active_colors: &[Color32; crate::KEYS],
 ) {
     // One mesh of plain quads, the edge colour under the key inset by a point: rounded, anti-aliased
     // rects and strokes made thousands of thin triangles, ~23 ms a frame on a CPU renderer (WARP).
@@ -1658,6 +1675,18 @@ pub(crate) fn format_timestamp(us: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// 256 keys: every key gets a column inside 0..=1, left to right, up to key 255.
+    #[test]
+    fn key_columns_reach_key_255() {
+        for piano in [false, true] {
+            let c = key_columns(piano, 21, 255);
+            for p in 21..=255usize {
+                assert!(c[p].0 >= 0.0 && c[p].1 <= 1.002 && c[p].0 < c[p].1, "piano {piano} key {p}: {:?}", c[p]);
+            }
+            assert!(c[255].1 > 0.99);
+        }
+    }
+
     use super::*;
     use crate::settings::KeyboardSide;
 
@@ -1713,8 +1742,8 @@ mod tests {
 
 /// The black keys' flat footprints and top colours, for standing them up (`Perspective::raise`):
 /// the classic keyboard's black keys, or the PFA sharps.
-pub(crate) fn black_keys(rect: Rect, lo: u8, hi: u8, columns: Option<&[(f32, f32); 128]>, pfa: bool,
-    active: &[bool; 128], colors: &[Color32; 128]) -> Vec<(Rect, crate::pfa::Rgb)>
+pub(crate) fn black_keys(rect: Rect, lo: u8, hi: u8, columns: Option<&[(f32, f32); crate::KEYS]>, pfa: bool,
+    active: &[bool; crate::KEYS], colors: &[Color32; crate::KEYS]) -> Vec<(Rect, crate::pfa::Rgb)>
 {
     let lit = |p: u8, idle: crate::pfa::Rgb| {
         let c = colors[p as usize];

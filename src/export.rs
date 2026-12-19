@@ -112,8 +112,8 @@ fn fill_rect(buf: &mut [u8], width: u32, r: egui::Rect, color: [u8; 3]) {
 }
 
 /// Draws `ui::keyboard_rects` (as `ui::draw_keyboard` does) into `rect`, in pixels.
-fn keyboard(buf: &mut [u8], width: u32, rect: egui::Rect, lo: u8, hi: u8, columns: Option<&[(f32, f32); 128]>,
-    side: Option<KeyboardSide>, active: &[bool; 128], colors: &[egui::Color32; 128])
+fn keyboard(buf: &mut [u8], width: u32, rect: egui::Rect, lo: u8, hi: u8, columns: Option<&[(f32, f32); crate::KEYS]>,
+    side: Option<KeyboardSide>, active: &[bool; crate::KEYS], colors: &[egui::Color32; crate::KEYS])
 {
     use egui::{pos2, Rect};
     for (p, r) in crate::ui::keyboard_rects(rect, lo, hi, columns, side) {
@@ -290,13 +290,13 @@ pub fn run(cfg: &Settings, mut on_frame: impl FnMut(&Report) -> bool) -> Result<
                 let col = crate::matrix::color(&visual, k, c, a);
                 fill_rect(&mut frame, width, crate::matrix::cell_rect(area, k, v), [col.r(), col.g(), col.b()]);
             }
-            ([false; 128], [egui::Color32::TRANSPARENT; 128])
+            ([false; crate::KEYS], [egui::Color32::TRANSPARENT; crate::KEYS])
         } else if parallax {
             let mut draws = layers.frame(&visual, now_us, duration_us, speed, look.parallax_far, time_px, look.note_mode(),
                 look.collapse_overlaps, look.row_mode(), look.max_instances, piano);
             for d in &mut draws { d.view.time_shift += deficit; }
             gpu.render(&draws, &keys, note_rect, [20, 20, 24], &mut frame);
-            ([false; 128], [egui::Color32::TRANSPARENT; 128])
+            ([false; crate::KEYS], [egui::Color32::TRANSPARENT; crate::KEYS])
         } else {
             visible.set_snap((!persp.is_on()).then(|| crate::RowGrid::new(speed, time_px, look.row_mode())), true);
             visible.advance(&visual.data, now_us, window_end, future_us / time_px as u64);
@@ -306,7 +306,7 @@ pub fn run(cfg: &Settings, mut on_frame: impl FnMut(&Report) -> bool) -> Result<
             gpu.render(&[gpu::LayerDraw { instances: instances.clone(), view }], &keys, note_rect, [20, 20, 24], &mut frame);
             lit
         };
-        if deficit > 0.0 { active = [false; 128]; }
+        if deficit > 0.0 { active = [false; crate::KEYS]; }
         if cfg.title && cfg.lead >= 1.0 {
             // Half-dark band behind the title, fading with it (the text itself is drawn by ffmpeg).
             let dim = 1.0 - 0.5 * intro_fade(f as f64 / cfg.fps as f64, cfg.lead as f64);
