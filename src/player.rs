@@ -1226,6 +1226,53 @@ pub fn bench_engine(song: &Arc<SongData>) -> (u64, u64, u64, f64) {
     (eng.decoded, eng.notes_played, h, secs)
 }
 
+/// Walks the song from `from_us` to `to_us` in song time, with no clock and no skipping, for
+/// rendering to a file. `sink(us, msgs)` gets every tick's messages in order: first the state at
+/// `from_us` (controllers, then the notes already sounding), then each tick that has anything
+/// due, at its exact song time. `msgs` are short messages only; SysEx is left out and counted
+/// in the return value (the offline synth takes none). Notes still sounding at `to_us` get
+/// an all-notes-off there. Returns the number of SysEx messages left out.
+pub fn walk_song(song: &Arc<SongData>, from_us: u64, to_us: u64, mut sink: impl FnMut(u64, &[u32])) -> u64 {
+    let tempo = &song.tempo;
+    let from_tick = tempo.time_to_tick(from_us);
+    let seek = Cursor::seek(song, from_tick);
+    let (controllers, chase) = (seek.controllers, seek.chase);
+    let mut eng = Engine::new(seek.cursor, Skipper::new(0, true));
+    let mut left_out = 0u64;
+    let mut shorts = Vec::new();
+    let only_short = |msgs: &[u32], left_out: &mut u64, shorts: &mut Vec<u32>| {
+        shorts.clear();
+        shorts.extend(msgs.iter().copied().filter(|&m| {
+            let sysex = m as u8 == 0xF0;
+            *left_out += sysex as u64;
+            !sysex
+        }));
+    };
+    only_short(&controllers, &mut left_out, &mut shorts);
+    sink(from_us, &shorts);
+    sink(from_us, &chase);
+
+    let (mut batch, mut seg) = (Vec::new(), 0usize);
+    while let Some(tick) = eng.next_tick() {
+        let us = tempo.tick_to_time_with_cache(tick, &mut seg);
+        if us >= to_us {
+            break;
+        }
+        batch.clear();
+        eng.process_tick(song, tick, us, 0.0, &mut batch);
+        only_short(&batch, &mut left_out, &mut shorts);
+        if !shorts.is_empty() {
+            sink(us, &shorts);
+        }
+    }
+    // Cut off at `to_us`: release what is still sounding.
+    if eng.next_tick().is_some() {
+        let all_off: Vec<u32> = (0..16u8).map(|ch| pack_short(0xB0 | ch, 123, 0)).collect();
+        sink(to_us, &all_off);
+    }
+    left_out
+}
+
 /// Messages due over a short stretch of song time, decoded ahead by the decoder thread
 /// and sent to the synth by the player thread when their time comes.
 #[derive(Default)]
