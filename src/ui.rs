@@ -735,7 +735,7 @@ impl AppState {
                     if show(Performance, "Instance limit max notes drawn") {
                         ui.label("Instance limit");
                         ui.add(egui::DragValue::new(&mut c.max_instances).range(0..=10_000_000).speed(1024))
-                            .on_hover_text("0 disables the limit. Drops oldest sounding notes first; protects sharps in piano layout.");
+                            .on_hover_text("0 disables the limit. Drops oldest sounding notes first; protects sharps in piano layout. Vertical and Horizontal views don't need it: many notes cost them no more than few.");
                         ui.end_row();
                         shown += 1;
                     }
@@ -910,6 +910,7 @@ pub(crate) fn draw_piano_roll(
     (view, keyboard_side, parallax_far, horizontal_keyboard, perspective_far, matrix_fade): (crate::settings::ViewMode, KeyboardSide, f32, bool, f32, f32),
     (stats_mode, synth_stats): (StatsMode, bool),
     visible: &mut VisibleNotes,
+    strips: &mut crate::strip::Strips,
     parallax: &mut crate::parallax::Parallax,
     matrix: &mut crate::matrix::Matrix,
     (glow, glow_look): (&mut crate::glow::Glow, Option<crate::glow::GlowLook>),
@@ -939,6 +940,7 @@ pub(crate) fn draw_piano_roll(
     let in_matrix = view == crate::settings::ViewMode::Matrix;
     if !in_parallax { parallax.clear(); }
     if !in_matrix { matrix.clear(); }
+    if perspective || in_parallax || in_matrix { strips.clear(); }
     // The keyboard grows to PFA's size and back, easing out in both directions.
     let pfa = note_mode == 2 && side.is_none() && !in_parallax && !in_matrix;
     let linear = ui.ctx().animate_bool_with_time(egui::Id::new("pfa_keyboard"), pfa, 0.4);
@@ -1021,6 +1023,9 @@ pub(crate) fn draw_piano_roll(
         // Pixels along the time axis.
         let time_px = if side.is_some() || in_parallax { (note_area.right() * ppp).round() - (note_area.left() * ppp).round() }
             else { (note_area.bottom() * ppp).round() - (note_area.top() * ppp).round() }.max(1.0);
+        // And along the keys.
+        let key_px = if side.is_some() { (note_area.bottom() * ppp).round() - (note_area.top() * ppp).round() }
+            else { (note_area.right() * ppp).round() - (note_area.left() * ppp).round() };
         if in_matrix {
             let t0 = Instant::now();
             matrix.advance(&song.data, song.data.tempo.time_to_tick(now_us));
@@ -1048,7 +1053,26 @@ pub(crate) fn draw_piano_roll(
             let x = note_area.center().x;
             painter.line_segment([Pos2::new(x, note_area.top()), Pos2::new(x, note_area.bottom())],
                 Stroke::new(2.0_f32, Color32::from_rgb(255, 220, 140)));
+        } else if let Some((state, ring)) = frame.wgpu_render_state().filter(|_| !persp.is_on() && visible.collapse_overlaps)
+            .and_then(|s| Some((s, gpu::film_ring(&s.device, &gpu_key_positions, time_px as usize, key_px as usize)?)))
+        {
+            // Flat views scroll a strip painted ahead by another thread (see `strip`).
+            visible.rest();
+            let t0 = Instant::now();
+            let grid = crate::RowGrid::new(speed, time_px as u32, visible.row_mode);
+            if let Some(film) = strips.frame(song, grid, now_us, time_px as usize, ring) {
+                (active_keys, active_colors) = strips.lit();
+                if !gpu::no_notes() {
+                    painter.add(gpu::NotesCallback::film(note_area, state.target_format, film, gpu_key_positions,
+                        gpu::NoteView { horizontal: side.is_some(), row_mode: visible.row_mode, ..gpu::NoteView::vertical(speed, now_us, match side {
+                            Some(KeyboardSide::Right) => 1.0, Some(KeyboardSide::Left) => -1.0, None if notes_upwards => 1.0, None => -1.0,
+                        }, note_mode) }));
+                }
+            }
+            times.strip_ahead_ms = strips.ahead_ms(time_px as usize);
+            (times.advance, times.decoded, times.profile, times.instances, times.build) = (Default::default(), 0, Default::default(), 0, t0.elapsed());
         } else {
+            strips.clear();
             // Perspective rows are uneven and rebuilt every frame anyway (see `select_pixels`).
             let now_us = if persp.is_on() { now_us } else { crate::snap_to_row(now_us, speed, time_px as u32) };
             let window_end = window_end.min(now_us.saturating_add(future_us));
@@ -1084,6 +1108,7 @@ pub(crate) fn draw_piano_roll(
             }
         }
     } else {
+        strips.clear();
         painter.text(
             note_area.center(),
             Align2::CENTER_CENTER,

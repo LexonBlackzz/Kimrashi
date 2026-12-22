@@ -1,4 +1,4 @@
-use std::{mem, sync::{Arc, OnceLock, Weak, atomic::{AtomicU64, Ordering}}, collections::BTreeMap};
+use std::{mem, sync::{Arc, OnceLock, Weak, atomic::{AtomicBool, AtomicU64, Ordering}}, collections::BTreeMap};
 
 use std::time::{Duration, Instant};
 
@@ -367,17 +367,39 @@ pub struct LayerDraw {
 pub const DEPTH_BITS: u8 = 32;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+/// A view of a painted strip (see `strip`): its rows from `row` on, scrolled rather than drawn anew.
+#[derive(Clone)]
+pub struct Film {
+    /// Which strip: another one shares no rows with it.
+    pub strip: u64,
+    /// The rows in hand, in order.
+    pub rows: Vec<Arc<crate::strip::Rows>>,
+    /// The row at the keyboard line.
+    pub row: u64,
+    /// The GPU keeps this many rows, row `r` at `r % ring`; those up to `end` don't overwrite any in use.
+    pub ring: usize,
+    pub end: u64,
+    /// Strip rows per pixel: 1, unless a strip for another note speed or window stands in.
+    pub scale: f32,
+}
+
 pub struct NotesCallback {
     viewport: egui::Rect,
     target_format: wgpu::TextureFormat,
     /// Which of this frame's layers: each has its own GPU buffers.
     layer: usize,
     instances: Arc<InstanceRing>,
+    /// Drawn instead of `instances`.
+    film: Option<Film>,
     key_positions: [KeyPosition; 256],
     view: NoteView,
 }
 
 impl NotesCallback {
+    pub fn film(viewport: egui::Rect, target_format: wgpu::TextureFormat, film: Film, key_positions: [KeyPosition; 256], view: NoteView) -> egui::PaintCallback {
+        Callback::new_paint_callback(viewport, Self { viewport, target_format, layer: 0, instances: Arc::default(), film: Some(film), key_positions, view })
+    }
+
     pub fn new(
         viewport: egui::Rect,
         target_format: wgpu::TextureFormat,
@@ -386,7 +408,7 @@ impl NotesCallback {
         key_positions: [KeyPosition; 256],
         view: NoteView,
     ) -> egui::PaintCallback {
-        Callback::new_paint_callback(viewport, Self { viewport, target_format, layer, instances, key_positions, view })
+        Callback::new_paint_callback(viewport, Self { viewport, target_format, layer, instances, film: None, key_positions, view })
     }
 }
 
@@ -422,8 +444,11 @@ impl CallbackTrait for NotesCallback {
             layers.push(NotePipeline::new(device, self.target_format));
         }
         while layers.len() <= self.layer { let next = layers[0].sibling(device); layers.push(next); }
-        layers[self.layer].upload(device, queue, &self.instances, &self.key_positions, globals,
-            [viewport_px.left_px as f32, viewport_px.top_px as f32]);
+        let origin = [viewport_px.left_px as f32, viewport_px.top_px as f32];
+        match &self.film {
+            Some(film) => layers[self.layer].upload_film(device, queue, film, &self.key_positions, &globals, origin),
+            None => layers[self.layer].upload(device, queue, &self.instances, &self.key_positions, globals, origin),
+        }
 
         PREPARE_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         Vec::new()
@@ -815,20 +840,37 @@ impl NotePipeline {
         globals: &GlobalsUniform, origin: [f32; 2]) -> bool
     {
         let flat = (globals.perspective_far <= 0.0 || globals.horizontal != 0) && globals.block_height <= 0.0 && globals.playhead < 0.0;
-        if !flat || no_grid() { return false; }
-        if self.grid.is_none() {
-            device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let grid = GridState::new(device, self.target_format);
-            match pollster_block_on(device.pop_error_scope()) {
-                None => self.grid = Some(Box::new(grid)),
-                Some(e) => { eprintln!("notes: colour grid unsupported, drawing instances ({e})"); self.grid_off = true; return false; }
-            }
-        }
+        if !flat || no_grid() || !self.make_grid(device) { return false; }
         let grid = self.grid.as_mut().unwrap();
         if !grid.upload(device, queue, data, keys, globals, origin, &self.key_buffer, &self.globals_buffer) { return false; }
         queue.write_buffer(&self.key_buffer, 0, bytemuck::cast_slice(&keys[..]));
         queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(globals));
         true
+    }
+
+    /// Makes the colour grid's pipeline if there is none yet; false: this device can't run it.
+    fn make_grid(&mut self, device: &wgpu::Device) -> bool {
+        if self.grid.is_none() && !self.grid_off {
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let grid = GridState::new(device, self.target_format);
+            match pollster_block_on(device.pop_error_scope()) {
+                None => self.grid = Some(Box::new(grid)),
+                Some(e) => {
+                    eprintln!("notes: colour grid unsupported, drawing instances ({e})");
+                    self.grid_off = true;
+                    GRID_FAILED.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        self.grid.is_some()
+    }
+
+    fn upload_film(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, film: &Film, keys: &[KeyPosition; 256], globals: &GlobalsUniform, origin: [f32; 2]) {
+        self.use_grid = true;
+        if !self.make_grid(device) { return; }
+        self.grid.as_mut().unwrap().upload_film(device, queue, film, keys, globals, origin, &self.key_buffer, &self.globals_buffer);
+        queue.write_buffer(&self.key_buffer, 0, bytemuck::cast_slice(&keys[..]));
+        queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(globals));
     }
 
     fn draw(&self, render_pass: &mut wgpu::RenderPass<'static>) {
@@ -851,6 +893,33 @@ impl NotePipeline {
 /// `KIM_NO_GRID`: draw flat views as instances too (see `GridState`).
 pub fn no_grid() -> bool { static F: OnceLock<bool> = OnceLock::new(); *F.get_or_init(|| std::env::var_os("KIM_NO_GRID").is_some()) }
 
+/// The colour grid failed to build on this device: flat views draw instances.
+static GRID_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Rows to keep on the GPU for a strip in a view `rows` by `cols` pixels, or `None` where the grid
+/// can't draw it (see `GridState::upload`). There is always room past the view for a painter's step.
+pub fn film_ring(device: &wgpu::Device, keys: &[KeyPosition; 256], rows: usize, cols: usize) -> Option<usize> {
+    let ring = (device.limits().max_texture_dimension_2d as usize).min(8192);
+    let fits = !no_grid() && !GRID_FAILED.load(Ordering::Relaxed) && rows > 0 && cols > 0 && rows + 1024 <= ring && cols <= ring;
+    (fits && grid_columns(keys, cols, &mut Vec::new())).then_some(ring)
+}
+
+/// What the grid shader reads besides the notes' globals (`GridInfo` in grid.wgsl).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GridInfo {
+    /// The viewport's top-left in framebuffer pixels.
+    origin: [f32; 2],
+    /// The texture row at the keyboard line, how many rows from there on are painted, and the rows the
+    /// texture holds (it wraps around).
+    first: u32,
+    painted: u32,
+    ring: u32,
+    /// Texture rows per pixel.
+    scale: f32,
+    _pad: [f32; 2],
+}
+
 /// Flat views without a playhead, drawn from a colour grid: the CPU finds the note in front on each
 /// key at each pixel row along time (as the instances' depth test would) and writes its colour and how
 /// far the row is from its ends into a rows x 128 texture; one full-screen pass shades every pixel
@@ -869,6 +938,8 @@ struct GridState {
     painted: bool,
     /// The notes and view (globals' bytes) the grid was last painted from.
     painted_from: Option<(Weak<InstanceRing>, Vec<u8>)>,
+    /// The strip whose rows the grid texture holds, up to which row.
+    film: Option<(u64, u64)>,
 }
 
 impl GridState {
@@ -906,9 +977,9 @@ impl GridState {
             cache: None,
         });
         let info = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("grid.info"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            label: Some("grid.info"), size: mem::size_of::<GridInfo>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
-        Self { pipeline, info, textures: None, texels: Vec::new(), keys: Vec::new(), columns: Vec::new(), columns_of: None, painted: false, painted_from: None }
+        Self { pipeline, info, textures: None, texels: Vec::new(), keys: Vec::new(), columns: Vec::new(), columns_of: None, painted: false, painted_from: None, film: None }
     }
 
     /// False if the grid can't draw this view: a column under two naturals or two sharps, or a
@@ -922,6 +993,66 @@ impl GridState {
         let (rows, cols) = (rows as u32, cols as u32);
         let max = device.limits().max_texture_dimension_2d;
         if rows == 0 || cols == 0 || rows > max || cols > max { return false; }
+        if !self.fit(device, queue, rows, cols, keys, key_buffer, globals_buffer) { return false; }
+        let info = GridInfo { origin, first: 0, painted: rows, ring: rows, scale: 1.0, _pad: [0.0; 2] };
+        queue.write_buffer(&self.info, 0, bytemuck::bytes_of(&info));
+        self.film = None;
+        // The same notes in the same view (paused): the grid already holds them.
+        let view = bytemuck::bytes_of(globals).to_vec();
+        if self.painted_from.as_ref().is_some_and(|(ring, v)| Weak::ptr_eq(ring, &Arc::downgrade(data)) && *v == view) { return true; }
+        let t = Instant::now();
+        self.painted = paint_grid(data, globals, rows as usize, &mut self.texels, &mut self.keys);
+        self.painted_from = Some((Arc::downgrade(data), view));
+        UPLOAD[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if self.painted {
+            write_texels(queue, &self.textures.as_ref().unwrap().2, 0, &self.texels, 0, rows, rows, crate::KEYS as u32);
+            UPLOAD[2].fetch_add(1, Ordering::Relaxed);
+            UPLOAD[3].fetch_add(self.texels.len() as u64 * 4, Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// Adds the strip's new rows to the ring and points the view at `film.row`.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_film(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, film: &Film, keys: &[KeyPosition; 256],
+        globals: &GlobalsUniform, origin: [f32; 2], key_buffer: &wgpu::Buffer, globals_buffer: &wgpu::Buffer)
+    {
+        let (rows, cols) = if globals.horizontal != 0 { (globals.win_width, globals.win_height) } else { (globals.win_height, globals.win_width) };
+        self.painted = false;
+        if !self.fit(device, queue, film.ring as u32, cols as u32, keys, key_buffer, globals_buffer) { return; }
+        self.painted_from = None;
+        let ring = film.ring as u64;
+        let mut end = self.film.filter(|f| f.0 == film.strip).map_or(0, |f| f.1);
+        // A new strip brings seconds of rows at once: what the view needs now, the rest over some frames.
+        let (needed, mut spare) = (film.row + (rows * film.scale).ceil() as u64, 1024);
+        let held = end;
+        for piece in film.rows.iter().filter(|r| r.first >= held) {
+            if piece.end() > film.end || piece.first >= needed && spare < piece.count { break; }
+            if piece.first >= needed { spare -= piece.count; }
+            let mut done = 0;
+            while done < piece.count {
+                let at = ((piece.first + done as u64) % ring) as usize;
+                let n = (piece.count - done).min(film.ring - at);
+                write_texels(queue, &self.textures.as_ref().unwrap().2, at as u32, &piece.texels, done, piece.count as u32, n as u32, crate::KEYS as u32);
+                UPLOAD[2].fetch_add(1, Ordering::Relaxed);
+                UPLOAD[3].fetch_add((n * crate::KEYS * 4) as u64, Ordering::Relaxed);
+                done += n;
+            }
+            end = piece.end();
+        }
+        self.film = Some((film.strip, end));
+        self.painted = end > film.row;
+        let info = GridInfo { origin, first: (film.row % ring) as u32, painted: end.saturating_sub(film.row).min(ring) as u32, ring: ring as u32,
+            scale: film.scale, _pad: [0.0; 2] };
+        queue.write_buffer(&self.info, 0, bytemuck::bytes_of(&info));
+    }
+
+    /// Textures for `rows` rows along time and `cols` pixels along the keys, and the column texture for
+    /// these key positions. False if a column is under two naturals or two sharps.
+    #[allow(clippy::too_many_arguments)]
+    fn fit(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rows: u32, cols: u32, keys: &[KeyPosition; 256],
+        key_buffer: &wgpu::Buffer, globals_buffer: &wgpu::Buffer) -> bool
+    {
         let bits: Vec<u32> = keys[..crate::KEYS].iter().flat_map(|k| [k.left.to_bits(), k.right.to_bits()]).collect();
         if self.textures.as_ref().is_none_or(|t| t.0 != rows || t.1 != cols) {
             let texture = |label, width, height| device.create_texture(&wgpu::TextureDescriptor {
@@ -941,37 +1072,14 @@ impl GridState {
                 ],
             });
             self.textures = Some((rows, cols, grid, column, bind_group));
-            (self.columns_of, self.painted_from) = (None, None); // the new textures are empty
+            (self.columns_of, self.painted_from, self.film) = (None, None, None); // the new textures are empty
         }
-        let (_, _, grid, column, _) = self.textures.as_ref().unwrap();
-        let write = |texture: &wgpu::Texture, texels: &[[u8; 4]], width: u32, height: u32| queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            bytemuck::cast_slice(texels),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: None },
-            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-        );
         if self.columns_of.as_ref().is_none_or(|(c, b)| *c != cols || *b != bits) {
             self.columns_of = None;
             if !grid_columns(keys, cols as usize, &mut self.columns) { return false; }
-            write(column, &self.columns, cols, 1);
+            write_texels(queue, &self.textures.as_ref().unwrap().3, 0, &self.columns, 0, cols, cols, 1);
             self.columns_of = Some((cols, bits));
         }
-        // The same notes in the same view (paused): the grid already holds them.
-        let view = bytemuck::bytes_of(globals).to_vec();
-        if self.painted_from.as_ref().is_some_and(|(ring, v)| Weak::ptr_eq(ring, &Arc::downgrade(data)) && *v == view) {
-            queue.write_buffer(&self.info, 0, bytemuck::cast_slice(&[origin[0], origin[1], 0.0, 0.0]));
-            return true;
-        }
-        let t = Instant::now();
-        self.painted = paint_grid(data, globals, rows as usize, &mut self.texels, &mut self.keys);
-        self.painted_from = Some((Arc::downgrade(data), view));
-        UPLOAD[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        if self.painted {
-            write(grid, &self.texels, rows, crate::KEYS as u32);
-            UPLOAD[2].fetch_add(1, Ordering::Relaxed);
-            UPLOAD[3].fetch_add(self.texels.len() as u64 * 4, Ordering::Relaxed);
-        }
-        queue.write_buffer(&self.info, 0, bytemuck::cast_slice(&[origin[0], origin[1], 0.0, 0.0]));
         true
     }
 
@@ -982,6 +1090,17 @@ impl GridState {
         render_pass.set_bind_group(0, bind_group, &[]);
         render_pass.draw(0..3, 0..1);
     }
+}
+
+/// Writes `width` x `height` texels at column `x`, from `texels` in rows of `stride`, `from` into each.
+#[allow(clippy::too_many_arguments)]
+fn write_texels(queue: &wgpu::Queue, texture: &wgpu::Texture, x: u32, texels: &[[u8; 4]], from: usize, stride: u32, width: u32, height: u32) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y: 0, z: 0 }, aspect: wgpu::TextureAspect::All },
+        bytemuck::cast_slice(texels),
+        wgpu::TexelCopyBufferLayout { offset: from as u64 * 4, bytes_per_row: Some(stride * 4), rows_per_image: None },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
 }
 
 /// For each pixel column across the keys, the natural (r) and sharp (g) covering its centre, 255 for
@@ -1260,6 +1379,14 @@ pub struct Offscreen {
     _serial: std::sync::MutexGuard<'static, ()>,
 }
 
+/// The grid's cells as painted from instances, for the strip's tests.
+#[cfg(test)]
+pub fn grid_cells(ring: &InstanceRing, view: NoteView, width: usize, rows: usize) -> Vec<[u8; 4]> {
+    let mut texels = Vec::new();
+    paint_grid(ring, &view.globals(width as f32, rows as f32), rows, &mut texels, &mut Vec::new());
+    texels
+}
+
 #[cfg(test)]
 static GPU_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -1301,6 +1428,20 @@ impl Offscreen {
         for (pipeline, layer) in self.layers.iter_mut().zip(layers) {
             pipeline.upload(&self.device, &self.queue, &layer.instances, keys, layer.view.globals(vw, vh), [vx, vy]);
         }
+        self.finish(layers.len(), viewport, background, out);
+    }
+
+    /// `render` for a strip (see `Film`).
+    #[cfg(test)]
+    pub fn render_film(&mut self, film: &Film, view: NoteView, keys: &[KeyPosition; 256], viewport: [u32; 4], out: &mut Vec<u8>) {
+        let [vx, vy, vw, vh] = viewport.map(|v| v as f32);
+        self.layers[0].upload_film(&self.device, &self.queue, film, keys, &view.globals(vw, vh), [vx, vy]);
+        self.finish(1, viewport, [0, 0, 0], out);
+    }
+
+    /// Draws the first `layers` buffer sets as uploaded.
+    fn finish(&mut self, layers: usize, viewport: [u32; 4], background: [u8; 3], out: &mut Vec<u8>) {
+        let [vx, vy, vw, vh] = viewport.map(|v| v as f32);
         let bg = background.map(|c| c as f64 / 255.0);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -1318,7 +1459,7 @@ impl Offscreen {
                 timestamp_writes: None, occlusion_query_set: None,
             }).forget_lifetime();
             pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
-            for pipeline in &self.layers[..layers.len()] { pipeline.draw(&mut pass); }
+            for pipeline in &self.layers[..layers] { pipeline.draw(&mut pass); }
         }
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo { texture: &self.color_texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },

@@ -1343,13 +1343,13 @@ impl Feedback {
 /// normal priority (SVMS does) otherwise shares the CPU evenly with the player, and the
 /// player's sends wait a scheduler slice or two (10-30 ms) behind its render threads.
 /// The player needs little CPU, so running above them costs the synth next to nothing.
-enum ThreadRank {
+pub(crate) enum ThreadRank {
     AboveNormal,
     Highest,
 }
 
 #[cfg(windows)]
-fn raise_thread_priority(rank: ThreadRank) {
+pub(crate) fn raise_thread_priority(rank: ThreadRank) {
     use winapi::um::processthreadsapi::{GetCurrentThread, SetThreadPriority};
     use winapi::um::winbase::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST};
     let level = match rank {
@@ -1360,7 +1360,7 @@ fn raise_thread_priority(rank: ThreadRank) {
 }
 
 #[cfg(not(windows))]
-fn raise_thread_priority(_: ThreadRank) {}
+pub(crate) fn raise_thread_priority(_: ThreadRank) {}
 
 /// Decoded song time is kept this far ahead of the clock (wall µs): enough that a slice
 /// is ready when its time comes, little enough that the skipper sees what's happening

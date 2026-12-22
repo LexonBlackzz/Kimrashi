@@ -20,6 +20,7 @@ mod song;
 mod theme;
 mod ui;
 mod parallax;
+mod strip;
 mod matrix;
 mod confetti;
 mod glow;
@@ -241,6 +242,7 @@ fn main() {
         native_options,
         Box::new(move |cc| {
             cjk::install(&cc.egui_ctx);
+            draw_threads();
             if let Some(rs) = &cc.wgpu_render_state {
                 let (info, limits) = (rs.adapter.get_info(), rs.device.limits());
                 eprintln!("GPU: {} ({:?}, driver {} {}), max texture {} px", info.name, info.backend,
@@ -271,6 +273,7 @@ fn main() {
                 settings_tab: SettingsTab::Display,
                 settings_search: String::new(),
                 visible: VisibleNotes::default(),
+                strips: Default::default(),
                 parallax: parallax::Parallax::default(),
                 matrix: matrix::Matrix::new(),
                 glow: glow::Glow::default(),
@@ -329,6 +332,26 @@ struct FrameTimes {
     profile: [Duration; 6],
     /// Rows of the row step answered from the cache / queried again (`VisibleNotes::row_counts`).
     rows: [usize; 2],
+    /// Since the previous frame started, and the part of it spent in the frame limiter.
+    interval: Duration,
+    limiter: Duration,
+    /// SVMS's audio blocks over their time lately, and its highest load (`svms::Stats`).
+    svms: (u32, f32),
+    /// See `strip::Strips::ahead_ms`.
+    strip_ahead_ms: f32,
+}
+
+/// CPU time the calling thread has used, in cycles (0 where unknown).
+fn thread_cycles() -> u64 {
+    #[cfg(windows)]
+    unsafe {
+        extern "system" { fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32; }
+        let mut c = 0;
+        QueryThreadCycleTime(winapi::um::processthreadsapi::GetCurrentThread() as _, &mut c);
+        c
+    }
+    #[cfg(not(windows))]
+    0
 }
 
 /// With `KIM_FRAMELOG=path` set, one line per second of average frame numbers.
@@ -347,6 +370,10 @@ struct FrameLog {
     rows: [usize; 2],
     instances: usize,
     decoded: usize,
+    intervals: Vec<f32>,
+    cycles: u64,
+    svms: (u32, f32),
+    strip_ahead_ms: f32,
 }
 
 impl FrameLog {
@@ -354,7 +381,7 @@ impl FrameLog {
         let mut file = std::fs::File::create(std::env::var_os("KIM_FRAMELOG")?).ok()?;
         let _ = writeln!(
             file,
-            "fps,update_ms,worst_update_ms,retain_ms,decode_ms,sort_ms,cull_ms,build_ms,instances,new_per_frame,outside_ms,prepare_ms,paint_ms,up_slots_ms,up_order_ms,up_writes,up_kb,bp_keyboard,bp_rows,bp_bitset,bp_packing,bp_retire,bp_cap,rows_reused,rows_queried"
+            "fps,update_ms,worst_update_ms,retain_ms,decode_ms,sort_ms,cull_ms,build_ms,instances,new_per_frame,outside_ms,prepare_ms,paint_ms,up_slots_ms,up_order_ms,up_writes,up_kb,bp_keyboard,bp_rows,bp_bitset,bp_packing,bp_retire,bp_cap,rows_reused,rows_queried,frame_p50,frame_p99,frame_max,over_25ms,svms_over_budget,svms_load_max,strip_ahead_min_ms"
         );
         Some(Self::new(file))
     }
@@ -373,6 +400,10 @@ impl FrameLog {
             rows: [0; 2],
             instances: 0,
             decoded: 0,
+            intervals: Vec::new(),
+            cycles: thread_cycles(),
+            svms: (0, 0.0),
+            strip_ahead_ms: f32::MAX,
         }
     }
 
@@ -381,6 +412,17 @@ impl FrameLog {
         self.update += update;
         self.worst = self.worst.max(update);
         let a = t.advance;
+        self.svms = t.svms;
+        self.strip_ahead_ms = self.strip_ahead_ms.min(t.strip_ahead_ms);
+        self.intervals.push(t.interval.as_secs_f32() * 1e3);
+        let cycles = thread_cycles();
+        if t.interval >= Duration::from_millis(25) {
+            let ms = |d: Duration| d.as_secs_f64() * 1e3;
+            let _ = writeln!(self.file, "late,{:.1},limiter {:.1},outside {:.1} (prepare {:.1}),update {:.1} (retain {:.1} decode {:.1} cull {:.1} build {:.1}: rows {:.1} pack {:.1}),Mcycles {:.1},new {}",
+                ms(t.interval), ms(t.limiter), ms(t.outside), ms(t.prepare), ms(update), ms(a.retain), ms(a.decode), ms(a.cull), ms(t.build), ms(t.profile[1]), ms(t.profile[3]),
+                (cycles - self.cycles) as f64 / 1e6, t.decoded);
+        }
+        self.cycles = cycles;
         if update >= Duration::from_millis(30) {
             // A hitch: the second's averages hide it, so say where this frame went.
             let ms = |d: Duration| d.as_secs_f64() * 1e3;
@@ -412,9 +454,11 @@ impl FrameLog {
             let wall = self.since.elapsed();
             let n = self.frames.max(1) as f64;
             let ms = |d: Duration| d.as_secs_f64() * 1e3;
+            self.intervals.sort_by(f32::total_cmp);
+            let at = |q: f32| self.intervals[((self.intervals.len() - 1) as f32 * q) as usize];
             let _ = writeln!(
                 self.file,
-                "{:.1},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{}",
+                "{:.1},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.1},{:.1},{:.1},{},{},{:.0},{:.0}",
                 self.frames as f64 / wall.as_secs_f64(),
                 ms(self.update) / n,
                 ms(self.worst),
@@ -439,7 +483,9 @@ impl FrameLog {
                 ms(self.profile[4]) / n,
                 ms(self.profile[5]) / n,
                 (self.rows[0] as f64 / n) as u64,
-                (self.rows[1] as f64 / n) as u64
+                (self.rows[1] as f64 / n) as u64,
+                at(0.5), at(0.99), at(1.0), self.intervals.iter().filter(|&&i| i >= 25.0).count(),
+                self.svms.0, self.svms.1, self.strip_ahead_ms
             );
             let _ = self.file.flush();
             if let Ok(file) = self.file.try_clone() {
@@ -449,10 +495,12 @@ impl FrameLog {
     }
 }
 
+#[derive(Clone)]
 struct VisualSong {
     data: Arc<SongData>,
-    /// One color per (track, channel) pair: index = channel rank + track * channels used.
-    colors: Vec<Color32>,
+    /// One color per (track, channel) pair: index = channel rank + track * channels used. A new
+    /// palette is a new `Arc` (see `strip`).
+    colors: Arc<Vec<Color32>>,
     /// Each channel's place among the channels the file uses.
     channel_rank: [u8; 16],
     channels: usize,
@@ -470,7 +518,7 @@ impl VisualSong {
         let used = data.midi.channels_used;
         let channel_rank = std::array::from_fn(|c| (used & ((1u16 << c) - 1)).count_ones() as u8);
         let channels = used.count_ones().max(1) as usize;
-        let mut song = Self { data, colors: Vec::new(), channel_rank, channels, palette: theme::NotePalette::default(), pitch_min, pitch_max };
+        let mut song = Self { data, colors: Arc::default(), channel_rank, channels, palette: theme::NotePalette::default(), pitch_min, pitch_max };
         song.set_palette(theme::NotePalette::default(), &theme::default_custom(), 7);
         song
     }
@@ -478,7 +526,7 @@ impl VisualSong {
     fn set_palette(&mut self, palette: theme::NotePalette, custom: &[[u8; 3]], rainbow: usize) {
         // ponytail: capped; past 65k pairs the colors just repeat.
         let pairs = (self.data.midi.source_tracks.max(1) * self.channels).min(65_536);
-        self.colors = palette.colors(pairs, custom, rainbow);
+        self.colors = Arc::new(palette.colors(pairs, custom, rainbow));
         self.palette = palette;
     }
 
@@ -691,13 +739,24 @@ impl RowGrid {
     /// drawn (mode 2, under half a row).
     fn snap(&self, note: &NoteSegment) -> Option<NoteSegment> {
         let px = self.px;
-        let (s, e) = (note.start_us as f64 / px, rendered_end(note) as f64 / px);
-        if self.mode == 2 && e - s < 0.5 { return None; }
-        let first = (s - 0.5).ceil();
-        let last = (e - 0.5).ceil().max(first + 1.0);
-        let into = (s - (first - 0.5)).clamp(0.0, 1.0); // where in the row's span it started
+        let (first, last) = self.rows(note).map(|(f, l)| (f as f64, l as f64))?;
+        let into = (note.start_us as f64 / px - (first - 0.5)).clamp(0.0, 1.0); // where in the row's span it started
         Some(NoteSegment { start_us: ((first + 0.4 * into) * px).round() as u64, end_us: (last * px).round() as u64, ..*note })
     }
+
+    /// The rows a note covers, `first..last`. None: not drawn (mode 2, under half a row).
+    fn rows(&self, note: &NoteSegment) -> Option<(u64, u64)> {
+        let (s, e) = (note.start_us as f64 / self.px, rendered_end(note) as f64 / self.px);
+        if self.mode == 2 && e - s < 0.5 { return None; }
+        let first = self.first_row(note.start_us);
+        Some((first, ((e - 0.5).ceil() as u64).max(first + 1)))
+    }
+
+    /// The first row of a note that starts at `us`.
+    fn first_row(&self, us: u64) -> u64 { (us as f64 / self.px - 0.5).ceil() as u64 }
+
+    /// The row at the keyboard line at `now_us` (see `snap_to_row`).
+    fn row_at(&self, now_us: u64) -> u64 { (now_us as f64 / self.px).floor() as u64 }
 
     /// A chunk boundary for `snap`ped decoding at or before `t` (and after `after`): just past half a
     /// row before a boundary, so every note decoded before it snaps before it, and every note after it
@@ -1140,8 +1199,8 @@ fn decode_parts(song: &SongData, readers: &mut [TrackReader], now_us: u64, reach
 /// Notes per key (ascending start, covered ones absorbed) and records scanned. Groups of
 /// tracks are bucketed by key in parallel, then each key is joined in group order, so a
 /// key sees tracks in order.
-fn decode_keys(song: &SongData, readers: &mut [TrackReader], now_us: u64, reach: u64, enabled: Option<&[bool]>) -> (Vec<Vec<NoteSegment>>, usize) {
-    let parts = decode_parts(song, readers, now_us, reach, enabled, None);
+fn decode_keys(song: &SongData, readers: &mut [TrackReader], now_us: u64, reach: u64, enabled: Option<&[bool]>, resume: Option<&seek::Resume>) -> (Vec<Vec<NoteSegment>>, usize) {
+    let parts = decode_parts(song, readers, now_us, reach, enabled, resume);
     let scanned = parts.iter().map(|p| p.scanned).sum();
     let group = parts.len().div_ceil(64).max(1);
     let groups: Vec<Vec<Vec<NoteSegment>>> = parts.par_chunks(group).map(|tracks| {
@@ -1314,6 +1373,28 @@ fn flatten_buckets(keys: &mut [FlattenKey], buckets: Vec<Vec<NoteSegment>>, scan
     out
 }
 
+/// Puts this thread, which draws, above normal, with a few threads as high to split a frame's work
+/// with (from here on its rayon calls run on them). A synth that renders on every core (SVMS does)
+/// took the core from one of 20 helpers in most frames, and the frame waited ~30 ms for it.
+fn draw_threads() {
+    let raise = || player::raise_thread_priority(player::ThreadRank::Highest);
+    raise();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).use_current_thread()
+        .thread_name(|i| format!("draw-{i}")).start_handler(move |_| raise()).build();
+    std::mem::forget(pool); // for as long as the thread runs
+}
+
+/// The threads that decode notes ahead of the playhead: one pool for every worker (parallax runs one
+/// per speed step) and the strip's painter.
+fn decode_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new()
+        .num_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(4)))
+        .thread_name(|i| format!("note-decode-{i}"))
+        .build().expect("note decode pool"))
+}
+
 struct NoteBatch {
     generation: u64,
     notes: Vec<NoteSegment>,
@@ -1367,12 +1448,6 @@ impl DecodeWorker {
                 if prepared.peek().is_none() { break; }
                 if worker_stop.load(Ordering::Acquire) { return; }
             }
-            // One pool for every worker: parallax runs a worker per speed step.
-            static DECODE_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
-            let decode_pool = DECODE_POOL.get_or_init(|| rayon::ThreadPoolBuilder::new()
-                .num_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(4)))
-                .thread_name(|i| format!("note-decode-{i}"))
-                .build().expect("note decode pool"));
             while !worker_stop.load(Ordering::Acquire) {
                 let now = worker_now.load(Ordering::Acquire);
                 // Behind the clock (after a seek or a stall) what has ended is dropped, so one big
@@ -1387,10 +1462,10 @@ impl DecodeWorker {
                     std::thread::park_timeout(Duration::from_millis(50));
                     continue;
                 }
-                let decoded = decode_pool.install(|| {
+                let decoded = decode_pool().install(|| {
                     match &mut flatten {
                         Some((keys, snap)) => {
-                            let (mut buckets, scanned) = decode_keys(&worker_song, &mut readers, now, reach, Some(&enabled));
+                            let (mut buckets, scanned) = decode_keys(&worker_song, &mut readers, now, reach, Some(&enabled), None);
                             if let Some(g) = snap {
                                 for bucket in &mut buckets { *bucket = bucket.iter().filter_map(|n| g.snap(n)).collect(); }
                             }
@@ -1577,6 +1652,14 @@ impl VisibleNotes {
         }
     }
 
+    /// Drops the notes and the worker, keeping the settings: another way of drawing is in use.
+    fn rest(&mut self) {
+        if self.worker.is_some() {
+            *self = Self { collapse_overlaps: self.collapse_overlaps, row_mode: self.row_mode, max_instances: self.max_instances,
+                generation: self.generation.wrapping_add(1), ..Default::default() };
+        }
+    }
+
     fn set_max_instances(&mut self, max: usize) {
         if self.max_instances != max {
             *self = Self { max_instances: max, collapse_overlaps: self.collapse_overlaps, row_mode: self.row_mode, snap: self.snap,
@@ -1620,7 +1703,9 @@ impl VisibleNotes {
             let snap = self.snap.filter(|_| flatten.is_some());
             let reach = window_end.saturating_add(SYNC_AHEAD_US);
             let reach = snap.map_or(reach, |g| g.split(reach, 0));
-            let mut decoded = decode_tracks_from(song, &mut readers, now_us, reach, Some(&enabled), resume.as_ref());
+            // (from a thread of its own, so on every core: the drawing thread has only a few, see `draw_threads`)
+            let mut decoded = std::thread::scope(|s| s.spawn(|| decode_tracks_from(song, &mut readers, now_us, reach, Some(&enabled), resume.as_ref()))
+                .join().expect("note decode"));
             if let Some(g) = snap { decoded.notes = decoded.notes.iter().filter_map(|n| g.snap(n)).collect(); }
             if let Some(keys) = &mut flatten { decoded = flatten_chunk(keys, decoded, reach, now_us); }
             let cutoff = song.tempo.tick_to_time_approx(song.tempo.time_to_tick(window_end), &mut 0);
@@ -2077,6 +2162,7 @@ struct AppState {
     settings_tab: SettingsTab,
     settings_search: String,
     visible: VisibleNotes,
+    strips: strip::Strips,
     /// The parallax view's layers (empty in the other views).
     parallax: parallax::Parallax,
     matrix: matrix::Matrix,
@@ -2121,6 +2207,7 @@ impl eframe::App for AppState {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // Before the frame limiter's sleep, so that sleep is not counted as time outside.
         let outside = self.last_update_end.map_or(Duration::ZERO, |end| end.elapsed());
+        let entered = Instant::now();
         if self.current_song.is_some() && !self.seek_script.is_empty() {
             let start = *self.script_start.get_or_insert_with(Instant::now);
             if start.elapsed() >= self.seek_script[0].0 {
@@ -2151,7 +2238,9 @@ impl eframe::App for AppState {
         }
 
         let frame_start = Instant::now();
+        self.frame_times.limiter = frame_start - entered;
         if let Some(prev) = self.last_frame {
+            self.frame_times.interval = frame_start - prev;
             let dt = (frame_start - prev).as_secs_f32();
             if dt > 0.0 {
                 let instantaneous = 1.0 / dt;
@@ -2386,6 +2475,7 @@ impl eframe::App for AppState {
                     (self.cfg.view, self.cfg.keyboard_side, self.cfg.parallax_far, self.cfg.horizontal_keyboard, self.cfg.perspective_far, self.cfg.matrix_fade),
                     (self.cfg.stats, self.cfg.synth_stats),
                     &mut self.visible,
+                    &mut self.strips,
                     &mut self.parallax,
                     &mut self.matrix,
                     (&mut self.glow, self.cfg.glow_look()),
@@ -2403,6 +2493,7 @@ impl eframe::App for AppState {
         if let Some(log) = &mut self.frame_log {
             let t = &mut self.frame_times;
             (t.outside, t.prepare, t.paint, t.upload) = (outside, gpu::take_prepare(), gpu::take_paint(), gpu::take_upload());
+            t.svms = self.last_telemetry.svms.as_ref().map_or((0, 0.0), |s| (s.over_budget, s.load_max));
             log.record(frame_start.elapsed(), t);
         }
 
@@ -2421,6 +2512,7 @@ impl eframe::App for AppState {
 impl AppState {
     fn reset_visible_indices(&mut self) {
         drop_song_views(&mut self.visible, &mut self.parallax);
+        self.strips.clear();
     }
 
     /// Jump to `target_us`, keeping the clock running or paused as it was.
@@ -2937,7 +3029,7 @@ mod tests {
         let song = VisualSong::new(Arc::new(SongData { path: String::new(), midi, tempo, load_time: Duration::ZERO, seek: Default::default() }));
         assert_eq!((song.pitch_min, song.pitch_max), (21, 255));
         let mut readers = vec![TrackReader::default(); song.data.midi.tracks.len()];
-        let (by_key, _) = decode_keys(&song.data, &mut readers, 0, 100_000_000, None);
+        let (by_key, _) = decode_keys(&song.data, &mut readers, 0, 100_000_000, None, None);
         for &k in &keys { assert_eq!(by_key[k as usize].len(), 1, "key {k}"); assert!(by_key[k as usize].iter().all(|n| n.pitch == k)); }
         assert_eq!(by_key.iter().map(|v| v.len()).sum::<usize>(), keys.len());
         let columns = ui::key_columns(true, song.pitch_min, song.pitch_max);
@@ -3417,7 +3509,7 @@ mod tests {
     }
 
     /// A format-1 file of `tracks` tracks with random overlapping notes on keys 59-62.
-    fn overlapping_song(tracks: usize, notes: usize, seed: u64) -> VisualSong {
+    pub(crate) fn overlapping_song(tracks: usize, notes: usize, seed: u64) -> VisualSong {
         let mut seed = seed;
         let mut rand = move |m: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % m };
         let mut file = b"MThd\0\0\0\x06\0\x01".to_vec();

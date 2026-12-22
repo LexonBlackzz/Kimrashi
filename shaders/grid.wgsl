@@ -5,6 +5,13 @@
 struct GridInfo {
     /// The viewport's top-left in framebuffer pixels.
     origin: vec2<f32>,
+    /// The texture row at the keyboard line, how many rows from there on are painted, and the rows the
+    /// texture holds: a strip (see strip.rs) wraps around in it.
+    first: u32,
+    painted: u32,
+    ring: u32,
+    /// Texture rows per pixel: 1, unless a strip for another note speed stands in.
+    scale: f32,
     _pad: vec2<f32>,
 };
 @group(0) @binding(2)
@@ -40,7 +47,9 @@ fn fs_grid(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         t = select(time_px - p.y, p.y, rising);
         c = p.x;
     }
-    let row = i32(floor(t));
+    let ahead = u32(max(floor(t * info.scale), 0.0));
+    if (ahead >= info.painted) { discard; }
+    let row = i32((info.first + ahead) % info.ring);
     let keys = textureLoad(columns, vec2<i32>(i32(floor(c)), 0), 0);
     var key = keys.g;
     var cell = vec4<u32>(0u);
@@ -54,7 +63,11 @@ fn fs_grid(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let kp = key_positions[key];
     let width = (kp.right - kp.left) * key_px;
     let ux = (c - kp.left * key_px) / width;
-    let from_start = f32(cell.a & 3u);
+    var starts = cell.a & 3u;
+    // A strip's row doesn't know where the keyboard line is: a note that shows from its start (64) keeps
+    // that border there while it sounds.
+    if ((cell.a & 64u) != 0u) { starts = min(starts, ahead); }
+    let from_start = f32(starts);
     let to_end = f32((cell.a >> 2u) & 3u);
     let thin = (cell.a & 16u) != 0u;
     let base = vec3<f32>(cell.rgb) / 255.0;
