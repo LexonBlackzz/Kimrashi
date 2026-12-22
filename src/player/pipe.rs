@@ -24,7 +24,8 @@ pub(super) enum Rec {
 /// `Due::Track` of the reader's next tick in the engine's queue, standing for the tracks'.
 pub(super) const READER: u32 = u32::MAX;
 
-/// Records per block, about (a block ends with a tick).
+/// Records per block, about. A dense tick takes several, so that the engine can play its first
+/// notes while the rest are read.
 const BLOCK: usize = 4096;
 /// Blocks the reader may be ahead.
 const BLOCKS_AHEAD: usize = 8;
@@ -37,7 +38,7 @@ type Block = (Vec<Rec>, Vec<TrackReader>);
 pub(super) struct Pipe {
     rx: Receiver<Block>,
     spare: Sender<Block>,
-    pub(super) block: Vec<Rec>,
+    block: Vec<Rec>,
     starts: Vec<TrackReader>,
     pub(super) at: usize,
     stop: Arc<AtomicBool>,
@@ -53,27 +54,45 @@ impl Pipe {
         let flag = stop.clone();
         let reader = thread::Builder::new()
             .name("engine-reader".into())
-            .spawn(move || read(&song, readers, due, tx, spares, &flag))
+            .spawn(move || {
+                raise_thread_priority();
+                read(&song, readers, due, tx, spares, &flag)
+            })
             .expect("spawn reader thread");
         Self { rx, spare, block: Vec::new(), starts: Vec::new(), at: 0, stop, reader: Some(reader) }
     }
 
-    /// The next tick with records (waiting for the reader if it has to).
-    pub(super) fn peek_tick(&mut self) -> Option<u32> {
+    /// The next record, not taken yet (waiting for the reader if it has to).
+    #[inline]
+    fn peek(&mut self) -> Option<Rec> {
         if self.at == self.block.len() {
             let (next, starts) = self.rx.recv().ok()?;
             let old = (std::mem::replace(&mut self.block, next), std::mem::replace(&mut self.starts, starts));
             let _ = self.spare.try_send(old);
             self.at = 0;
         }
-        match self.block.get(self.at) {
-            Some(&Rec::Tick(t)) => Some(t),
+        self.block.get(self.at).copied()
+    }
+
+    /// The next tick with records, if the one before it has been taken.
+    pub(super) fn peek_tick(&mut self) -> Option<u32> {
+        match self.peek() {
+            Some(Rec::Tick(t)) => Some(t),
             _ => None,
         }
     }
 
+    /// Take the next record of the tick being played; None once it has no more.
+    #[inline]
+    pub(super) fn next_rec(&mut self) -> Option<Rec> {
+        let rec = self.peek().filter(|r| !matches!(r, Rec::Tick(_)))?;
+        self.at += 1;
+        Some(rec)
+    }
+
     /// Stop the reader and give back every track's reader positioned where the engine stands
     /// (the records it has not taken yet are unread again), without reading the tracks anew.
+    /// The engine must be between ticks.
     pub(super) fn finish(mut self) -> Vec<TrackReader> {
         self.stop.store(true, Ordering::Release);
         // Everything the reader read and the engine did not take: the rest of this block,
@@ -124,13 +143,19 @@ fn read(
         s.clear();
         (b, s)
     };
+    // Hand the block over for an empty one; false if the engine moved on (a seek).
+    let hand_over = |block: &mut Vec<Rec>, starts: &mut Vec<TrackReader>| {
+        let next = fresh(&spares);
+        tx.send((std::mem::replace(block, next.0), std::mem::replace(starts, next.1))).is_ok()
+    };
     let (mut block, mut starts) = fresh(&spares);
     'ticks: while let Some(tick) = due.min_key() {
         due.take_min(&mut tracks);
         tracks.sort_unstable();
-        let (tick_at, starts_at) = (block.len(), starts.len());
+        // Where the tick starts in the block, and the first of its tracks that does.
+        let (mut tick_at, mut starts_at, mut first) = (block.len(), starts.len(), 0);
         block.push(Rec::Tick(tick));
-        for &i in &tracks {
+        for (n, &i) in tracks.iter().enumerate() {
             let data = song.midi.track(i as usize);
             let r = &mut readers[i as usize];
             block.push(Rec::Track(i));
@@ -139,7 +164,8 @@ fn read(
                 match rec {
                     Record::Note { ch, key, vel, dur } => {
                         block.push(Rec::Note { ch, key, vel, dur });
-                        while let Some((ch, vel, dur, n)) = r.same_tick_run(data, &mut keys) {
+                        while block.len() < BLOCK {
+                            let Some((ch, vel, dur, n)) = r.same_tick_run(data, &mut keys) else { break };
                             block.push(Rec::Run { ch, vel, n: n as u8, dur, keys });
                         }
                     }
@@ -148,13 +174,20 @@ fn read(
                 }
                 if stop.load(Ordering::Relaxed) {
                     // Stopped mid-tick (a dense one takes long to read, and the engine waits
-                    // in `finish`): unread it, so the hand-back sees it as never read.
-                    for (&i, s) in tracks.iter().zip(&starts[starts_at..]) {
+                    // in `finish`): unread it, so the hand-back sees it as never read. (What was
+                    // handed over of it is with the engine, which unreads that.)
+                    for (&i, s) in tracks[first..].iter().zip(&starts[starts_at..]) {
                         readers[i as usize] = *s;
                     }
                     block.truncate(tick_at);
                     starts.truncate(starts_at);
                     break 'ticks;
+                }
+                if block.len() >= BLOCK {
+                    if !hand_over(&mut block, &mut starts) {
+                        return readers;
+                    }
+                    (tick_at, starts_at, first) = (0, 0, n + 1);
                 }
             }
             if let Some(t) = r.peek_tick(data) {
@@ -166,10 +199,8 @@ fn read(
             break;
         }
         if block.len() >= BLOCK {
-            let next = fresh(&spares);
-            let full = (std::mem::replace(&mut block, next.0), std::mem::replace(&mut starts, next.1));
-            if tx.send(full).is_err() {
-                return readers; // the engine moved on (a seek)
+            if !hand_over(&mut block, &mut starts) {
+                return readers;
             }
         }
     }

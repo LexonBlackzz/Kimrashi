@@ -1377,11 +1377,10 @@ fn flatten_buckets(keys: &mut [FlattenKey], buckets: Vec<Vec<NoteSegment>>, scan
 /// with (from here on its rayon calls run on them). A synth that renders on every core (SVMS does)
 /// took the core from one of 20 helpers in most frames, and the frame waited ~30 ms for it.
 fn draw_threads() {
-    let raise = || player::raise_thread_priority(player::ThreadRank::Highest);
-    raise();
+    player::raise_thread_priority();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).use_current_thread()
-        .thread_name(|i| format!("draw-{i}")).start_handler(move |_| raise()).build();
+        .thread_name(|i| format!("draw-{i}")).start_handler(|_| player::raise_thread_priority()).build();
     std::mem::forget(pool); // for as long as the thread runs
 }
 

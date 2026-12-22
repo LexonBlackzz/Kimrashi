@@ -25,6 +25,17 @@ pub static SIM_SYNTH_NS: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomi
 #[cfg(test)]
 pub static CAPTURE: Mutex<Option<Vec<u32>>> = Mutex::new(None);
 
+/// Tests: while this is `Some`, a closed output takes timestamps (ns, see `test_ns`), and this
+/// is what it was sent: messages and their times, as of now for those sent without one.
+#[cfg(test)]
+pub static CAPTURE_TIMED: Mutex<Option<Vec<(u32, u64)>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn test_ns() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum OutputChoice {
     Kdmapi,
@@ -76,6 +87,32 @@ static DROP_WIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 #[inline(always)]
 fn is_wide_note(msg: u32) -> bool {
     msg & 0xE0 == 0x80 && msg & 0x8000 != 0
+}
+
+/// Messages per call with timestamps, at most: their events (16 bytes each) then stay in the
+/// CPU's cache from here to the synth, where the 100 M messages of one dense tick took more
+/// than a gigabyte. SVMS looks for copies of a note in stretches of this many.
+pub const PIECE: usize = 1 << 15;
+
+/// Hand `msgs` to `send` as events, in order and in pieces of up to `PIECE`; `stamps` as in
+/// `Output::send_batch_at`, `events` is scratch.
+fn in_pieces(msgs: &[u32], stamps: &[(u64, u32)], events: &mut Vec<svms::ShortEvent>, mut send: impl FnMut(&[svms::ShortEvent])) {
+    events.clear();
+    let mut at = 0;
+    for &(stamp, end) in stamps {
+        while at < end as usize {
+            let to = (end as usize).min(at + PIECE - events.len());
+            events.extend(msgs[at..to].iter().map(|&m| svms::short_event_at(m, stamp)));
+            at = to;
+            if events.len() == PIECE {
+                send(events);
+                events.clear();
+            }
+        }
+    }
+    if !events.is_empty() {
+        send(events);
+    }
 }
 
 /// An open output. Closes itself on drop.
@@ -165,6 +202,10 @@ impl Output {
 
     /// Whether events can be submitted with exact times (SVMS's native API).
     pub fn can_timed(&self) -> bool {
+        #[cfg(test)]
+        if matches!(self, Output::Closed) {
+            return CAPTURE_TIMED.lock().unwrap().is_some();
+        }
         matches!(self, Output::Kdmapi(_, Some(s)) if s.link.can_timestamp())
     }
 
@@ -172,17 +213,21 @@ impl Output {
     pub fn synth_clock(&self) -> Option<(u64, u64)> {
         match self {
             Output::Kdmapi(_, Some(s)) if s.link.can_timestamp() => Some(s.link.clock()),
+            #[cfg(test)]
+            Output::Closed => Some((test_ns(), 1_000_000_000)),
             _ => None,
         }
     }
 
-    /// Submit messages, each to sound at its timestamp (see `synth_clock`).
-    pub fn send_batch_at(&self, msgs: &[u32], stamps: &[u64]) {
+    /// Submit messages, each to sound at its timestamp (see `synth_clock`): `stamps` holds
+    /// runs of messages with the same one, as (timestamp, where in `msgs` the run ends).
+    pub fn send_batch_at(&self, msgs: &[u32], stamps: &[(u64, u32)]) {
+        #[cfg(test)]
+        if let Some(v) = CAPTURE_TIMED.lock().unwrap().as_mut() {
+            in_pieces(msgs, stamps, &mut Vec::new(), |events| v.extend(events.iter().map(|e| (e.packed_message, e.timestamp_qpc))));
+        }
         if let Output::Kdmapi(_, Some(s)) = self {
-            let mut events = s.scratch.borrow_mut();
-            events.clear();
-            events.extend(msgs.iter().zip(stamps).map(|(&m, &t)| svms::short_event_at(m, t)));
-            s.link.send_batch(&events);
+            in_pieces(msgs, stamps, &mut s.scratch.borrow_mut(), |events| s.link.send_batch(events));
         }
     }
 
@@ -245,6 +290,10 @@ impl Output {
         if matches!(self, Output::Closed) {
             if let Some(v) = CAPTURE.lock().unwrap().as_mut() {
                 v.extend_from_slice(msgs);
+            }
+            if let Some(v) = CAPTURE_TIMED.lock().unwrap().as_mut() {
+                let now = test_ns();
+                v.extend(msgs.iter().map(|&m| (m, now)));
             }
             let ns = SIM_SYNTH_NS.load(std::sync::atomic::Ordering::Relaxed) as u64 * msgs.len() as u64;
             let start = std::time::Instant::now();
@@ -332,6 +381,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_batch_in_pieces_has_the_messages_and_timestamps_of_one_in_one_go() {
+        let msgs: Vec<u32> = (0..5 * PIECE as u32 + 77).collect();
+        let last = msgs.len() as u32;
+        // Runs within a piece, over the ends of pieces, up to one exactly, and an empty one.
+        let stamps = [(5, 10), (6, 10), (7, PIECE as u32 - 1), (8, PIECE as u32 + 1), (9, 2 * PIECE as u32), (11, last - 1), (12, last)];
+        let mut want = vec![];
+        for (i, &m) in msgs.iter().enumerate() {
+            want.push((m, stamps.iter().find(|s| (i as u32) < s.1).unwrap().0));
+        }
+        let (mut got, mut sizes) = (vec![], vec![]);
+        in_pieces(&msgs, &stamps, &mut vec![], |events| {
+            sizes.push(events.len());
+            got.extend(events.iter().map(|e| (e.packed_message, e.timestamp_qpc)));
+        });
+        assert!(got == want);
+        assert_eq!(sizes, [PIECE, PIECE, PIECE, PIECE, PIECE, 77]);
+        in_pieces(&[], &[], &mut vec![], |_| panic!("nothing to send"));
+    }
 
     /// Needs a real SVMS: `SVMS_DLL=path\to\OmniMIDI.dll cargo test -- --ignored`.
     /// Plays a few velocity-1 notes through both submit paths.

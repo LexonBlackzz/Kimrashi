@@ -29,8 +29,8 @@ type Session = u64;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ShortEvent {
-    timestamp_qpc: u64, // 0 = at submission
-    packed_message: u32,
+    pub timestamp_qpc: u64, // 0 = at submission
+    pub packed_message: u32,
     reserved: u32,
 }
 

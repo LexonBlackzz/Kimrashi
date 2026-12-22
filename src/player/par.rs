@@ -652,10 +652,11 @@ impl Engine {
                 match d {
                     Due::Track(i) => par.chunks[par.chunk_of(i as usize)].lock().unwrap().heap.push(k, i),
                     Due::Off((ch, key)) => parts[par.part_of[Skipper::slot(ch, key)] as usize].heap.push(k, (ch, key)),
-                    Due::Run(r) => {
-                        let run = self.cur.runs[r as usize];
-                        for &key in &run.keys[..run.n as usize] {
-                            parts[par.part_of[Skipper::slot(run.ch, key)] as usize].heap.push(k, (run.ch, key));
+                    Due::Run(from, n) => {
+                        for run in &self.cur.runs[from as usize..][..n as usize] {
+                            for &key in &run.keys[..run.n as usize] {
+                                parts[par.part_of[Skipper::slot(run.ch, key)] as usize].heap.push(k, (run.ch, key));
+                            }
                         }
                     }
                 }
@@ -667,12 +668,12 @@ impl Engine {
     }
 
     /// Note-offs waiting in the queues, at most: what a mode switch has to move. A bulk
-    /// run's entry is counted as 16 (it holds up to that many). Unlike the polyphony, notes
+    /// run is counted as 16 (it holds up to that many). Unlike the polyphony, notes
     /// that never end don't count.
     pub(super) fn pending_offs(&self) -> usize {
         match &self.par {
             Some(par) => par.parts.iter().map(|p| p.lock().unwrap().heap.len()).sum(),
-            None => self.cur.due.len() + 15 * (self.cur.runs.len() - self.cur.free_runs.len()),
+            None => self.cur.due.len() + 16 * (self.cur.runs.len() - self.cur.free_runs.len()),
         }
     }
 
