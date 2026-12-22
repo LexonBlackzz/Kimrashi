@@ -32,6 +32,8 @@ memchr = "2"
 flparser = { package = "flpkit", path = "../flparser" }
 flate2 = "1"
 unrar = "0.5"
+# The library under `unrar`, for streaming an entry (the crate only extracts whole ones)
+unrar_sys = "0.5"
 zstd = { version = "0.13", default-features = false }
 tar = { version = "0.4", default-features = false }
 # Palette images

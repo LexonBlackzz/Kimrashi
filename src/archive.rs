@@ -2,11 +2,11 @@
 //! `MAX_DEPTH` layers deep (e.g. a .mid.xz inside a .7z, or a .tar.zst).
 //!
 //! After each layer the output's first bytes say what it is: a MIDI is parsed, another
-//! layer is unwrapped. Stream formats (gz, xz, zst, tar) and entries of zip/7z files
+//! layer is unwrapped. Stream formats (gz, xz, zst, tar) and entries of zip/7z/rar files
 //! are decompressed straight into the parser, so the uncompressed MIDI never exists in
-//! full. Two cases go through a temporary file instead: rar (the unrar library can only
-//! extract to disk), and a zip/7z/rar found *inside* another layer (those need random
-//! access). If a layer holds several candidates, the largest is loaded.
+//! full. Only a zip/7z/rar found *inside* another layer goes through a temporary file, still
+//! compressed (those need random access). If a layer holds several candidates, the largest
+//! is loaded.
 //!
 //! An xz layer whose streams repeat (see `scan_xz`) is not decoded copy by copy: if the
 //! streams that made a MIDI track come back in a row, the track is counted, not read.
@@ -89,15 +89,17 @@ impl<R: Seek> Seek for Counting<'_, R> {
     }
 }
 
+/// Temporary files made so far (numbers them).
+static TEMP_FILES: AtomicU32 = AtomicU32::new(0);
+
 /// A temporary file, deleted on drop.
 struct TempFile(PathBuf);
 
 impl TempFile {
     fn new() -> std::io::Result<Self> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join("kimrashi");
         std::fs::create_dir_all(&dir)?;
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let n = TEMP_FILES.fetch_add(1, Ordering::Relaxed);
         Ok(Self(dir.join(format!("{}_{n}.tmp", std::process::id()))))
     }
 }
@@ -105,6 +107,101 @@ impl TempFile {
 impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// What the unrar library unpacks, a piece (at most ~4 MB) at a time.
+type RarPiece = std::io::Result<Vec<u8>>;
+
+/// An entry of a rar as it is unpacked by `unrar_into` on another thread (the library calls
+/// us with each piece; it can't be asked for the next). The channel holds few pieces, so
+/// unpacking waits for the parser; dropping this stops it.
+struct RarEntry<'a> {
+    pieces: crossbeam_channel::Receiver<RarPiece>,
+    piece: Cursor<Vec<u8>>,
+    /// Bytes handed out, of how many, and the archive's size, which `progress` counts up to
+    /// (the library reads the file itself, so what it has read isn't known).
+    done: u64,
+    size: u64,
+    packed: u64,
+    progress: &'a Progress,
+}
+
+impl Read for RarEntry<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut n = self.piece.read(buf)?;
+        while n == 0 && !buf.is_empty() {
+            let Ok(piece) = self.pieces.recv() else { return Ok(0) }; // the end
+            self.piece = Cursor::new(piece?);
+            n = self.piece.read(buf)?;
+        }
+        let at = |done: u64| (done.min(self.size) as u128 * self.packed as u128 / self.size.max(1) as u128) as u64;
+        self.progress.add(at(self.done + n as u64) - at(self.done))?;
+        self.done += n as u64;
+        Ok(n)
+    }
+}
+
+/// Unpack the entry `target` of the rar at `path` into `out`, ending with the error if there
+/// is one. Calls the library directly: in its "test" mode it writes no file and passes the
+/// data to a callback, which the `unrar` crate only offers as a `Vec` of the whole entry.
+fn unrar_into(path: &Path, target: &Path, out: &crossbeam_channel::Sender<RarPiece>) {
+    use unrar::error::{Code, UnrarError, When};
+    use unrar_sys as sys;
+
+    extern "C" fn callback(msg: sys::UINT, out: sys::LPARAM, p1: sys::LPARAM, p2: sys::LPARAM) -> std::os::raw::c_int {
+        match msg {
+            sys::UCM_PROCESSDATA => {
+                // SAFETY: `out` is the sender given to RARSetCallback, alive until the archive is
+                // closed; p1 and p2 are the piece's address and length, valid during this call.
+                let (out, piece) = unsafe {
+                    (&*(out as *const crossbeam_channel::Sender<RarPiece>), std::slice::from_raw_parts(p1 as *const u8, p2 as usize))
+                };
+                if out.send(Ok(piece.to_vec())).is_ok() { 0 } else { -1 } // -1: stop, nobody is reading
+            }
+            // The next volume is missing: stop (rather than ask for it).
+            sys::UCM_CHANGEVOLUMEW if p2 == sys::RAR_VOL_ASK => -1,
+            _ => 0,
+        }
+    }
+
+    #[cfg(windows)]
+    let name: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).chain([0]).collect();
+    #[cfg(not(windows))]
+    let name: Vec<u8> = path.as_os_str().as_encoded_bytes().iter().copied().chain([0]).collect();
+    let check = |code, when| match Code::from(code).unwrap_or(Code::Unknown) {
+        Code::Success => Ok(()),
+        code => Err(UnrarError::from(code, when)),
+    };
+    let unpack = || {
+        // SAFETY: `name` is null-terminated and, like `out`, outlives the handle, which is used
+        // on this thread only and closed once.
+        unsafe {
+            let mut open = sys::OpenArchiveDataEx::new(name.as_ptr().cast(), sys::RAR_OM_EXTRACT);
+            let rar = sys::RAROpenArchiveEx(&mut open);
+            if rar.is_null() {
+                return check(open.open_result as i32, When::Open);
+            }
+            sys::RARSetCallback(rar, Some(callback), out as *const _ as sys::LPARAM);
+            let result = loop {
+                let mut header = sys::HeaderDataEx::default();
+                if let Err(e) = check(sys::RARReadHeaderEx(rar, &mut header), When::Read) {
+                    break Err(e);
+                }
+                let found = unrar::FileHeader::from(header).filename == target;
+                // (Skipping in a solid archive unpacks too, but passes nothing on.)
+                let op = if found { sys::RAR_TEST } else { sys::RAR_SKIP };
+                let done = check(sys::RARProcessFileW(rar, op, std::ptr::null(), std::ptr::null()), When::Process);
+                if found || done.is_err() {
+                    break done;
+                }
+            };
+            sys::RARCloseArchive(rar);
+            result
+        }
+    };
+    if let Err(e) = unpack() {
+        let _ = out.send(Err(std::io::Error::other(e.to_string())));
     }
 }
 
@@ -1052,20 +1149,17 @@ impl<'a> Ctx<'a> {
                     let header = header.map_err(err)?;
                     if header.is_file() {
                         let name = header.filename.to_string_lossy().into_owned();
-                        entries.push((header.filename.clone(), name, header.unpacked_size));
+                        entries.push(((header.filename.clone(), header.unpacked_size), name, header.unpacked_size));
                     }
                 }
-                let target: PathBuf = pick(entries, self.wanted(depth).as_deref())?;
-                let out = TempFile::new()?;
-                let mut archive = unrar::Archive::new(path).open_for_processing().map_err(err)?;
-                while let Some(header) = archive.read_header().map_err(err)? {
-                    if header.entry().filename == target {
-                        header.extract_to(&out.0).map_err(err)?;
-                        return self.file(&out.0, depth + 1);
-                    }
-                    archive = header.skip().map_err(err)?;
-                }
-                Err("MIDI file not found while extracting".into())
+                let (target, size) = pick(entries, self.wanted(depth).as_deref())?;
+                let packed = std::fs::metadata(path)?.len();
+                std::thread::scope(|s| {
+                    let (tx, pieces) = crossbeam_channel::bounded(2);
+                    s.spawn(move || unrar_into(path, &target, &tx));
+                    let entry = RarEntry { pieces, piece: Cursor::default(), done: 0, size, packed, progress: self.progress };
+                    self.stream(plain(entry), depth + 1)
+                })
             }
         }
     }
@@ -1409,6 +1503,58 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a_rar_entry_streams_into_the_parser() {
+        // Solid: a_small.mid (the first 14 bytes of the song), then b_song.mid, 12 MB, so it
+        // comes in several pieces. Three tracks of 4096 runs up the keys.
+        let rar = include_bytes!("testdata/solid.rar");
+        let mut song = b"MThd".to_vec();
+        song.extend_from_slice(&[0, 0, 0, 6, 0, 1, 0, 3, 0, 96]);
+        for t in 0..3u8 {
+            let body = (0..128u8).flat_map(|k| [1, 0x90 | t, k, 100, 1, 0x80 | t, k, 0]).collect::<Vec<_>>().repeat(4096);
+            song.extend_from_slice(b"MTrk");
+            song.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            song.extend_from_slice(&body);
+        }
+        let dir = std::env::temp_dir().join(format!("fmp_rar_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("solid ♪.rar");
+        std::fs::write(&path, rar).unwrap();
+        // (no other test makes temporary files)
+        let temp_files = TEMP_FILES.load(Ordering::Relaxed);
+
+        let want = MidiFile::parse_stream(Plain(&song[..]), 127, &Progress::default()).unwrap();
+        let progress = Progress::default();
+        let got = MidiFile::open_and_parse(&path, 127, &progress).unwrap();
+        assert_eq!(got.note_count, 3 * 128 * 4096);
+        assert_eq!((&got.tracks, got.note_count, got.end_tick), (&want.tracks, want.note_count, want.end_tick));
+        assert_eq!(got.source, Some(("rar".into(), rar.len() as u64)));
+        // The bar runs over the archive's size, however much comes out of it.
+        assert_eq!(progress.bytes.load(Ordering::Relaxed), rar.len() as u64);
+
+        // The entry asked for, not the largest: a bare header promising three tracks.
+        let progress = Progress::default();
+        *progress.entry.lock().unwrap() = Some("a_small.mid".into());
+        let e = MidiFile::open_and_parse(&path, 127, &progress).err().unwrap();
+        assert!(e.to_string().contains("Truncated"), "{e}");
+
+        // Cancelled: the unpacking stops too (or this would hang).
+        let progress = Progress::default();
+        progress.cancel();
+        let e = MidiFile::open_and_parse(&path, 127, &progress).err().unwrap();
+        assert!(e.to_string().contains("cancelled"), "{e}");
+
+        // Damage is still found, by the checksum if by nothing else.
+        let mut bad = rar.to_vec();
+        bad[30_000] ^= 0x10;
+        std::fs::write(&path, bad).unwrap();
+        assert!(MidiFile::open_and_parse(&path, 127, &Progress::default()).is_err());
+
+        assert_eq!(TEMP_FILES.load(Ordering::Relaxed), temp_files, "unpacked to disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn xz(data: &[u8]) -> Vec<u8> {
         let mut w = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(1)).unwrap();
         w.write_all(data).unwrap();

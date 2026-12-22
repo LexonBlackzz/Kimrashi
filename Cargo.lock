@@ -1859,6 +1859,7 @@ dependencies = [
  "tar",
  "ttf-parser",
  "unrar",
+ "unrar_sys",
  "ureq",
  "winapi",
  "zip",
