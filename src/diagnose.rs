@@ -43,7 +43,7 @@ pub fn run(song: &SongData) -> Report {
             if let Record::Note { dur, .. } = rec {
                 starts[at(tempo.tick_to_time_with_cache(tick, &mut on_idx))] += copies;
                 if let Some(d) = dur {
-                    ends[at(tempo.tick_to_time_with_cache(tick.saturating_add(d), &mut off_idx))] += copies;
+                    ends[at(tempo.tick_to_time_with_cache(tick.saturating_add(d as u64), &mut off_idx))] += copies;
                 }
             }
         }

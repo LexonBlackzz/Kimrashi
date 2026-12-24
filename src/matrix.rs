@@ -15,7 +15,7 @@ pub struct Cell {
     pub count: u32,
     pub track: u16,
     pub ch: u8,
-    pub ended: u32,
+    pub ended: u64,
 }
 
 pub struct Matrix {
@@ -23,9 +23,9 @@ pub struct Matrix {
     song: Weak<SongData>,
     readers: Vec<TrackReader>,
     /// Records are read through this tick (None: nothing read yet).
-    done: Option<u32>,
-    /// Sounding notes by end tick: (end, cell index).
-    ending: BinaryHeap<Reverse<(u32, u16)>>,
+    done: Option<u64>,
+    /// Sounding notes by end tick: end << 14 | cell index.
+    ending: BinaryHeap<Reverse<u64>>,
     cells: Vec<Cell>,
 }
 
@@ -55,7 +55,7 @@ impl Matrix {
 
     /// Brings the grid to `tick`: a note sounds over `[tick, tick + dur)`. Going backwards replays
     /// from the start, or from the seek index's snapshot when that is ahead of what was read.
-    pub fn advance(&mut self, song: &Arc<SongData>, tick: u32) {
+    pub fn advance(&mut self, song: &Arc<SongData>, tick: u64) {
         let tracks = song.midi.tracks.len();
         if !Weak::ptr_eq(&self.song, &Arc::downgrade(song)) || self.done.is_some_and(|d| tick < d) {
             self.reset(tracks);
@@ -67,7 +67,7 @@ impl Matrix {
                 self.readers.copy_from_slice(resume.readers);
                 for (track, long) in resume.long.iter().enumerate() {
                     for n in long.iter().take_while(|n| n.tick < resume.before) {
-                        self.start(song, track, tick, n.tick, n.ch, n.key, n.vel, n.dur);
+                        self.start(song, track, tick, n.tick, n.ch, n.key, n.vel, n.dur());
                     }
                 }
             }
@@ -80,10 +80,11 @@ impl Matrix {
             }
             self.readers[track] = r;
         }
-        while let Some(&Reverse((end, i))) = self.ending.peek() {
+        while let Some(&Reverse(note)) = self.ending.peek() {
+            let (end, i) = (note >> 14, note as usize & 0x3FFF);
             if end > tick { break; }
             self.ending.pop();
-            let cell = &mut self.cells[i as usize];
+            let cell = &mut self.cells[i];
             cell.count -= 1;
             if cell.count == 0 { cell.ended = end; }
         }
@@ -92,13 +93,13 @@ impl Matrix {
 
     /// A note at `at` (read while bringing the grid to `now`): lit unless it already ended.
     #[allow(clippy::too_many_arguments)]
-    fn start(&mut self, song: &SongData, track: usize, now: u32, at: u32, ch: u8, key: u8, vel: u8, dur: Option<u32>) {
-        let end = dur.map_or(u32::MAX, |d| at.saturating_add(d));
+    fn start(&mut self, song: &SongData, track: usize, now: u64, at: u64, ch: u8, key: u8, vel: u8, dur: Option<u32>) {
+        let end = dur.map_or(u64::MAX, |d| at.saturating_add(d as u64)).min(u64::MAX >> 14);
         if end <= now { return; }
         let i = cell_index(key, vel);
         let cell = &mut self.cells[i as usize];
         *cell = Cell { count: cell.count + 1, track: song.midi.track_origin[track] as u16, ch, ..*cell };
-        self.ending.push(Reverse((end, i)));
+        self.ending.push(Reverse(end << 14 | i as u64));
     }
 
     fn reset(&mut self, tracks: usize) {

@@ -21,18 +21,23 @@ const MAX_SNAPSHOT_BYTES: usize = 96 << 20;
 /// A note that lasts longer than the index's `step`, or is never released.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LongNote {
-    pub tick: u32,
+    pub tick: u64,
     pub ch: u8,
     pub key: u8,
     pub vel: u8,
-    pub dur: Option<u32>,
+    /// Its length + 1, 0 if never released (4 bytes less than an Option).
+    len: u32,
+}
+
+impl LongNote {
+    pub fn dur(&self) -> Option<u32> { self.len.checked_sub(1) }
 }
 
 /// A track's records that are not notes, with their ticks.
-pub type Others = Vec<(u32, Record)>;
+pub type Others = Vec<(u64, Record)>;
 
 pub struct SeekIndex {
-    step: u32,
+    step: u64,
     /// `snapshots[k - 1]` has each track read up to (not including) the records at or after
     /// tick `k * step`.
     snapshots: Vec<Vec<TrackReader>>,
@@ -48,7 +53,7 @@ pub struct SeekIndex {
 /// Where a seek can start from.
 pub struct Resume<'a> {
     /// Tick of the snapshot: records from here on are read, earlier ones are not.
-    pub before: u32,
+    pub before: u64,
     pub readers: &'a [TrackReader],
     pub started: u64,
     /// Per track, the long notes (those that began before `before` matter).
@@ -64,12 +69,12 @@ impl SeekIndex {
     }
 
     /// `step` ticks between snapshots, which is also how long a note may be before it is listed.
-    pub fn build_with(song: &SongData, mut step: u32) -> Option<Self> {
+    pub fn build_with(song: &SongData, mut step: u64) -> Option<Self> {
         let midi = &song.midi;
         let tracks = midi.tracks.len();
         // Snapshots cost one reader per track each; space them out if that would be too much.
-        let snapshots = |step: u32| (midi.end_tick / step) as usize;
-        while snapshots(step) * tracks * std::mem::size_of::<TrackReader>() > MAX_SNAPSHOT_BYTES && step < u32::MAX / 2 {
+        let snapshots = |step: u64| (midi.end_tick / step) as usize;
+        while snapshots(step) * tracks * std::mem::size_of::<TrackReader>() > MAX_SNAPSHOT_BYTES && step < u64::MAX / 2 {
             step *= 2;
         }
         let count = snapshots(step);
@@ -103,11 +108,11 @@ impl SeekIndex {
     }
 
     /// The snapshot to start a seek to `tick` from: the last one at least `step` before it.
-    pub fn resume(&self, tick: u32) -> Option<Resume<'_>> {
+    pub fn resume(&self, tick: u64) -> Option<Resume<'_>> {
         let k = ((tick / self.step).checked_sub(1)? as usize).min(self.snapshots.len());
         if k == 0 { return None; }
         Some(Resume {
-            before: k as u32 * self.step,
+            before: k as u64 * self.step,
             readers: &self.snapshots[k - 1],
             started: self.started[k - 1],
             long: &self.long,
@@ -119,7 +124,7 @@ impl SeekIndex {
         let long: usize = self.long.iter().map(Vec::len).sum();
         let other: usize = self.other.as_ref().map_or(0, |o| o.iter().map(Vec::len).sum());
         let bytes = self.snapshots.iter().map(|s| s.len()).sum::<usize>() * std::mem::size_of::<TrackReader>()
-            + long * std::mem::size_of::<LongNote>() + other * std::mem::size_of::<(u32, Record)>();
+            + long * std::mem::size_of::<LongNote>() + other * std::mem::size_of::<(u64, Record)>();
         format!("{} snapshots every {} ticks, {long} long notes, {} other records, {:.1} MB",
             self.snapshots.len(), self.step, if self.other.is_some() { other.to_string() } else { "too many".into() }, bytes as f64 / 1e6)
     }
@@ -127,20 +132,20 @@ impl SeekIndex {
 
 /// One track read once: its reader at every snapshot, the notes started before each, its long
 /// notes and its records that are not notes.
-fn scan_track(song: &SongData, track: usize, step: u32, count: usize) -> (Vec<TrackReader>, Vec<u32>, Vec<LongNote>, Others) {
+fn scan_track(song: &SongData, track: usize, step: u64, count: usize) -> (Vec<TrackReader>, Vec<u32>, Vec<LongNote>, Others) {
     let data = song.midi.track(track);
     let (mut r, mut started, mut run) = (TrackReader::default(), 0u32, [0u8; 16]);
     let (mut readers, mut counts, mut long, mut other) = (Vec::with_capacity(count), Vec::with_capacity(count), Vec::new(), Vec::new());
     for k in 1..=count {
-        let limit = (k as u32).saturating_mul(step);
+        let limit = (k as u64).saturating_mul(step);
         while let Some((tick, rec)) = r.next_before(data, limit) {
             let Record::Note { ch, key, vel, dur } = rec else {
                 if other.len() <= MAX_OTHER { other.push((tick, rec)); }
                 continue;
             };
             started += 1;
-            if dur.map_or(true, |d| d > step) {
-                long.push(LongNote { tick, ch, key, vel, dur });
+            if dur.map_or(true, |d| d as u64 > step) {
+                long.push(LongNote { tick, ch, key, vel, len: dur.map_or(0, |d| d + 1) });
             } else if let Some((.., n)) = r.same_tick_run(data, &mut run) {
                 started += n as u32; // plain notes behind a short one share its tick and length
             }
@@ -151,7 +156,7 @@ fn scan_track(song: &SongData, track: usize, step: u32, count: usize) -> (Vec<Tr
     // Past the last snapshot: only long notes still matter (no seek replays later records).
     while let Some((tick, rec)) = r.next(data) {
         if let Record::Note { ch, key, vel, dur } = rec {
-            if dur.map_or(true, |d| d > step) { long.push(LongNote { tick, ch, key, vel, dur }); }
+            if dur.map_or(true, |d| d as u64 > step) { long.push(LongNote { tick, ch, key, vel, len: dur.map_or(0, |d| d + 1) }); }
         }
     }
     (readers, counts, long, other)
@@ -215,8 +220,8 @@ mod tests {
     fn seeking_from_a_snapshot_gives_what_reading_from_the_start_gives() {
         let data = song();
         let index = SeekIndex::build_with(&data, 400).unwrap();
-        assert!(index.long.iter().any(|l| l.iter().any(|n| n.dur.is_none())), "no never-released note to test");
-        assert!(index.long.iter().any(|l| l.iter().any(|n| n.dur.is_some())), "no long note to test");
+        assert!(index.long.iter().any(|l| l.iter().any(|n| n.dur().is_none())), "no never-released note to test");
+        assert!(index.long.iter().any(|l| l.iter().any(|n| n.dur().is_some())), "no long note to test");
         let enabled = crate::render_tracks(&data);
         let mut resumed = 0;
         for tick in (0..data.midi.end_tick + 800).step_by(37) {
@@ -226,7 +231,7 @@ mod tests {
             let plain = Cursor::seek_from(&data, tick, None);
             assert!(Cursor::seek_from(&data, tick, Some(&resume)).same_as(&plain), "audio seek to tick {tick}");
             // What the screen needs: the notes alive in a window from there.
-            let now_us = data.tempo.tick_to_time_approx(tick, &mut 0);
+            let now_us = data.tempo.tick_to_time_with_cache(tick, &mut 0);
             for reach in [now_us + 250_000, now_us + 2_000_000] {
                 let mut readers = vec![parser::TrackReader::default(); data.midi.tracks.len()];
                 let exact = crate::decode_tracks(&data, &mut readers, now_us, reach, Some(&enabled));

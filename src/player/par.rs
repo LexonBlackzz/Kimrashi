@@ -31,7 +31,7 @@ const NO_DUR: u32 = u32::MAX;
 const SLOT_BITS: u32 = 12;
 
 /// Most ticks in a window (a tick is a 16 bit number inside one).
-const MAX_WINDOW_TICKS: u32 = 1 << 16;
+const MAX_WINDOW_TICKS: u64 = 1 << 16;
 /// Most threads.
 pub(super) const MAX_THREADS: usize = 32;
 
@@ -267,7 +267,7 @@ pub(super) struct Parallel {
 }
 
 /// Song time of a tick and the length of a tick there.
-pub(super) type TimeOf<'a> = &'a (dyn Fn(u32, &mut usize) -> (u64, f32) + Sync);
+pub(super) type TimeOf<'a> = &'a (dyn Fn(u64, &mut usize) -> (u64, f32) + Sync);
 
 fn off_key(rel: u32, step: u32, slot: usize) -> u32 {
     rel << (SLOT_BITS + 2) | step << SLOT_BITS | slot as u32
@@ -347,7 +347,7 @@ impl Parallel {
         for c in chunks.iter_mut() {
             readers.append(&mut c.readers);
             load.append(&mut c.load);
-            due.extend(std::mem::replace(&mut c.heap, RadixHeap::new()).buckets.into_iter().flatten());
+            due.extend(std::mem::replace(&mut c.heap, RadixHeap::new()).items());
         }
         // Each track weighs what was read from it, and a little for being there.
         let weight: u64 = load.iter().map(|&l| l as u64 + 1).sum();
@@ -418,7 +418,7 @@ impl Parallel {
         }
         let offs: Vec<_> = parts
             .iter_mut()
-            .flat_map(|p| std::mem::replace(&mut p.heap, RadixHeap::new()).buckets.into_iter().flatten())
+            .flat_map(|p| std::mem::replace(&mut p.heap, RadixHeap::new()).items().collect::<Vec<_>>())
             .collect();
         for (tick, (ch, key)) in offs {
             parts[self.part_of[Skipper::slot(ch, key)] as usize].heap.push(tick, (ch, key));
@@ -433,7 +433,7 @@ impl Parallel {
     }
 
     /// The next tick with anything due: a track's records or a pending note-off.
-    pub(super) fn next_tick(&self) -> Option<u32> {
+    pub(super) fn next_tick(&self) -> Option<u64> {
         let tracks = self.chunks.iter().filter_map(|c| c.lock().unwrap().heap.peek_min());
         let offs = self.parts.iter().filter_map(|p| p.lock().unwrap().heap.peek_min());
         tracks.chain(offs).min()
@@ -442,7 +442,7 @@ impl Parallel {
 
 impl Chunk {
     /// Read the records of every track in the window `first..end`.
-    fn parse(&mut self, song: &SongData, first: u32, end: u32, part_of: &[u8; SLOTS]) {
+    fn parse(&mut self, song: &SongData, first: u64, end: u64, part_of: &[u8; SLOTS]) {
         for b in &mut self.buckets {
             b.clear();
         }
@@ -457,7 +457,7 @@ impl Chunk {
             self.heap.take_min(&mut self.due_buf);
             // Same order as the file within a tick.
             self.due_buf.sort_unstable();
-            let rel = t - first;
+            let rel = (t - first) as u32;
             self.marks.push(TickMark { rel, seq });
             for &i in &self.due_buf {
                 let data = song.midi.track(i as usize);
@@ -562,7 +562,7 @@ impl Part {
     /// Send the note-offs due below `limit` (in order of tick); `events_at` is the tick whose
     /// notes were just played, if any (its note-offs are of zero-length notes).
     #[inline]
-    fn offs_below(&mut self, limit: u32, events_at: u32, first: u32) {
+    fn offs_below(&mut self, limit: u64, events_at: u64, first: u64) {
         let mut due = std::mem::take(&mut self.due_buf);
         while let Some(d) = self.heap.min_key_below(limit) {
             self.heap.take_min(&mut due);
@@ -573,7 +573,7 @@ impl Part {
                 match self.skipper.note_off(slot, d) {
                     OffAction::Send => {
                         self.poly -= 1;
-                        self.offs.push(OffOut { key: off_key(d - first, step, slot), msg: pack_short(0x80 | ch, key, 0) });
+                        self.offs.push(OffOut { key: off_key((d - first) as u32, step, slot), msg: pack_short(0x80 | ch, key, 0) });
                     }
                     OffAction::Postpone(t2) => self.heap.push(t2, (ch, key)),
                     OffAction::Hold => {}
@@ -585,7 +585,7 @@ impl Part {
     }
 
     /// Play the notes the chunks gave this partition (`p`), and the note-offs due before `end`.
-    fn run(&mut self, chunks: &[&Chunk], p: usize, first: u32, end: u32, time: TimeOf) {
+    fn run(&mut self, chunks: &[&Chunk], p: usize, first: u64, end: u64, time: TimeOf) {
         let started = Instant::now();
         self.offs.clear();
         for (bits, c) in self.sent_bits.iter_mut().zip(chunks) {
@@ -598,10 +598,10 @@ impl Part {
         }
         let heads = &mut heads[..chunks.len()];
         let interval = self.skipper.interval_us;
-        let mut events_at = u32::MAX;
+        let mut events_at = u64::MAX;
         loop {
             let Some(rel) = heads.iter().filter_map(|h| h.first()).map(|e| e.at >> SLOT_BITS).min() else { break };
-            let t = first + rel;
+            let t = first + rel as u64;
             self.offs_below(t + 1, events_at, first);
             events_at = t;
             let (tick_us, us_per_tick) = time(t, &mut self.seg);
@@ -611,7 +611,7 @@ impl Part {
                 *head = rest;
                 for e in now {
                     let slot = (e.at & (1 << SLOT_BITS) - 1) as usize;
-                    let off_at = (e.dur != NO_DUR).then(|| t + e.dur);
+                    let off_at = (e.dur != NO_DUR).then(|| t + e.dur as u64);
                     let dur_us = match off_at {
                         Some(_) if interval > 0 => (e.dur as f32 * us_per_tick) as u64,
                         _ => 0,
@@ -648,7 +648,7 @@ impl Engine {
                 w.keys[s] = self.skipper.keys[s];
             }
             let old = std::mem::replace(&mut self.cur.due, RadixHeap::new());
-            for (k, d) in old.buckets.into_iter().flatten() {
+            for (k, d) in old.items() {
                 match d {
                     Due::Track(i) => par.chunks[par.chunk_of(i as usize)].lock().unwrap().heap.push(k, i),
                     Due::Off((ch, key)) => parts[par.part_of[Skipper::slot(ch, key)] as usize].heap.push(k, (ch, key)),
@@ -690,7 +690,7 @@ impl Engine {
             for (s, n) in part.skipper.demand.iter_mut().enumerate() {
                 self.skipper.demand[s] += std::mem::take(n);
             }
-            for (k, off) in std::mem::replace(&mut part.heap, RadixHeap::new()).buckets.into_iter().flatten() {
+            for (k, off) in std::mem::replace(&mut part.heap, RadixHeap::new()).items() {
                 self.cur.due.push(k, Due::Off(off));
             }
         }
@@ -700,7 +700,7 @@ impl Engine {
             for (i, r) in chunk.readers.iter().enumerate() {
                 self.cur.readers[first + i] = *r;
             }
-            for (k, i) in std::mem::replace(&mut chunk.heap, RadixHeap::new()).buckets.into_iter().flatten() {
+            for (k, i) in std::mem::replace(&mut chunk.heap, RadixHeap::new()).items() {
                 self.cur.due.push(k, Due::Track(i));
             }
         }
@@ -736,10 +736,10 @@ impl Engine {
     pub(super) fn process_window(
         &mut self,
         song: &SongData,
-        end_tick: u32,
+        end_tick: u64,
         time: TimeOf,
         batch: &mut Vec<u32>,
-        ends: &mut Vec<(u32, u32)>,
+        ends: &mut Vec<(u64, u32)>,
     ) {
         let par = self.par.as_mut().expect("process_window needs enter_parallel");
         let Some(first) = par.next_tick() else { return };
@@ -838,7 +838,7 @@ impl Engine {
                     }
                 }
             }
-            let (tick, len) = (first + rel, batch.len() as u32);
+            let (tick, len) = (first + rel as u64, batch.len() as u32);
             if let Some(last) = ends.last_mut().filter(|l| l.0 == tick) {
                 last.1 = len;
             } else if ends.last().map_or(0, |e| e.1) != len {

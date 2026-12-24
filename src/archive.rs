@@ -1227,7 +1227,7 @@ impl<'a> Ctx<'a> {
             }
             let early = MidiFile::from_tracks(project.ppq, tracks, self.vel_levels, &Progress::default())?;
             if let Ok(mut e) = p.early.lock() {
-                *e = Some((early, cut.min(u32::MAX as u64) as u32));
+                *e = Some((early, cut));
             }
         }
         let mut tracks = vec![small(project.time_sig_track()), small(project.tempo_track_data())];
@@ -1307,7 +1307,7 @@ mod tests {
     fn an_flp_cut_short_plays_the_same_notes_up_to_the_cut() {
         use crate::parser::{Record, TrackReader};
         // (tick, channel, key, velocity) of every note starting before `cut`, by track
-        let starts = |m: &MidiFile, cut: u32| -> Vec<Vec<(u32, u8, u8, u8)>> {
+        let starts = |m: &MidiFile, cut: u64| -> Vec<Vec<(u64, u8, u8, u8)>> {
             (0..m.tracks.len())
                 .map(|i| {
                     let (t, mut r, mut out) = (m.track(i), TrackReader::default(), Vec::new());
@@ -1344,7 +1344,7 @@ mod tests {
             let (whole, cut) = (load(None), end / 2);
             let early = load(Some(cut));
             assert_eq!(early.tracks.len(), whole.tracks.len(), "{path:?}");
-            assert_eq!(starts(&early, cut as u32), starts(&whole, cut as u32), "{path:?}");
+            assert_eq!(starts(&early, cut), starts(&whole, cut), "{path:?}");
             checked += 1;
         }
         // (the samples' tracks each fit one 64 kB batch of flparser's, so none actually
@@ -1356,7 +1356,7 @@ mod tests {
     fn flp_plays_the_notes_of_fls_own_export() {
         use crate::parser::{Record, TrackReader};
         // (FL8's exporter ends every note a tick early; flparser keeps the full length.)
-        let notes = |m: &MidiFile, cut: u32| -> Vec<Vec<(u32, u8, u8, u8, Option<u32>)>> {
+        let notes = |m: &MidiFile, cut: u32| -> Vec<Vec<(u64, u8, u8, u8, Option<u32>)>> {
             (0..m.tracks.len())
                 .map(|i| {
                     let (t, mut r, mut out) = (m.track(i), TrackReader::default(), Vec::new());

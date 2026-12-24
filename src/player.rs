@@ -230,16 +230,20 @@ impl StatsLog {
     }
 }
 
-/// Monotone priority queue on u32 keys (a radix heap): keys pushed are never below the
+/// Monotone priority queue on ticks (a radix heap): keys pushed are never below the
 /// smallest key already taken, which holds for ticks during playback. Push is one Vec
 /// append and the smallest key's items come out as a block, so it's O(1) amortized and
 /// cache-friendly where a binary heap pays log n cache-missing steps per item.
 ///
 /// Bucket 0 holds the items whose key equals `last`; bucket b > 0 holds keys whose
-/// highest bit differing from `last` is bit b - 1.
+/// highest bit differing from `last` is bit b - 1. All of those share the upper 32 bits of
+/// `last`, so only the lower ones are stored.
 struct RadixHeap<T> {
-    last: u32,
+    last: u64,
     buckets: [Vec<(u32, T)>; 33],
+    /// Keys with other upper 32 bits than `last`, so after all in the buckets. Only a song of
+    /// more than 2^32 ticks ever has any, and pays for whole keys.
+    far: Vec<(u64, T)>,
 }
 
 impl<T: Copy> RadixHeap<T> {
@@ -247,30 +251,60 @@ impl<T: Copy> RadixHeap<T> {
         Self {
             last: 0,
             buckets: std::array::from_fn(|_| Vec::new()),
+            far: Vec::new(),
         }
     }
 
+    /// The bucket of a key with the upper bits of `last`.
     #[inline]
-    fn bucket(&self, key: u32) -> usize {
-        (32 - (key ^ self.last).leading_zeros()) as usize
+    fn bucket(&self, low: u32) -> usize {
+        (32 - (low ^ self.last as u32).leading_zeros()) as usize
     }
 
     #[inline]
-    fn push(&mut self, key: u32, item: T) {
+    fn is_far(&self, key: u64) -> bool {
+        (key ^ self.last) >> 32 != 0
+    }
+
+    /// The whole key of an item in a bucket.
+    #[inline]
+    fn whole(&self, low: u32) -> u64 {
+        self.last >> 32 << 32 | low as u64
+    }
+
+    #[inline]
+    fn push(&mut self, key: u64, item: T) {
         debug_assert!(key >= self.last, "radix heap keys must not go backwards");
-        let b = self.bucket(key);
-        self.buckets[b].push((key, item));
+        if self.is_far(key) {
+            return self.far.push((key, item));
+        }
+        let b = self.bucket(key as u32);
+        self.buckets[b].push((key as u32, item));
     }
 
     fn len(&self) -> usize {
-        self.buckets.iter().map(Vec::len).sum()
+        self.buckets.iter().map(Vec::len).sum::<usize>() + self.far.len()
+    }
+
+    /// Every item with its key, in no order.
+    fn items(&self) -> impl Iterator<Item = (u64, T)> + '_ {
+        self.buckets.iter().flatten().map(|&(low, item)| (self.whole(low), item)).chain(self.far.iter().copied())
+    }
+
+    /// The first bucket after 0 with anything in it.
+    #[inline]
+    fn first_bucket(&self) -> Option<usize> {
+        (1..33).find(|&b| !self.buckets[b].is_empty())
     }
 
     /// The smallest key, if any (gathering its items into bucket 0).
-    fn min_key(&mut self) -> Option<u32> {
+    fn min_key(&mut self) -> Option<u64> {
         if self.buckets[0].is_empty() {
-            let b = (1..33).find(|&b| !self.buckets[b].is_empty())?;
-            self.gather(b);
+            match self.first_bucket() {
+                Some(b) => self.gather(b),
+                None if self.far.is_empty() => return None,
+                None => self.gather_far(),
+            }
         }
         Some(self.last)
     }
@@ -278,7 +312,7 @@ impl<T: Copy> RadixHeap<T> {
     /// Spread bucket `b` over the lower buckets, `last` becoming its smallest key.
     fn gather(&mut self, b: usize) {
         let mut items = std::mem::take(&mut self.buckets[b]);
-        self.last = items.iter().map(|&(k, _)| k).min().unwrap();
+        self.last = self.whole(items.iter().map(|&(k, _)| k).min().unwrap());
         // Every item now lands in a lower bucket, so bucket b stays empty.
         for &(k, item) in &items {
             let nb = self.bucket(k);
@@ -288,40 +322,61 @@ impl<T: Copy> RadixHeap<T> {
         self.buckets[b] = items; // keep the allocation
     }
 
+    /// The buckets are empty: on to the smallest far key, and the ones that share its upper bits.
+    #[cold]
+    fn gather_far(&mut self) {
+        let far = std::mem::take(&mut self.far);
+        self.last = far.iter().map(|&(k, _)| k).min().unwrap();
+        for (k, item) in far {
+            self.push(k, item);
+        }
+    }
+
     /// `min_key`, but only if it is below `limit`; otherwise None and `last` stays where
     /// it was, so pushes at or after the caller's own position remain valid.
-    fn min_key_below(&mut self, limit: u32) -> Option<u32> {
+    fn min_key_below(&mut self, limit: u64) -> Option<u64> {
         if self.buckets[0].is_empty() {
-            let b = (1..33).find(|&b| !self.buckets[b].is_empty())?;
-            // The least key bucket b can hold (it differs from `last` first at bit b - 1).
-            if ((self.last >> (b - 1)) | 1) << (b - 1) >= limit
-                || self.buckets[b].iter().all(|&(k, _)| k >= limit)
-            {
-                return None;
+            if let Some(b) = self.first_bucket() {
+                // The least key bucket b can hold (it differs from `last` first at bit b - 1).
+                if ((self.last >> (b - 1)) | 1) << (b - 1) >= limit
+                    || self.buckets[b].iter().all(|&(k, _)| self.whole(k) >= limit)
+                {
+                    return None;
+                }
+                self.gather(b);
+            } else {
+                if self.far.iter().all(|&(k, _)| k >= limit) {
+                    return None;
+                }
+                self.gather_far();
             }
-            self.gather(b);
         }
         (self.last < limit).then_some(self.last)
     }
 
     /// The smallest key without moving anything.
-    fn peek_min(&self) -> Option<u32> {
+    fn peek_min(&self) -> Option<u64> {
         if !self.buckets[0].is_empty() {
             return Some(self.last);
         }
-        let b = (1..33).find(|&b| !self.buckets[b].is_empty())?;
-        self.buckets[b].iter().map(|&(k, _)| k).min()
+        match self.first_bucket() {
+            Some(b) => self.buckets[b].iter().map(|&(k, _)| self.whole(k)).min(),
+            None => self.far.iter().map(|&(k, _)| k).min(),
+        }
     }
 
     /// The item pushed at `key` last, if nothing has come after it in its bucket.
     #[inline]
-    fn last_at(&mut self, key: u32) -> Option<&mut T> {
-        let b = self.bucket(key);
-        self.buckets[b].last_mut().filter(|(k, _)| *k == key).map(|(_, item)| item)
+    fn last_at(&mut self, key: u64) -> Option<&mut T> {
+        if self.is_far(key) {
+            return self.far.last_mut().filter(|(k, _)| *k == key).map(|(_, item)| item);
+        }
+        let b = self.bucket(key as u32);
+        self.buckets[b].last_mut().filter(|(k, _)| *k == key as u32).map(|(_, item)| item)
     }
 
     /// Push `items`, all at `key`, in order.
-    fn extend_from(&mut self, key: u32, items: impl Iterator<Item = T>) {
+    fn extend_from(&mut self, key: u64, items: impl Iterator<Item = T>) {
         for item in items {
             self.push(key, item);
         }
@@ -478,7 +533,7 @@ const CHASE_SYSEX: usize = 1024;
 impl SeekResult {
     /// Whether both leave playback in the same state.
     pub(crate) fn same_as(&self, other: &Self) -> bool {
-        let due = |c: &Cursor| { let mut v: Vec<_> = c.due.buckets.iter().flatten().copied().collect(); v.sort(); v };
+        let due = |c: &Cursor| { let mut v: Vec<_> = c.due.items().collect(); v.sort(); v };
         self.started == other.started && self.chase == other.chase && self.controllers == other.controllers && self.sysex == other.sysex
             && format!("{:?}", self.cursor.readers) == format!("{:?}", other.cursor.readers) && due(&self.cursor) == due(&other.cursor)
     }
@@ -499,9 +554,9 @@ pub(crate) struct SeekResult {
 /// What a controller-like record overwrites: the last of each kind is the state at a
 /// seek point. Data entry and RPN/NRPN selects (CC 6, 38, 96-101) depend on one another
 /// in order, so each of those is kept (per tick) instead of only the last.
-fn controller_key(status: u8, d1: u8, tick: u32) -> u64 {
+fn controller_key(status: u8, d1: u8, tick: u64) -> u64 {
     let kind = match status & 0xF0 {
-        0xB0 if matches!(d1, 6 | 38 | 96..=101) => d1 as u64 | (tick as u64) << 16,
+        0xB0 if matches!(d1, 6 | 38 | 96..=101) => d1 as u64 | tick << 16,
         0xB0 | 0xA0 => d1 as u64,
         _ => 0,
     };
@@ -520,13 +575,13 @@ fn controller_rank(msg: u32) -> u8 {
 impl Cursor {
     /// Position every track at `tick` (records before it are consumed), scanning
     /// tracks in parallel.
-    pub(crate) fn seek(song: &SongData, tick: u32) -> SeekResult {
+    pub(crate) fn seek(song: &SongData, tick: u64) -> SeekResult {
         let resume = song.seek.get().and_then(|index| index.resume(tick)).filter(|r| r.other.is_some());
         Self::seek_from(song, tick, resume.as_ref())
     }
 
     /// `seek`, starting from a seek index snapshot if given (which must have its `other` records).
-    pub(crate) fn seek_from(song: &SongData, tick: u32, resume: Option<&crate::seek::Resume>) -> SeekResult {
+    pub(crate) fn seek_from(song: &SongData, tick: u64, resume: Option<&crate::seek::Resume>) -> SeekResult {
         let midi = &song.midi;
         let per_track: Vec<_> = (0..midi.tracks.len())
             .into_par_iter()
@@ -534,7 +589,7 @@ impl Cursor {
                 let data = midi.track(i);
                 let mut r = TrackReader::default();
                 let mut active = Vec::new();
-                let mut ctl: std::collections::HashMap<u64, (u32, u32, u32)> = Default::default();
+                let mut ctl: std::collections::HashMap<u64, (u64, u32, u32)> = Default::default();
                 let mut sx = Vec::new();
                 let mut seq = 0u32;
                 let mut started = 0u64;
@@ -544,7 +599,7 @@ impl Cursor {
                     // Long notes from before the snapshot that are still sounding, then what it
                     // did to the controllers.
                     for long in resume.long[i].iter().take_while(|n| n.tick < resume.before) {
-                        let end = long.dur.map(|d| long.tick + d);
+                        let end = long.dur().map(|d| long.tick + d as u64);
                         if end.map_or(true, |e| e > tick) { active.push((long.ch, long.key, long.vel, end)); }
                     }
                     for &(t, rec) in resume.other.unwrap()[i].iter().take_while(|(t, _)| *t < resume.before) {
@@ -563,7 +618,7 @@ impl Cursor {
                             r = n;
                             if let Record::Note { ch, key, vel, dur } = rec {
                                 started += 1;
-                                let end = dur.map(|d| t + d);
+                                let end = dur.map(|d| t + d as u64);
                                 if end.map_or(true, |e| e > tick) {
                                     active.push((ch, key, vel, end));
                                 } else if let Some((.., n)) = r.same_tick_run(data, &mut run) {
@@ -596,9 +651,9 @@ impl Cursor {
             controllers: Vec::new(),
             sysex: Vec::new(),
         };
-        let mut sysex: Vec<(u32, usize, u32, SysexRef)> = Vec::new();
+        let mut sysex: Vec<(u64, usize, u32, SysexRef)> = Vec::new();
         // key -> (tick, track, order in track, message): the latest wins.
-        let mut latest: std::collections::HashMap<u64, (u32, usize, u32, u32)> = Default::default();
+        let mut latest: std::collections::HashMap<u64, (u64, usize, u32, u32)> = Default::default();
         for (i, (r, active, started, ctl, sx)) in per_track.into_iter().enumerate() {
             if let Some(t) = r.peek_tick(midi.track(i)) {
                 res.cursor.due.push(t, Due::Track(i as u32));
@@ -637,7 +692,7 @@ impl Cursor {
         res
     }
 
-    fn next_tick(&mut self) -> Option<u32> {
+    fn next_tick(&mut self) -> Option<u64> {
         self.due.min_key()
     }
 }
@@ -650,7 +705,7 @@ const SLOTS: usize = 16 * 256;
 enum OffAction {
     Send,
     /// Skipped notes were merged into this one; keep it sounding until this tick.
-    Postpone(u32),
+    Postpone(u64),
     /// A merged note never ends, so neither does this one.
     Hold,
 }
@@ -728,7 +783,7 @@ struct KeyState {
     /// Sent note-ons not yet turned off.
     sounding: u32,
     /// Tick the sounding note must last until to cover merged notes (0 = none).
-    hold_until: u32,
+    hold_until: u64,
 }
 
 impl KeyState {
@@ -736,7 +791,7 @@ impl KeyState {
 }
 
 impl Skipper {
-    const NEVER: u32 = u32::MAX;
+    const NEVER: u64 = u64::MAX;
     /// How much of the thread's time to plan on using; the rest absorbs jitter.
     const UTILIZATION: f32 = 0.9;
     /// Seconds between budget updates.
@@ -766,7 +821,7 @@ impl Skipper {
     /// Decide whether to send a note-on at `time_us`. `end` is its end tick (None =
     /// never released) and `dur_us` its length.
     #[inline]
-    fn note_on(&mut self, slot: usize, time_us: u64, end: Option<u32>, dur_us: u64) -> bool {
+    fn note_on(&mut self, slot: usize, time_us: u64, end: Option<u64>, dur_us: u64) -> bool {
         self.demand[slot] += 1;
         let k = &mut self.keys[slot];
         let too_soon = k.last_on_us != u64::MAX && time_us.saturating_sub(k.last_on_us) < self.interval_us;
@@ -789,7 +844,7 @@ impl Skipper {
 
     /// A sent note's note-off is due at `tick`.
     #[inline]
-    fn note_off(&mut self, slot: usize, tick: u32) -> OffAction {
+    fn note_off(&mut self, slot: usize, tick: u64) -> OffAction {
         let k = &mut self.keys[slot];
         let hold = k.hold_until;
         if k.sounding == 1 && hold > tick {
@@ -940,7 +995,7 @@ struct Engine {
     track_buf: Vec<u32>,
     /// The tick `process_part` has left unfinished, how far it got in `due_buf` and
     /// `track_buf`, and how many tracks the one it is in stands for.
-    part: Option<u32>,
+    part: Option<u64>,
     due_at: usize,
     track_at: usize,
     copies: u64,
@@ -980,7 +1035,7 @@ impl Engine {
 
     /// The next tick with anything due, in either mode (the same one again while it is
     /// unfinished).
-    fn next_tick(&mut self) -> Option<u32> {
+    fn next_tick(&mut self) -> Option<u64> {
         if self.part.is_some() {
             return self.part;
         }
@@ -1000,14 +1055,14 @@ impl Engine {
     /// Append the messages for `tick` (which plays at `target_us`, `us_per_tick` long)
     /// to `batch`: due note-offs first, so a key struck again on this tick isn't cut
     /// off, then every track's records at this tick.
-    fn process_tick(&mut self, song: &SongData, tick: u32, target_us: u64, us_per_tick: f32, batch: &mut Vec<u32>) {
+    fn process_tick(&mut self, song: &SongData, tick: u64, target_us: u64, us_per_tick: f32, batch: &mut Vec<u32>) {
         self.process_part(song, tick, target_us, us_per_tick, batch, usize::MAX);
     }
 
     /// `process_tick`, but stopping when `batch` has `most` messages (or up to `PART_OVER`
     /// more, with bulk runs); whether the tick is finished. If not, the next call carries on
     /// with it, and until it is, only `drop_part` may change the engine's position or mode.
-    fn process_part(&mut self, song: &SongData, tick: u32, target_us: u64, us_per_tick: f32, batch: &mut Vec<u32>, most: usize) -> bool {
+    fn process_part(&mut self, song: &SongData, tick: u64, target_us: u64, us_per_tick: f32, batch: &mut Vec<u32>, most: usize) -> bool {
         let cur = &mut self.cur;
         let skipper = &mut self.skipper;
         let first = batch.len();
@@ -1091,7 +1146,7 @@ impl Engine {
             }};
             ($ch:expr, $key:expr, $vel:expr, $dur:expr, |$e:ident, $c:ident, $k:ident| $off:expr) => {{
                 let (ch, key, vel, dur): (u8, u8, u8, Option<u32>) = ($ch, $key, $vel, $dur);
-                let end = dur.map(|d| tick + d);
+                let end = dur.map(|d| tick + d as u64);
                 let dur_us = match dur {
                     Some(d) if skipper.interval_us > 0 => (d as f32 * us_per_tick) as u64,
                     _ => 0,
@@ -1122,7 +1177,7 @@ impl Engine {
                     sent = keys.len() as u32;
                     if let Some(d) = dur {
                         run.keys[..keys.len()].copy_from_slice(keys);
-                        (run.n, end) = (keys.len() as u8, tick + d);
+                        (run.n, end) = (keys.len() as u8, tick + d as u64);
                     }
                 } else {
                     for &key in keys {
@@ -1293,7 +1348,7 @@ pub fn bench_engine(song: &Arc<SongData>) -> (u64, u64, u64, f64) {
     let mut eng = Engine::new(Cursor::seek(song, from).cursor, Skipper::new(0, true));
     if std::env::var_os("ENGINE_TRACKS").is_some() {
         let n = song.midi.tracks.len();
-        let stop = secs("ENGINE_STOP_S").map_or(u32::MAX, |s| song.tempo.time_to_tick((s * 1e6) as u64));
+        let stop = secs("ENGINE_STOP_S").map_or(u64::MAX, |s| song.tempo.time_to_tick((s * 1e6) as u64));
         let counts: Vec<(usize, u64)> = (0..n).into_par_iter().map(|i| {
             let mut r = eng.cur.readers[i];
             let d = song.midi.track(i);
@@ -1315,15 +1370,15 @@ pub fn bench_engine(song: &Arc<SongData>) -> (u64, u64, u64, f64) {
     // the note-offs of a tick are by slot (the hash puts the serial ones in that order too).
     // `ENGINE_FROM_S` and `ENGINE_STOP_S` (seconds) run only part of the song.
     let threads: usize = std::env::var("ENGINE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let stop = secs("ENGINE_STOP_S").map_or(u32::MAX, |s| song.tempo.time_to_tick((s * 1e6) as u64));
+    let stop = secs("ENGINE_STOP_S").map_or(u64::MAX, |s| song.tempo.time_to_tick((s * 1e6) as u64));
     let mut feed = |batch: &[u32]| {
         if hash { for &m in batch { h = (h ^ m as u64).wrapping_mul(0x100000001b3); } }
     };
     if threads > 0 {
-        let span: u32 = std::env::var("ENGINE_WINDOW_TICKS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(6);
+        let span: u64 = std::env::var("ENGINE_WINDOW_TICKS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(6);
         eng.enter_parallel(threads);
         // Time follows the tick (1 tick = 1 ms), as below.
-        let time = |tick: u32, _seg: &mut usize| (tick as u64 * 1000, 1000.0f32);
+        let time = |tick: u64, _seg: &mut usize| (tick * 1000, 1000.0f32);
         let mut ends = Vec::new();
         while let Some(first) = eng.next_tick().filter(|&t| t < stop) {
             batch.clear();
@@ -1339,7 +1394,7 @@ pub fn bench_engine(song: &Arc<SongData>) -> (u64, u64, u64, f64) {
         while let Some(tick) = eng.next_tick().filter(|&t| t < stop) {
             batch.clear();
             // Time follows the tick (1 tick = 1 ms) so a skip interval means something.
-            eng.process_tick(song, tick, tick as u64 * 1000, 1000.0, &mut batch);
+            eng.process_tick(song, tick, tick * 1000, 1000.0, &mut batch);
             if hash && std::env::var_os("ENGINE_EXACT").is_none() {
                 batch[..eng.off_count].sort_unstable_by_key(|&m| Skipper::slot(m as u8, (m >> 8) as u8));
             }
@@ -1542,7 +1597,7 @@ struct Decoder {
     mode: ModeSwitch,
     /// The tracks are read on a thread of their own (see `pipe`) while serial.
     reader: bool,
-    ends: Vec<(u32, u32)>,
+    ends: Vec<(u64, u32)>,
     /// Since the last finished tick: the notes decoded and sent before it, and the time and
     /// messages of the slices since.
     since: (u64, u64, Duration, usize),
@@ -1841,7 +1896,7 @@ impl Decoder {
                 }
                 continue;
             };
-            let first_us = tempo.tick_to_time_approx(tick, &mut self.seg_idx);
+            let first_us = tempo.tick_to_time_with_cache(tick, &mut self.seg_idx);
 
             // Keep to the clock: no further ahead than `AHEAD_US`.
             let (_, now_us, speed) = self.clock.snapshot();
@@ -1908,13 +1963,13 @@ impl Decoder {
             if self.eng.par.is_some() {
                 let limit_us = (first_us + span).min(now_us.saturating_add(ahead));
                 let end_tick = tempo.time_to_tick(limit_us).max(tick + 1);
-                let time = |t: u32, seg: &mut usize| (tempo.tick_to_time_approx(t, seg), tempo.us_per_tick(*seg));
+                let time = |t: u64, seg: &mut usize| (tempo.tick_to_time_with_cache(t, seg), tempo.us_per_tick(*seg));
                 self.ends.clear();
                 self.eng.process_window(&self.song, end_tick, &time, &mut slice.msgs, &mut self.ends);
                 slice.ticks += self.ends.len() as u32;
                 if timed {
                     for &(t, end) in &self.ends {
-                        let off = (tempo.tick_to_time_approx(t, &mut self.seg_idx) - first_us).min(u32::MAX as u64) as u32;
+                        let off = (tempo.tick_to_time_with_cache(t, &mut self.seg_idx) - first_us).min(u32::MAX as u64) as u32;
                         slice.times.push((off, end));
                     }
                 }
@@ -1930,7 +1985,7 @@ impl Decoder {
                     break;
                 }
                 let Some(next) = self.eng.cur.next_tick() else { break };
-                let next_us = tempo.tick_to_time_approx(next, &mut self.seg_idx);
+                let next_us = tempo.tick_to_time_with_cache(next, &mut self.seg_idx);
                 if next_us - first_us >= span || next_us > now_us.saturating_add(ahead) {
                     break;
                 }
@@ -2588,7 +2643,7 @@ mod tests {
         assert_eq!(s.chase, [pack_short(0x91, 48, 80), pack_short(0x90, 60, 100)]);
         let mut cursor = s.cursor;
         assert_eq!(cursor.next_tick(), Some(192));
-        let mut offs: Vec<_> = cursor.due.buckets.iter().flatten().copied().collect();
+        let mut offs: Vec<_> = cursor.due.items().collect();
         offs.retain(|(_, d)| matches!(d, Due::Off(_)));
         offs.sort();
         assert_eq!(offs, [(192, Due::Off((0, 60))), (384, Due::Off((1, 48)))]);
@@ -2984,7 +3039,7 @@ mod tests {
 
     /// Write a song of three tracks of notes on different keys (and some controllers) to
     /// `path`, and return what each tick should send.
-    fn random_song(path: &std::path::Path) -> std::collections::BTreeMap<u32, Tick> {
+    fn random_song(path: &std::path::Path) -> std::collections::BTreeMap<u64, Tick> {
         let mut x = 0x2545_F491_4F6C_DD1Du64;
         let mut rnd = move |n: u64| {
             x ^= x << 13;
@@ -2992,22 +3047,22 @@ mod tests {
             x ^= x << 17;
             x % n
         };
-        let mut want: std::collections::BTreeMap<u32, Tick> = Default::default();
+        let mut want: std::collections::BTreeMap<u64, Tick> = Default::default();
         let mut file = b"MThd".to_vec();
         file.extend_from_slice(&[0, 0, 0, 6, 0, 1, 0, 3, 0, 96]);
         for _ in 0..3 {
             // (tick, 0 = note-off, which goes first in a tick, and the message)
-            let mut events: Vec<(u32, u8, u32)> = vec![];
-            let mut busy_until = [0u32; SLOTS];
-            let mut tick = 0u32;
+            let mut events: Vec<(u64, u8, u32)> = vec![];
+            let mut busy_until = [0u64; SLOTS];
+            let mut tick = 0u64;
             for _ in 0..300 {
-                tick += rnd(6) as u32;
+                tick += rnd(6);
                 let (ch, key) = (rnd(3) as u8, 60 + rnd(12) as u8);
                 if rnd(5) == 0 {
                     let (d1, d2) = (rnd(128) as u8, rnd(128) as u8);
                     events.push((tick, 1, pack_short(0xB0 | ch, d1, d2)));
                 } else if busy_until[Skipper::slot(ch, key)] <= tick {
-                    let (vel, len) = (1 + rnd(127) as u8, 1 + rnd(20) as u32);
+                    let (vel, len) = (1 + rnd(127) as u8, 1 + rnd(20));
                     busy_until[Skipper::slot(ch, key)] = tick + len;
                     events.push((tick, 1, pack_short(0x90 | ch, key, vel)));
                     events.push((tick + len, 0, pack_short(0x80 | ch, key, 0)));
@@ -3045,7 +3100,7 @@ mod tests {
         want
     }
 
-    fn load_random_song(name: &str) -> (Arc<SongData>, std::collections::BTreeMap<u32, Tick>) {
+    fn load_random_song(name: &str) -> (Arc<SongData>, std::collections::BTreeMap<u64, Tick>) {
         let path = std::env::temp_dir().join(format!("kimrashi_{name}_{}.mid", std::process::id()));
         let want = random_song(&path);
         let song = SongData::load(&path, 127, &Default::default()).unwrap();
@@ -3057,7 +3112,7 @@ mod tests {
     fn engine_sends_what_the_file_says_when_nothing_is_skipped() {
         let (song, want) = load_random_song("engine");
         let mut eng = Engine::new(Cursor::seek(&song, 0).cursor, Skipper::new(0, true));
-        let mut got: std::collections::BTreeMap<u32, Tick> = Default::default();
+        let mut got: std::collections::BTreeMap<u64, Tick> = Default::default();
         while let Some(tick) = eng.cur.next_tick() {
             let mut batch = vec![];
             eng.process_tick(&song, tick, 0, 0.0, &mut batch);
@@ -3296,7 +3351,7 @@ mod tests {
     fn leaving_the_reader_inside_a_dense_tick_hands_back_the_start_of_it() {
         let song = chord_song();
         let state = |eng: &Engine| {
-            let mut due: Vec<_> = eng.cur.due.buckets.iter().flatten().filter(|d| matches!(d.1, Due::Track(_))).copied().collect();
+            let mut due: Vec<_> = eng.cur.due.items().filter(|d| matches!(d.1, Due::Track(_))).collect();
             due.sort();
             (format!("{:?}", eng.cur.readers), due)
         };
@@ -3409,7 +3464,7 @@ mod tests {
             let (mut msgs, mut most) = (vec![], 0);
             while let Some(tick) = eng.cur.next_tick() {
                 eng.process_tick(&song, tick, tick as u64 * 100, 100.0, &mut msgs);
-                most = most.max(eng.cur.due.buckets.iter().map(|b| b.len()).sum::<usize>());
+                most = most.max(eng.cur.due.len());
             }
             NO_RUN_GROUPS.with(|g| g.set(false));
             assert_eq!(eng.polyphony, 0);
@@ -3503,11 +3558,11 @@ mod tests {
     /// parallel engine in windows of `span` ticks (0 = the serial one) and switching to the
     /// other every `toggle` windows (0 = never). Note-offs of a tick are by slot, as the
     /// parallel engine has them.
-    fn engine_stream(song: &SongData, interval: u64, threads: usize, span: u32, toggle: u32, eager: bool) -> (Vec<u32>, Vec<SysexRef>, u64, u32) {
+    fn engine_stream(song: &SongData, interval: u64, threads: usize, span: u64, toggle: u32, eager: bool) -> (Vec<u32>, Vec<SysexRef>, u64, u32) {
         let mut eng = Engine::new(Cursor::seek(song, 0).cursor, Skipper::new(0, true));
         eng.skipper.interval_us = interval;
         let (mut all, mut batch, mut ends) = (vec![], vec![], vec![]);
-        let time = |tick: u32, _: &mut usize| (tick as u64 * 100, 100.0f32);
+        let time = |tick: u64, _: &mut usize| (tick * 100, 100.0f32);
         if span > 0 && toggle == 0 {
             eng.enter_parallel(threads);
             eng.par.as_mut().unwrap().eager = eager;
@@ -3680,5 +3735,105 @@ mod tests {
             step(&mut s, 0);
         }
         assert!(s.gain >= 1.0 && s.interval_us == 0, "{} {}", s.gain, s.interval_us);
+    }
+
+    /// Every way the engine can run, over a song with more ticks than 32 bits hold (see
+    /// `song_past_32_bits`): each note must start on time.
+    #[test]
+    fn notes_past_32_bits_of_ticks_play_in_time() {
+        let (song, want) = crate::song::tests::song_past_32_bits();
+        let tempo = song.tempo.clone();
+        let ons = |us: u64, msgs: &[u32], got: &mut Vec<(u64, u8)>| {
+            got.extend(msgs.iter().filter(|&&m| m & 0xF0 == 0x90).map(|&m| (us, (m >> 8) as u8)));
+        };
+        for mode in ["serial", "reader", "parallel"] {
+            let mut eng = Engine::new(Cursor::seek(&song, 0).cursor, Skipper::new(0, true));
+            match mode {
+                "reader" => eng.enter_pipe(song.clone()),
+                "parallel" => eng.enter_parallel(3),
+                _ => {}
+            }
+            let (mut got, mut msgs, mut ends) = (vec![], vec![], vec![]);
+            let time = |t, seg: &mut usize| (tempo.tick_to_time_with_cache(t, seg), tempo.us_per_tick(*seg));
+            while let Some(tick) = eng.next_tick() {
+                msgs.clear();
+                ends.clear();
+                if mode == "parallel" {
+                    eng.process_window(&song, tick + 1_000, &time, &mut msgs, &mut ends);
+                } else {
+                    eng.process_tick(&song, tick, 0, 0.0, &mut msgs);
+                    ends.push((tick, msgs.len() as u32));
+                }
+                let mut from = 0;
+                for &(t, to) in &ends {
+                    ons(time(t, &mut 0).0, &msgs[from..to as usize], &mut got);
+                    from = to as usize;
+                }
+                assert!(got.len() <= want.len(), "{mode}: notes are played again");
+            }
+            assert_eq!(got, want, "{mode}");
+            assert_eq!(eng.polyphony, 0, "{mode}");
+        }
+
+        // From the middle, without and with a seek index.
+        let from_us = 50_000_000;
+        let later: Vec<_> = want.iter().copied().filter(|n| n.0 >= from_us).collect();
+        for indexed in [false, true] {
+            if indexed {
+                let index = crate::seek::SeekIndex::build_with(&song, 300_000_000).expect("an index");
+                assert!(index.resume(tempo.time_to_tick(from_us)).is_some());
+                let _ = song.seek.set(index);
+            }
+            let mut got = vec![];
+            walk_song(&song, from_us, u64::MAX, |us, msgs| ons(us, msgs, &mut got));
+            assert_eq!(got, later, "indexed: {indexed}");
+        }
+    }
+
+    /// The queue against a sorted list, with keys pushed as playback does (never before the one
+    /// being played, in order at each key), below and across what 32 bits hold.
+    #[test]
+    fn the_queue_is_in_order_past_32_bits_and_no_bigger_below() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for (start, spread) in [(0, 50), (0, 1 << 20), ((1 << 32) - 500, 1_000), (0, 1 << 33), (3 << 32, 5 << 32)] {
+            let mut heap = RadixHeap::new();
+            let mut model = std::collections::BTreeMap::<u64, Vec<u32>>::new();
+            let (mut now, mut id) = (start, 0u32);
+            for _ in 0..3_000 {
+                for _ in 0..rnd(4) {
+                    // (often the same key again, whose items must keep their order)
+                    let key = now + if rnd(3) == 0 { 0 } else { rnd(spread) / (1 << rnd(20)) };
+                    heap.push(key, id);
+                    model.entry(key).or_default().push(id);
+                    assert_eq!(heap.last_at(key).copied(), Some(id));
+                    id += 1;
+                }
+                let least = model.first_key_value().map(|(&k, _)| k);
+                assert_eq!(heap.peek_min(), least);
+                assert_eq!(heap.len(), model.values().map(Vec::len).sum::<usize>());
+                let limit = now + rnd(spread);
+                let below = heap.min_key_below(limit);
+                assert_eq!(below, least.filter(|&k| k < limit), "below {limit}");
+                // (a key that was found is taken before anything else is pushed)
+                if below.is_none() && rnd(2) == 0 { continue }
+                assert_eq!(heap.min_key(), least);
+                let Some((key, want)) = model.pop_first() else { continue };
+                let mut got = vec![];
+                heap.take_min(&mut got);
+                assert_eq!(got, want, "at {key}");
+                now = key;
+            }
+        }
+
+        let mut heap = RadixHeap::new();
+        heap.push(1, Due::Track(0));
+        assert_eq!(std::mem::size_of_val(&heap.buckets[1][0]), 12);
+        assert_eq!(std::mem::size_of::<crate::seek::LongNote>(), 16);
     }
 }

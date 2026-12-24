@@ -1150,14 +1150,14 @@ fn decode_parts(song: &SongData, readers: &mut [TrackReader], now_us: u64, reach
         let mut tempo_cache = 0;
         let mut run = [0u8; 16];
         let base = acc.notes.len();
-        let mut keep = |acc: &mut Decoded, tick: u32, ch: u8, key: u8, dur: Option<u32>| {
+        let mut keep = |acc: &mut Decoded, tick: u64, ch: u8, key: u8, dur: Option<u32>| {
             let end_us = match dur {
-                Some(d) => tempo.tick_to_time_approx(tick + d, &mut tempo_cache),
+                Some(d) => tempo.tick_to_time_with_cache(tick + d as u64, &mut tempo_cache),
                 None => tempo.duration_us(),
             };
             if end_us + NOTE_HOLD_MICROS > now_us {
                 let note = NoteSegment { source: track as u32,
-                    start_us: tempo.tick_to_time_approx(tick, &mut tempo_cache),
+                    start_us: tempo.tick_to_time_with_cache(tick, &mut tempo_cache),
                     end_us,
                     track: song.midi.track_origin[track] as u16,
                     channel: ch,
@@ -1168,8 +1168,8 @@ fn decode_parts(song: &SongData, readers: &mut [TrackReader], now_us: u64, reach
         };
         if let Some(resume) = resume {
             for long in resume.long[track].iter().take_while(|n| n.tick < resume.before) {
-                if long.dur.is_some_and(|d| long.tick + d < now_tick) { continue; }
-                keep(acc, long.tick, long.ch, long.key, long.dur);
+                if long.dur().is_some_and(|d| long.tick + (d as u64) < now_tick) { continue; }
+                keep(acc, long.tick, long.ch, long.key, long.dur());
             }
         }
         if r.peek_tick(data).map_or(true, |t| t >= end_tick) {
@@ -1179,7 +1179,7 @@ fn decode_parts(song: &SongData, readers: &mut [TrackReader], now_us: u64, reach
             acc.scanned += 1;
             let Record::Note { ch, key, dur, .. } = rec else { continue };
             // Cheap tick check first so fast-forwarding skips finished notes.
-            if dur.is_some_and(|d| tick + d < now_tick) {
+            if dur.is_some_and(|d| tick + (d as u64) < now_tick) {
                 // The plain notes right behind it share its tick and length (most of a dense
                 // black MIDI), so they are finished too: skip them together.
                 if let Some((.., n)) = r.same_tick_run(data, &mut run) { acc.scanned += n; }
@@ -1707,7 +1707,7 @@ impl VisibleNotes {
                 .join().expect("note decode"));
             if let Some(g) = snap { decoded.notes = decoded.notes.iter().filter_map(|n| g.snap(n)).collect(); }
             if let Some(keys) = &mut flatten { decoded = flatten_chunk(keys, decoded, reach, now_us); }
-            let cutoff = song.tempo.tick_to_time_approx(song.tempo.time_to_tick(window_end), &mut 0);
+            let cutoff = song.tempo.tick_to_time_with_cache(song.tempo.time_to_tick(window_end), &mut 0);
             let first_future = decoded.notes.partition_point(|n| n.start_us < cutoff);
             let prepared = decoded.notes.split_off(first_future);
             let mut sizes = [0usize; crate::KEYS];
@@ -1758,7 +1758,7 @@ impl VisibleNotes {
                 worker.pending = Some(batch);
                 break;
             }
-            let cutoff = song.tempo.tick_to_time_approx(song.tempo.time_to_tick(window_end), &mut 0);
+            let cutoff = song.tempo.tick_to_time_with_cache(song.tempo.time_to_tick(window_end), &mut 0);
             let entered = batch.notes.partition_point(|n| n.start_us < cutoff);
             if entered < batch.notes.len() {
                 let tail = batch.notes.split_off(entered);
@@ -3561,7 +3561,7 @@ mod tests {
             let end = now + (speed as f64 * 1e6) as u64;
             visible.advance(&song.data, now, end, 5000);
             // Covered once the frontier passed the window, or the next waiting batch starts beyond it.
-            let cutoff = song.data.tempo.tick_to_time_approx(song.data.tempo.time_to_tick(end), &mut 0); // as `advance` rounds it
+            let cutoff = song.data.tempo.tick_to_time_with_cache(song.data.tempo.time_to_tick(end), &mut 0); // as `advance` rounds it
             let covered = |v: &VisibleNotes| v.through >= end || v.worker.as_ref().is_some_and(|w|
                 w.pending.as_ref().is_some_and(|b| b.notes.first().is_some_and(|n| n.start_us >= cutoff)));
             for _ in 0..2000 {

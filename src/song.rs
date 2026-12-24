@@ -1,183 +1,106 @@
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::parser::{MidiFile, ParseError};
 
-#[derive(Clone, Debug)]
-pub struct TempoSegment {
-    pub start_tick: u32,
-    pub start_us: u64,
-    pub end_tick: u32,
-    pub end_us: u64,
-    pub us_per_quarter: u32,
+/// One tempo, from `start_tick` to where the next segment starts.
+#[derive(Clone, Copy, Debug)]
+struct TempoSegment {
+    start_tick: u64,
+    /// Its time in units of 1/division µs. A tick is a whole number of them at any tempo, so
+    /// nothing is rounded and millions of segments shorter than a microsecond still add up.
+    start: u64,
+    us_per_quarter: u32,
+}
+
+impl TempoSegment {
+    /// The time of a tick in it, in the same units (they last for centuries, then saturate).
+    #[inline]
+    fn at(&self, tick: u64) -> u64 {
+        self.start.saturating_add((tick - self.start_tick).saturating_mul(self.us_per_quarter as u64))
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct TempoMap {
+    /// By tick; the first is at tick 0.
     segments: Vec<TempoSegment>,
-    /// Microseconds per tick of each segment.
-    us_per_tick: Vec<f64>,
-    division: u16,
-    duration_ticks: u32,
+    division: u64,
+    /// 2^64 / division, to divide by multiplying (see `us`).
+    inverse: u64,
+    duration_ticks: u64,
     duration_us: u64,
 }
 
 impl TempoMap {
     pub fn from_midi(midi: &MidiFile) -> Self {
-        let mut tempo_by_tick: BTreeMap<u32, u32> = BTreeMap::new();
-        tempo_by_tick.insert(0, 500_000);
-
+        let division = midi.division as u64;
+        let mut tempos = vec![(0, 500_000)];
         // A zero tempo would divide by zero in tick/time conversions.
-        tempo_by_tick.extend(midi.tempos.iter().map(|&(tick, t)| (tick, t.max(1))));
+        tempos.extend(midi.tempos.iter().map(|&(tick, t)| (tick, t.max(1))));
+        tempos.sort_by_key(|t| t.0); // stable: of several at a tick, the last counts
 
-        let division = midi.division;
-        let max_tick = midi.end_tick;
-
-        let mut segments = Vec::new();
-        let mut last_tick = 0u32;
-        let mut last_us = 0u64;
-        let mut last_tempo = 500_000u32;
-
-        for (&tick, &tempo) in tempo_by_tick.iter() {
-            if tick > last_tick {
-                let delta_ticks = tick - last_tick;
-                let delta_us = tempo_ticks_to_us(delta_ticks, last_tempo, division);
-                let end_us = last_us + delta_us;
-                segments.push(TempoSegment {
-                    start_tick: last_tick,
-                    start_us: last_us,
-                    end_tick: tick,
-                    end_us,
-                    us_per_quarter: last_tempo,
-                });
-                last_us = end_us;
-                last_tick = tick;
+        let mut segments: Vec<TempoSegment> = Vec::with_capacity(tempos.len());
+        for (tick, us_per_quarter) in tempos {
+            match segments.last_mut() {
+                Some(last) if last.start_tick == tick => last.us_per_quarter = us_per_quarter,
+                last => {
+                    let start = last.map_or(0, |l| l.at(tick));
+                    segments.push(TempoSegment { start_tick: tick, start, us_per_quarter });
+                }
             }
-            last_tempo = tempo;
         }
 
-        let effective_end_tick = max_tick.max(last_tick);
-        if segments.is_empty() {
-            segments.push(TempoSegment {
-                start_tick: 0,
-                start_us: 0,
-                end_tick: effective_end_tick,
-                end_us: tempo_ticks_to_us(effective_end_tick, last_tempo, division),
-                us_per_quarter: last_tempo,
-            });
-            last_us = segments.last().map(|s| s.end_us).unwrap_or(0);
-        } else if effective_end_tick > last_tick {
-            let delta_ticks = effective_end_tick - last_tick;
-            let delta_us = tempo_ticks_to_us(delta_ticks, last_tempo, division);
-            let end_us = last_us + delta_us;
-            segments.push(TempoSegment {
-                start_tick: last_tick,
-                start_us: last_us,
-                end_tick: effective_end_tick,
-                end_us,
-                us_per_quarter: last_tempo,
-            });
-            last_us = end_us;
-        } else if let Some(last) = segments.last_mut() {
-            last.end_tick = effective_end_tick;
-            last.end_us = last_us;
-        }
-
-        // Add a 3-second buffer to the end of the song to allow trailing notes and reverb to decay.
+        // 3 more seconds at the end of the song let trailing notes and reverb decay.
         const END_BUFFER_US: u64 = 3_000_000;
-        let buffer_ticks = tempo_us_to_ticks(END_BUFFER_US, last_tempo, division);
-
-        let final_duration_us = last_us + END_BUFFER_US;
-        let final_duration_ticks = effective_end_tick + buffer_ticks;
-
-        // Extend the last segment to make the time mapping aware of the new buffer duration.
-        if let Some(last_seg) = segments.last_mut() {
-            last_seg.end_tick = final_duration_ticks;
-            last_seg.end_us = final_duration_us;
-        } else {
-            // This case handles empty or unusual MIDI files with no tempo map segments.
-            segments.push(TempoSegment {
-                start_tick: effective_end_tick,
-                start_us: last_us,
-                end_tick: final_duration_ticks,
-                end_us: final_duration_us,
-                us_per_quarter: last_tempo,
-            });
-        }
-
+        let last = segments[segments.len() - 1];
+        let end_tick = midi.end_tick.max(last.start_tick);
         Self {
-            us_per_tick: segments.iter().map(|s| s.us_per_quarter as f64 / division as f64).collect(),
-            segments,
+            duration_ticks: end_tick + END_BUFFER_US * division / last.us_per_quarter as u64,
+            duration_us: last.at(end_tick) / division + END_BUFFER_US,
+            inverse: u64::MAX / division,
             division,
-            duration_ticks: final_duration_ticks,
-            duration_us: final_duration_us,
+            segments,
         }
     }
 
-    pub fn tick_to_time_with_cache(&self, tick: u32, cached_idx: &mut usize) -> u64 {
-        // Try to use the cached segment first
-        if let Some(seg) = self.segments.get(*cached_idx) {
-            // Check if the tick falls within the cached segment's range
-            // (seg.end_tick can be equal to seg.start_tick for single-event segments, handle this)
-            if (seg.end_tick > seg.start_tick && tick >= seg.start_tick && tick < seg.end_tick) ||
-               (seg.end_tick == seg.start_tick && tick == seg.start_tick) {
-                let delta_ticks = tick.saturating_sub(seg.start_tick);
-                let delta_us = tempo_ticks_to_us(delta_ticks, seg.us_per_quarter, self.division);
-                return seg.start_us.saturating_add(delta_us);
-            }
-        }
-
-        // Cache miss or tick outside cached segment, perform binary search
-        let idx = self.segments.partition_point(|seg| {
-            if seg.end_tick == seg.start_tick {
-                seg.start_tick < tick
-            } else {
-                seg.end_tick <= tick
-            }
-        });
-        
-        // `idx` is the segment containing `tick`; cache it for the next lookup.
-        *cached_idx = idx;
-
-        if let Some(seg) = self.segments.get(idx) {
-            let delta_ticks = tick.saturating_sub(seg.start_tick);
-            let delta_us = tempo_ticks_to_us(delta_ticks, seg.us_per_quarter, self.division);
-            return seg.start_us.saturating_add(delta_us);
-        }
-
-        self.duration_us
-    }
-
-    /// `tick_to_time_with_cache` for drawing: a multiplication instead of an exact
-    /// division, so a microsecond off at most.
+    /// `units / division`. This runs for every note, and a 64-bit division is slow on older CPUs.
+    /// Exact for the first 2^64 / division units (hours, even at the finest division), and at
+    /// most a microsecond less after that.
     #[inline]
-    pub fn tick_to_time_approx(&self, tick: u32, cached_idx: &mut usize) -> u64 {
-        if let Some(seg) = self.segments.get(*cached_idx) {
-            if tick >= seg.start_tick && tick < seg.end_tick {
-                let ticks = (tick - seg.start_tick) as f64;
-                return seg.start_us + (ticks * self.us_per_tick[*cached_idx]) as u64;
-            }
-        }
-        self.tick_to_time_with_cache(tick, cached_idx)
+    fn us(&self, units: u64) -> u64 {
+        ((units as u128 + 1) * self.inverse as u128 >> 64) as u64
     }
 
-    pub fn time_to_tick(&self, time_us: u64) -> u32 {
-        let idx = self.segments.partition_point(|seg| {
-            if seg.end_us == seg.start_us {
-                seg.start_us < time_us
-            } else {
-                seg.end_us <= time_us
-            }
-        });
-
-        if let Some(seg) = self.segments.get(idx) {
-            let delta_us = time_us.saturating_sub(seg.start_us);
-            let ticks = tempo_us_to_ticks(delta_us, seg.us_per_quarter, self.division);
-            return seg.start_tick.saturating_add(ticks);
+    /// `cached_idx` is a hint, the segment found last: neighbouring ticks are quick to look up.
+    #[inline]
+    pub fn tick_to_time_with_cache(&self, tick: u64, cached_idx: &mut usize) -> u64 {
+        let segments = &self.segments[..];
+        let has = |i: usize| segments[i].start_tick <= tick && segments.get(i + 1).is_none_or(|next| tick < next.start_tick);
+        if *cached_idx >= segments.len() || !has(*cached_idx) {
+            *cached_idx = self.find(tick, *cached_idx);
         }
+        self.us(segments[*cached_idx].at(tick)).min(self.duration_us)
+    }
 
-        self.duration_ticks
+    /// The segment `tick` is in: among the few around `near`, else anywhere.
+    fn find(&self, tick: u64, near: usize) -> usize {
+        let len = self.segments.len();
+        let (mut from, mut to) = (near.min(len - 1).saturating_sub(8), near.saturating_add(8).min(len));
+        if self.segments[from].start_tick > tick || self.segments.get(to).is_some_and(|next| next.start_tick <= tick) {
+            (from, to) = (0, len);
+        }
+        from + self.segments[from..to].partition_point(|s| s.start_tick <= tick) - 1
+    }
+
+    /// The last tick that is not after `time_us`.
+    pub fn time_to_tick(&self, time_us: u64) -> u64 {
+        if time_us >= self.duration_us {
+            return self.duration_ticks;
+        }
+        let units = time_us.saturating_mul(self.division);
+        let seg = self.segments[self.segments.partition_point(|s| s.start <= units) - 1];
+        seg.start_tick + (units - seg.start) / seg.us_per_quarter as u64
     }
 
     pub fn duration_us(&self) -> u64 {
@@ -227,22 +150,94 @@ impl SongData {
     }
 }
 
-#[inline]
-fn tempo_ticks_to_us(delta_ticks: u32, us_per_quarter: u32, division: u16) -> u64 {
-    if delta_ticks == 0 {
-        return 0;
-    }
-    // Tempo is 24-bit, so this fits in u64 (hot path: u128 division is much slower).
-    delta_ticks as u64 * us_per_quarter as u64 / division as u64
-}
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
 
-#[inline]
-fn tempo_us_to_ticks(delta_us: u64, us_per_quarter: u32, division: u16) -> u32 {
-    if delta_us == 0 {
-        return 0;
+    /// A song at 480 ticks per quarter from its tracks' raw events.
+    pub(crate) fn song(bodies: &[Vec<u8>]) -> Arc<SongData> {
+        let mut file = b"MThd\0\0\0\x06\0\x01".to_vec();
+        file.extend_from_slice(&(bodies.len() as u16).to_be_bytes());
+        file.extend_from_slice(&480u16.to_be_bytes());
+        for body in bodies {
+            file.extend_from_slice(b"MTrk");
+            file.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            file.extend_from_slice(body);
+        }
+        let midi = MidiFile::parse_stream(crate::parser::Plain(std::io::Cursor::new(file)), 127, &Default::default()).unwrap();
+        SongData::from_midi(String::new(), midi, Default::default())
     }
-    let num = delta_us as u128 * division as u128;
-    let den = us_per_quarter as u128;
-    (num / den) as u32
-}
 
+    /// An event `delta` ticks on. A delta holds 28 bits, so a longer one takes empty texts.
+    pub(crate) fn event(body: &mut Vec<u8>, mut delta: u64, bytes: &[u8]) {
+        while delta >= 1 << 28 {
+            body.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 1, 0]);
+            delta -= (1 << 28) - 1;
+        }
+        for shift in [21, 14, 7] {
+            if delta >> shift != 0 { body.push((delta >> shift) as u8 | 0x80); }
+        }
+        body.push(delta as u8 & 0x7F);
+        body.extend_from_slice(bytes);
+    }
+
+    /// 39 s at 120 BPM, then 60 million BPM (480 ticks a microsecond) up to tick 9.1 billion, more
+    /// than twice what 32 bits hold. Notes: every 100 million ticks on one track, and a single one
+    /// near the end of another that is silent for longer than 32 bits of ticks. With the song,
+    /// every note's (start in µs, key) in order.
+    pub(crate) fn song_past_32_bits() -> (Arc<SongData>, Vec<(u64, u8)>) {
+        const FAST: u64 = 37_440;
+        let us = |tick: u64| if tick < FAST { tick * 500_000 / 480 } else { 39_000_000 + (tick - FAST) / 480 };
+        let (mut tempo, mut many, mut late) = (vec![], vec![], vec![]);
+        event(&mut tempo, 0, &[0xFF, 0x51, 3, 0x07, 0xA1, 0x20]);
+        event(&mut tempo, FAST, &[0xFF, 0x51, 3, 0, 0, 1]);
+        let mut want = vec![];
+        for i in 0..=90u64 {
+            let key = 30 + i as u8;
+            event(&mut many, if i == 0 { 0 } else { 100_000_000 - 240 }, &[0x90, key, 100]);
+            event(&mut many, 240, &[0x80, key, 0]);
+            want.push((us(i * 100_000_000), key));
+        }
+        event(&mut late, 9_050_000_000, &[0x91, 20, 100]);
+        event(&mut late, 240, &[0x81, 20, 0]);
+        want.insert(91, (us(9_050_000_000), 20));
+        want.sort();
+        (song(&[tempo, many, late]), want)
+    }
+
+    #[test]
+    fn tempo_changes_less_than_a_microsecond_apart_add_up() {
+        // 45 ticks at 10 us a quarter: 0.9375 us each, 93.75 ms in all.
+        let mut tempo = vec![];
+        for _ in 0..100_000 {
+            event(&mut tempo, 0, &[0xFF, 0x51, 3, 0, 0, 10]);
+            event(&mut tempo, 45, &[0xFF, 0x51, 3, 0, 0, 10]);
+        }
+        let song = song(&[tempo]);
+        assert_eq!(song.tempo.tick_to_time_with_cache(4_500_000, &mut 0), 93_750);
+        assert_eq!(song.tempo.time_to_tick(93_750), 4_500_000);
+        assert_eq!(song.tempo.duration_us(), 3_093_750);
+    }
+
+    #[test]
+    fn the_time_after_the_last_note_does_not_overflow_the_ticks() {
+        // Ends at tick 3.5 billion; the 3 s after it are 1.44 billion ticks more.
+        let (mut tempo, mut notes) = (vec![], vec![]);
+        event(&mut tempo, 0, &[0xFF, 0x51, 3, 0, 0, 1]);
+        event(&mut notes, 3_400_000_000, &[0x90, 60, 100]);
+        event(&mut notes, 100_000_000, &[0x80, 60, 0]);
+        let song = song(&[tempo, notes]);
+        assert_eq!(song.tempo.tick_to_time_with_cache(3_400_000_000, &mut 0), 7_083_333);
+        assert_eq!(song.tempo.duration_us(), 7_291_666 + 3_000_000);
+    }
+
+    #[test]
+    fn notes_past_32_bits_of_ticks_are_drawn_in_time() {
+        let (song, want) = song_past_32_bits();
+        let mut readers = vec![crate::parser::TrackReader::default(); song.midi.tracks.len()];
+        let mut got: Vec<_> = crate::decode_notes(&song, &mut readers, 0, song.tempo.duration_us()).notes
+            .iter().map(|n| (n.start_us, n.pitch)).collect();
+        got.sort();
+        assert_eq!(got, want);
+    }
+}

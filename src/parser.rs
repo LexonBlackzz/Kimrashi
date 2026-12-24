@@ -117,7 +117,7 @@ pub struct Progress {
     /// Asked for: an FL project's opening packed first and left in `early` (with the tick
     /// it was cut at), to play while the whole song loads.
     pub quick_flp: std::sync::atomic::AtomicBool,
-    pub early: std::sync::Mutex<Option<(MidiFile, u32)>>,
+    pub early: std::sync::Mutex<Option<(MidiFile, u64)>>,
     /// Which file to load from an archive holding several (see `archive::choices`);
     /// `None` loads the largest.
     pub entry: std::sync::Mutex<Option<String>>,
@@ -205,14 +205,14 @@ pub struct Chunk {
 /// Read position in a packed track. Cheap to copy, so callers can peek ahead.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TrackReader {
-    /// Position in `MidiFile::store`, and the end of the current chunk there. Within a
-    /// chunk, reading is a plain walk through the store.
+    /// Position in `MidiFile::store`, and how much of the current chunk is left there. Within
+    /// a chunk, reading is a plain walk through the store.
     pos: usize,
-    end: usize,
+    left: u32,
     /// The next chunk to enter (index into the track's chunk list).
     next_chunk: u32,
     /// Absolute tick of the last record read.
-    tick: u32,
+    tick: u64,
     running: u8,
     /// Running velocity and encoded duration (duration + 1, 0 = never released).
     vel: u8,
@@ -224,8 +224,8 @@ impl TrackReader {
     /// after that. Records never span chunks, and chunks are never empty.
     #[inline]
     fn locate(&self, t: Track) -> Option<(usize, usize, u32)> {
-        if self.pos < self.end {
-            return Some((self.pos, self.end, self.next_chunk));
+        if self.left > 0 {
+            return Some((self.pos, self.pos + self.left as usize, self.next_chunk));
         }
         let c = t.chunks[*t.refs.get(self.next_chunk as usize)? as usize];
         let start = c.start as usize;
@@ -234,41 +234,39 @@ impl TrackReader {
 
     /// Tick of the next record, without consuming it.
     #[inline]
-    pub fn peek_tick(&self, t: Track) -> Option<u32> {
+    pub fn peek_tick(&self, t: Track) -> Option<u64> {
         let (pos, _, _) = self.locate(t)?;
         let (v, _) = get_vlv(t.store, pos);
-        Some(self.tick.wrapping_add((v >> 2) as u32))
+        Some(self.tick.wrapping_add(v >> 2))
     }
 
     /// Decode the next record and its tick if the tick is below `limit`; otherwise leave
     /// the reader as it is.
     #[inline]
-    pub fn next_before(&mut self, t: Track, limit: u32) -> Option<(u32, Record)> {
+    pub fn next_before(&mut self, t: Track, limit: u64) -> Option<(u64, Record)> {
         let (pos, end, next_chunk) = self.locate(t)?;
         let (v, p) = get_vlv(t.store, pos);
-        let at = self.tick.wrapping_add((v >> 2) as u32);
+        let at = self.tick.wrapping_add(v >> 2);
         if at >= limit {
             return None;
         }
-        self.end = end;
         self.next_chunk = next_chunk;
         self.tick = at;
-        Some((at, self.body(t.store, v, p)))
+        Some((at, self.body(t.store, v, p, end)))
     }
 
     /// Decode the next record if it is at `tick`; otherwise leave the reader as it is.
     #[inline]
-    pub fn next_at(&mut self, t: Track, tick: u32) -> Option<Record> {
+    pub fn next_at(&mut self, t: Track, tick: u64) -> Option<Record> {
         let (pos, end, next_chunk) = self.locate(t)?;
         let (v, p) = get_vlv(t.store, pos);
-        let at = self.tick.wrapping_add((v >> 2) as u32);
+        let at = self.tick.wrapping_add(v >> 2);
         if at != tick {
             return None;
         }
-        self.end = end;
         self.next_chunk = next_chunk;
         self.tick = at;
-        Some(self.body(t.store, v, p))
+        Some(self.body(t.store, v, p, end))
     }
 
     /// Right after a note record: the records that follow it while they are plain notes at
@@ -281,7 +279,7 @@ impl TrackReader {
         if self.running & 0xF0 != 0x90 {
             return None;
         }
-        let b = &t.store[self.pos..self.end];
+        let b = &t.store[self.pos..][..self.left as usize];
         // A plain record: its first byte (delta and flags) zero, its second (key) without the
         // high bit.
         let n = if b.len() >= 32 {
@@ -305,23 +303,24 @@ impl TrackReader {
             *k = b[2 * i + 1];
         }
         self.pos += 2 * n;
+        self.left -= 2 * n as u32;
         Some((self.running & 0x0F, self.vel, self.dur.checked_sub(1), n))
     }
 
     /// Decode the next record and its absolute tick.
     #[inline]
-    pub fn next(&mut self, t: Track) -> Option<(u32, Record)> {
+    pub fn next(&mut self, t: Track) -> Option<(u64, Record)> {
         let (pos, end, next_chunk) = self.locate(t)?;
-        self.end = end;
         self.next_chunk = next_chunk;
         let (v, p) = get_vlv(t.store, pos);
-        self.tick = self.tick.wrapping_add((v >> 2) as u32);
-        Some((self.tick, self.body(t.store, v, p)))
+        self.tick = self.tick.wrapping_add(v >> 2);
+        Some((self.tick, self.body(t.store, v, p, end)))
     }
 
-    /// Decode a record's status and data, starting at `p` after its delta+flags `v`.
+    /// Decode a record's status and data, starting at `p` after its delta+flags `v`, in a chunk
+    /// that ends at `end`.
     #[inline]
-    fn body(&mut self, data: &[u8], v: u64, mut p: usize) -> Record {
+    fn body(&mut self, data: &[u8], v: u64, mut p: usize, end: usize) -> Record {
         if data[p] & 0x80 != 0 {
             self.running = data[p];
             p += 1;
@@ -362,6 +361,7 @@ impl TrackReader {
             }
         };
         self.pos = p;
+        self.left = (end - p) as u32;
         rec
     }
 }
@@ -391,9 +391,9 @@ pub struct MidiFile {
     /// Size of the packed tracks before deduplication.
     pub logical_bytes: u64,
     /// (tick, microseconds per quarter) for every Set Tempo meta event, in track order.
-    pub tempos: Vec<(u32, u32)>,
+    pub tempos: Vec<(u64, u32)>,
     /// Tick of the last event of any kind, across all tracks.
-    pub end_tick: u32,
+    pub end_tick: u64,
     pub note_count: u64,
     /// Lowest and highest key played, if there are any notes.
     pub pitch_range: Option<(u8, u8)>,
@@ -914,8 +914,8 @@ struct PackedTrack {
     /// Chunk ids from `Dedup::insert` (remapped by `assemble`).
     refs: Vec<u32>,
     logical_bytes: u64,
-    tempos: Vec<(u32, u32)>,
-    end_tick: u32,
+    tempos: Vec<(u64, u32)>,
+    end_tick: u64,
     note_count: u64,
     pitch_range: Option<(u8, u8)>,
     channels: u16,
@@ -1107,18 +1107,52 @@ impl Scratch {
 /// so it waits for the matching note-off; everything behind it waits too, to keep order.
 #[derive(Clone, Copy)]
 struct Pending {
+    /// The low 40 bits of its tick, in two parts so that an event takes 16 bytes (millions can
+    /// wait). Only differences between ticks are used, so a song may be any length.
+    // ponytail: a silence of 2^40 ticks in one track (38 minutes at 60 million BPM and 480
+    // ticks per quarter) comes out short; an event for the time alone would fix it.
     tick: u32,
-    /// Note-on: the tick of its note-off, `NEVER` until (unless) one arrives.
-    end: u32,
-    /// Note-on: sequence number of the next open note on the same channel+key.
-    /// SysEx: its payload's offset in the sequencer's arena (and `end`: its length).
-    next: u32,
+    tick_high: u8,
     status: u8,
     d1: u8,
     d2: u8,
+    /// Note-on: its length in ticks + 1, `OPEN` until (unless) its note-off arrives.
+    /// SysEx: its payload's length.
+    dur: u32,
+    /// Note-on: sequence number of the next open note on the same channel+key.
+    /// SysEx: its payload's offset in the sequencer's arena.
+    next: u32,
 }
 
-const NEVER: u32 = u32::MAX;
+const OPEN: u32 = u32::MAX;
+
+impl Pending {
+    const TICK_MASK: u64 = (1 << 40) - 1;
+
+    fn new(tick: u64, dur: u32, next: u32, status: u8, d1: u8, d2: u8) -> Self {
+        Pending { tick: tick as u32, tick_high: (tick >> 32) as u8, status, d1, d2, dur, next }
+    }
+
+    #[inline]
+    fn low_tick(&self) -> u64 {
+        self.tick as u64 | (self.tick_high as u64) << 32
+    }
+
+    /// Ticks from `from` to this event, which is not before it.
+    #[inline]
+    fn since(&self, from: u64) -> u64 {
+        self.low_tick().wrapping_sub(from) & Self::TICK_MASK
+    }
+
+    /// The note ends at `tick`.
+    // ponytail: a note longer than 32 bits of ticks (9 s at 60 million BPM, weeks at a sane
+    // tempo) ends there; 64-bit lengths would make every note bigger while playing.
+    #[inline]
+    fn close(&mut self, tick: u64) {
+        let len = tick.wrapping_sub(self.low_tick()) & Self::TICK_MASK;
+        self.dur = len.min(OPEN as u64 - 2) as u32 + 1;
+    }
+}
 
 /// Longest SysEx payload kept (longer ones are dropped), and the most payload bytes
 /// held back at once behind open notes.
@@ -1293,7 +1327,7 @@ struct Packer<'a> {
     refs: Vec<u32>,
     logical_bytes: u64,
     stats: PackStats,
-    last_tick: u32,
+    last_tick: u64,
     running: u8,
     running_vel: u8,
     running_dur: u32,
@@ -1319,7 +1353,7 @@ impl<'a> Packer<'a> {
         }
     }
 
-    fn into_track(self, seq: &Sequencer, tempos: Vec<(u32, u32)>, end_tick: u32) -> PackedTrack {
+    fn into_track(self, seq: &Sequencer, tempos: Vec<(u64, u32)>, end_tick: u64) -> PackedTrack {
         PackedTrack {
             same_as: None,
             stats: self.stats,
@@ -1336,11 +1370,12 @@ impl<'a> Packer<'a> {
     /// Write the record for `p` (its duration, if it's a note, is final).
     fn emit(&mut self, p: &Pending, payload: &[u8]) {
         let data = &mut *self.data;
-        let delta = ((p.tick - self.last_tick) as u64) << 2;
-        self.last_tick = p.tick;
+        let delta = p.since(self.last_tick);
+        self.last_tick += delta;
+        let delta = delta << 2;
         let start = data.len();
         if p.status & 0xF0 == 0xF0 {
-            let payload = &payload[p.next as usize..(p.next + p.end) as usize];
+            let payload = &payload[p.next as usize..][..p.dur as usize];
             put_vlv(data, delta);
             data.push(p.status); // always: a length byte could pass for data
             self.running = p.status;
@@ -1364,7 +1399,7 @@ impl<'a> Packer<'a> {
         }
 
         let vel = quantize_velocity(p.d2, self.vel_levels);
-        let dur = if p.end == NEVER { 0 } else { p.end - p.tick + 1 };
+        let dur = if p.dur == OPEN { 0 } else { p.dur };
         let new_vel = vel != self.running_vel;
         let new_dur = dur != self.running_dur;
         put_vlv(data, delta | new_vel as u64 | (new_dur as u64) << 1);
@@ -1473,8 +1508,8 @@ fn pack_track<R: Read>(
     Ok(out.into_track(&seq, tempos, end_tick))
 }
 
-/// Events sent to a channel's thread by `pack_track_split`: tick, and
-/// status | d1 << 8 | d2 << 16.
+/// Events sent to a channel's thread by `pack_track_split`: the low 32 bits of the tick, and
+/// status | d1 << 8 | d2 << 16 | the next 8 bits of the tick << 24 (`Pending` keeps no more).
 type Event = [u32; 2];
 
 /// Like `pack_track`, but one thread per channel in use: this thread reads the events
@@ -1500,7 +1535,8 @@ fn pack_track_split<R: Read>(
                 let mut out = Packer::new(dedup, vel_levels, &mut data);
                 let mut seq = Sequencer::new(&mut queue);
                 for mut events in rx {
-                    for &[tick, w] in &events {
+                    for &[low, w] in &events {
+                        let tick = low as u64 | (w as u64 >> 24) << 32;
                         seq.event(tick, w as u8, (w >> 8) as u8, (w >> 16) as u8, &mut |p, x| out.emit(p, x));
                     }
                     events.clear();
@@ -1514,7 +1550,9 @@ fn pack_track_split<R: Read>(
         };
         let mut workers: [Option<_>; 16] = std::array::from_fn(|_| None);
         let mut pending: [Vec<Event>; 16] = std::array::from_fn(|_| Vec::new());
-        let mut deal = |ch: usize, events: Vec<Event>| {
+        // `dyn` keeps this out of the per-event closure below: folded into it, it slows
+        // this thread, which all the others wait for: a 500 MB file took half as long again to load.
+        let deal: &mut dyn FnMut(usize, Vec<Event>) = &mut |ch, events| {
             let (tx, _) = workers[ch].get_or_insert_with(spawn);
             let _ = tx.send(events); // if the thread died, joining it reports why
         };
@@ -1522,7 +1560,7 @@ fn pack_track_split<R: Read>(
         let walked = walk_raw_track(input, |tick, ev| match ev {
             RawEvent::Channel { status, d1, d2 } => {
                 let ch = status as usize & 0x0F;
-                pending[ch].push([tick, status as u32 | (d1 as u32) << 8 | (d2 as u32) << 16]);
+                pending[ch].push([tick as u32, status as u32 | (d1 as u32) << 8 | (d2 as u32) << 16 | ((tick >> 32) as u32) << 24]);
                 if pending[ch].len() >= batch {
                     let fresh = spare_rx.try_recv().unwrap_or_default();
                     deal(ch, std::mem::replace(&mut pending[ch], fresh));
@@ -1606,14 +1644,14 @@ impl<'a> Sequencer<'a> {
     }
 
     #[inline]
-    fn event(&mut self, tick: u32, status: u8, d1: u8, d2: u8, emit: &mut impl FnMut(&Pending, &[u8])) {
+    fn event(&mut self, tick: u64, status: u8, d1: u8, d2: u8, emit: &mut impl FnMut(&Pending, &[u8])) {
         const NONE: u32 = Sequencer::NONE;
         let slot = (status as usize & 0x0F) * 256 + d1 as usize;
-        let mut p = Pending { tick, end: 0, next: NONE, status, d1, d2 };
+        let mut p = Pending::new(tick, 0, NONE, status, d1, d2);
         match status & 0xF0 {
             0x90 if d2 > 0 => {
                 let seq = self.base.wrapping_add(self.queue.len() as u32);
-                p.end = NEVER;
+                p.dur = OPEN;
                 match self.tail[slot] {
                     NONE => self.head[slot] = seq,
                     t => self.queue[t.wrapping_sub(self.base) as usize].next = seq,
@@ -1632,7 +1670,7 @@ impl<'a> Sequencer<'a> {
                 let seq = self.head[slot];
                 if seq != NONE {
                     let note = &mut self.queue[seq.wrapping_sub(self.base) as usize];
-                    note.end = tick;
+                    note.close(tick);
                     self.head[slot] = note.next;
                     if note.next == NONE {
                         self.tail[slot] = NONE;
@@ -1645,20 +1683,20 @@ impl<'a> Sequencer<'a> {
     }
 
     /// A SysEx event (`status` 0xF0 or 0xF7); empty and oversized payloads are dropped.
-    fn sysex(&mut self, tick: u32, status: u8, payload: &[u8], emit: &mut impl FnMut(&Pending, &[u8])) {
+    fn sysex(&mut self, tick: u64, status: u8, payload: &[u8], emit: &mut impl FnMut(&Pending, &[u8])) {
         if payload.is_empty() || payload.len() > MAX_SYSEX || self.arena.len() + payload.len() > MAX_SYSEX_PENDING {
             return;
         }
         let next = self.arena.len() as u32;
         self.arena.extend_from_slice(payload);
-        self.queue.push_back(Pending { tick, end: payload.len() as u32, next, status, d1: 0, d2: 0 });
+        self.queue.push_back(Pending::new(tick, payload.len() as u32, next, status, 0, 0));
         self.drain(tick, emit);
     }
 
     /// Emit what's at the front of the queue and no longer waiting for a note-off.
-    fn drain(&mut self, tick: u32, emit: &mut impl FnMut(&Pending, &[u8])) {
+    fn drain(&mut self, tick: u64, emit: &mut impl FnMut(&Pending, &[u8])) {
         while let Some(front) = self.queue.front() {
-            if front.end == NEVER {
+            if front.dur == OPEN {
                 break; // an open note
             }
             emit(front, &self.arena);
@@ -1676,18 +1714,18 @@ impl<'a> Sequencer<'a> {
     /// Too many events are waiting behind open notes (a stuck note under billions of
     /// others would need gigabytes): the oldest open notes end now, as if released.
     #[cold]
-    fn release_oldest(&mut self, tick: u32, emit: &mut impl FnMut(&Pending, &[u8])) {
+    fn release_oldest(&mut self, tick: u64, emit: &mut impl FnMut(&Pending, &[u8])) {
         while self.queue.len() > MAX_PENDING {
             // (every queue entry before the first open note has been emitted)
             let Some(front) = self.queue.front_mut() else { return };
-            front.end = tick;
+            front.close(tick);
             let slot = (front.status as usize & 0x0F) * 256 + front.d1 as usize;
             self.head[slot] = front.next;
             if front.next == Self::NONE {
                 self.tail[slot] = Self::NONE;
             }
             while let Some(front) = self.queue.front() {
-                if front.end == NEVER {
+                if front.dur == OPEN {
                     break;
                 }
                 emit(front, &self.arena);
@@ -1719,9 +1757,9 @@ fn data_byte(status: u8, b: u8) -> u8 {
 /// Returns the tick of the last event.
 fn walk_raw_track<R: Read>(
     input: &mut Input<R>,
-    mut f: impl FnMut(u32, RawEvent<'_>),
-) -> Result<u32, ParseError> {
-    let mut abs_tick: u32 = 0;
+    mut f: impl FnMut(u64, RawEvent<'_>),
+) -> Result<u64, ParseError> {
+    let mut abs_tick: u64 = 0;
     let mut running_status: u8 = 0;
 
     loop {
@@ -1750,7 +1788,7 @@ fn walk_raw_track<R: Read>(
                 _ => break,
             };
             running_status = status;
-            abs_tick = abs_tick.wrapping_add(delta as u32);
+            abs_tick = abs_tick.wrapping_add(delta as u64);
             f(abs_tick, RawEvent::Channel { status, d1, d2 });
             c = at + used;
         }
@@ -1761,7 +1799,7 @@ fn walk_raw_track<R: Read>(
 
         // 1) delta (VLV)
         let (delta, mut cursor) = read_vlv_from_buf(w)?;
-        abs_tick = abs_tick.wrapping_add(delta);
+        abs_tick = abs_tick.wrapping_add(delta as u64);
 
         if cursor >= len {
             return Err("Unexpected end of track while reading status/data".into());
@@ -2082,7 +2120,7 @@ mod tests {
             // note-on, note-off after 5 ticks (the second one as note-on with velocity 0)
             raw.extend_from_slice(&[0x00, 0x90 | ch, key, 100, 0x05]);
             raw.extend_from_slice(&if i % 3 == 0 { [0x90 | ch, key, 0] } else { [0x80 | ch, key, 64] });
-            want.push((i as u32 * 5, ch, key));
+            want.push((i as u64 * 5, ch, key));
         }
         // a controller value with the high bit set stays 7 bits
         raw.extend_from_slice(&[0x00, 0xB0, 7, 0x85]);
@@ -2126,9 +2164,9 @@ mod tests {
 
     /// What a raw track should pack to.
     struct Expected {
-        records: Vec<(u32, Record)>,
-        tempos: Vec<(u32, u32)>,
-        end_tick: u32,
+        records: Vec<(u64, Record)>,
+        tempos: Vec<(u64, u32)>,
+        end_tick: u64,
         /// Bit per channel that has any event.
         channels: u16,
     }
@@ -2140,14 +2178,14 @@ mod tests {
         let mut raw = vec![];
         let mut want = Expected { records: vec![], tempos: vec![], end_tick: 0, channels: 0 };
         let mut open: std::collections::HashMap<(u8, u8), std::collections::VecDeque<usize>> = Default::default();
-        let (mut tick, mut prev_status) = (0u32, 0u8);
+        let (mut tick, mut prev_status) = (0u64, 0u8);
         for _ in 0..events {
             let delta = match rng.below(10) {
                 0 => rng.below(300_000),
                 1..=4 => 0,
                 _ => rng.below(8),
             } as u32;
-            tick += delta;
+            tick += delta as u64;
             put_vlv(&mut raw, delta as u64);
             let (ch, key) = (rng.below(5) as u8, 60 + rng.below(4) as u8);
             let omit = rng.below(2) == 0; // running status, when the status repeats
@@ -2177,7 +2215,7 @@ mod tests {
                     }
                     if let Some(i) = open.get_mut(&(ch, key)).and_then(|q| q.pop_front()) {
                         let Record::Note { ch, key, vel, .. } = want.records[i].1 else { unreachable!() };
-                        let dur = Some(tick - want.records[i].0);
+                        let dur = Some((tick - want.records[i].0) as u32);
                         want.records[i].1 = Record::Note { ch, key, vel, dur };
                     }
                 }
@@ -2220,7 +2258,7 @@ mod tests {
         (raw, want)
     }
 
-    fn decode(m: &MidiFile, i: usize) -> Vec<(u32, Record)> {
+    fn decode(m: &MidiFile, i: usize) -> Vec<(u64, Record)> {
         let (mut r, mut out) = (TrackReader::default(), vec![]);
         while let Some((tick, mut rec)) = r.next(m.track(i)) {
             if let Record::Sysex { at, len, status } = &mut rec {
@@ -2424,12 +2462,12 @@ mod tests {
     fn stuck_notes_cannot_grow_the_queue_without_bound() {
         let mut queue = Default::default();
         let mut seq = Sequencer::new(&mut queue);
-        let (mut emitted, mut open, mut last) = (0u64, 0usize, 0u32);
-        let n = MAX_PENDING as u32 * 2;
+        let (mut emitted, mut open, mut last) = (0u64, 0usize, 0u64);
+        let n = MAX_PENDING as u64 * 2;
         let mut emit = |p: &Pending, _: &[u8]| {
-            assert!(p.end >= p.tick && p.tick >= last);
-            open += usize::from(p.end == NEVER);
-            last = p.tick;
+            open += usize::from(p.dur == OPEN);
+            last += p.since(last);
+            assert_eq!(last as u32, p.tick);
             emitted += 1;
         };
         // Note-ons on one key and no note-off, as in a noise file.
@@ -2438,8 +2476,15 @@ mod tests {
             assert!(seq.queue.len() <= MAX_PENDING);
         }
         seq.finish(&mut emit);
-        assert_eq!(emitted, n as u64);
+        assert_eq!(emitted, n);
         assert!(open <= MAX_PENDING); // (only those still waiting when the track ended)
     }
 
+    /// Songs with more ticks than 32 bits hold are rare; what there can be millions of must not
+    /// grow for them.
+    #[test]
+    fn events_waiting_to_be_packed_stay_small() {
+        assert_eq!((std::mem::size_of::<Pending>(), std::mem::size_of::<Event>()), (16, 8));
+        assert_eq!(std::mem::size_of::<TrackReader>(), 32);
+    }
 }

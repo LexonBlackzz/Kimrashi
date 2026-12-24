@@ -11,7 +11,7 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(super) enum Rec {
     /// The records after this, up to the next `Tick`, are at this tick.
-    Tick(u32),
+    Tick(u64),
     /// The records after this are this track's.
     Track(u32),
     Note { ch: u8, key: u8, vel: u8, dur: Option<u32> },
@@ -75,7 +75,7 @@ impl Pipe {
     }
 
     /// The next tick with records, if the one before it has been taken.
-    pub(super) fn peek_tick(&mut self) -> Option<u32> {
+    pub(super) fn peek_tick(&mut self) -> Option<u64> {
         match self.peek() {
             Some(Rec::Tick(t)) => Some(t),
             _ => None,
