@@ -5,6 +5,8 @@ use std::path::Path;
 
 use rayon::prelude::*;
 
+mod cut;
+
 // ------------------------------------------------------------------
 // Error Type
 // ------------------------------------------------------------------
@@ -1520,17 +1522,19 @@ impl<'a> Packer<'a> {
         self.cut_after(start);
     }
 
-    /// Chunk boundaries: after a record, when the rolling hash of the bytes since the
-    /// last cut hits the mask (~256 bytes on average), within [MIN, MAX] bytes.
+    /// Chunk boundaries: after a record, where the rolling hash of the last bytes is 0, but not
+    /// before `MIN` bytes. Past `SOFT` bytes, more and more hashes will do, and any at twice
+    /// that. (A passage that repeats often has no 0. Cutting it at a fixed length instead put
+    /// the boundaries anywhere in it, and the same passage was stored many times over.)
     fn cut_after(&mut self, record_start: usize) {
         const MASK: u64 = (1 << 8) - 1;
         const MIN: usize = 64;
-        const MAX: usize = 1024;
+        const SOFT: usize = 512;
         for &b in &self.data[record_start..] {
             self.hash = (self.hash << 1).wrapping_add(GEAR[b as usize]);
         }
         let len = self.data.len();
-        if (len >= MIN && self.hash & MASK == 0) || len >= MAX {
+        if len >= MIN && self.hash & MASK <= (len.saturating_sub(SOFT) / 2) as u64 {
             self.flush();
         }
     }
