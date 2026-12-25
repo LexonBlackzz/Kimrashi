@@ -17,8 +17,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 
-/// Events in a piece: about 4 MB.
-pub(super) const PIECE_EVENTS: u32 = 1 << 20;
+/// Events in a piece: about 1 MB. (Bigger ones are no faster, and take more memory on every thread.)
+pub(super) const PIECE_EVENTS: u32 = 1 << 18;
 
 const SLOTS: usize = 16 * 256;
 
@@ -55,7 +55,7 @@ struct Cutter {
     /// Note-ons so far, and note-offs that ended one: the difference is held.
     opens: PerKey,
     closes: PerKey,
-    /// Earlier cuts that notes may still be held from: `queued` and `opens` there.
+    /// Some of the earlier cuts that notes may still be held from: `queued` and `opens` there.
     earlier: VecDeque<(u64, PerKey)>,
 }
 
@@ -84,7 +84,10 @@ impl Cutter {
         for (held, (opens, closes)) in cut.held.iter_mut().zip(self.opens.iter().zip(self.closes.iter())) {
             *held = opens - closes;
         }
-        self.earlier.push_back((self.queued, self.opens.clone()));
+        // (16 are enough, and a cut's counts take 16 KB)
+        if self.earlier.back().is_none_or(|e| self.queued - e.0 >= self.most_waiting / 16) {
+            self.earlier.push_back((self.queued, self.opens.clone()));
+        }
 
         let (opens, closes) = (&mut *self.opens, &mut *self.closes);
         let (mut left, mut queued, mut last) = (self.piece_events as i64, 0u64, self.last);
@@ -123,7 +126,7 @@ impl Cutter {
 struct Piece<'a> {
     out: Packer<'a>,
     /// That note and everything after it, and the payloads of the SysEx among them.
-    waiting: Vec<Pending>,
+    waiting: VecDeque<Pending>,
     arena: Vec<u8>,
     /// The open notes in `waiting`, in order.
     open: Vec<u32>,
@@ -164,8 +167,8 @@ fn pack_piece<'a, R: Read>(input: &mut Input<R>, cut: Cut, vel_levels: u8, scrat
         }
         true
     })?;
-    let waiting: Vec<Pending> = seq.queue.iter().copied().collect();
-    let open = (0..).zip(&waiting).filter(|(_, p)| p.is_open()).map(|(i, _)| i).collect();
+    let open = (0..).zip(&*seq.queue).filter(|(_, p)| p.is_open()).map(|(i, _)| i).collect();
+    let waiting = if seq.queue.is_empty() { VecDeque::new() } else { std::mem::take(seq.queue) };
     let (arena, note_count, pitch_range, channels) = (std::mem::take(&mut seq.arena), seq.note_count, seq.pitch_range, seq.channels);
     let mut piece = Piece { out, waiting, arena, open, start, ended, foreign, tempos, end_tick: at.tick, note_count, pitch_range, channels };
     if piece.waiting.is_empty() {
@@ -575,6 +578,7 @@ impl<'a> Crew<'a> {
                         window.resize(WINDOW, 0);
                         self.pack_piece(cut, bytes, &mut window, &mut scratch, &mut file)
                     };
+                    scratch.trim();
                     let mut state = track.state.lock().unwrap();
                     let failed = state.error.is_some();
                     match piece {

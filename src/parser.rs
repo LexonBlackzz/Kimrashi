@@ -527,7 +527,8 @@ impl MidiFile {
     /// Open and parse a MIDI file, packing tracks in parallel. Each worker thread reads
     /// one track at a time through a small reused window with its own file handle, so
     /// raw bytes never pile up in memory (even for one huge track) and threads don't
-    /// contend on page faults.
+    /// contend on page faults. Tracks so big that all others would be done long before
+    /// them (bigger than a thread's share of the file) are packed in pieces (see `cut`).
     /// `vel_levels` (1..=127) quantizes velocities: 127 keeps them exact, fewer levels
     /// make running velocity hit more often (1 = every note the same velocity).
     /// `progress` is increased by each track's byte size as it's packed (for a progress bar).
@@ -536,7 +537,19 @@ impl MidiFile {
         vel_levels: u8,
         progress: &Progress,
     ) -> Result<Self, ParseError> {
-        let path = path.as_ref();
+        let threads = rayon::current_num_threads();
+        let giant = |track: usize, file: u64| threads >= SPLIT_THREADS && track >= SPLIT_MIN && track as u64 > file / threads as u64;
+        Self::open_and_parse_with(path.as_ref(), vel_levels, giant, cut::PIECE_EVENTS, progress)
+    }
+
+    /// `giant` says which tracks to cut, by their size and the file's.
+    fn open_and_parse_with(
+        path: &Path,
+        vel_levels: u8,
+        giant: impl Fn(usize, u64) -> bool + Sync,
+        piece_events: u32,
+        progress: &Progress,
+    ) -> Result<Self, ParseError> {
         let file = File::open(path)?;
         let file_bytes = file.metadata()?.len();
 
@@ -582,8 +595,13 @@ impl MidiFile {
         // already keeping the cores busy.
         let threads = rayon::current_num_threads();
         let big = chunks.iter().filter(|c| c.1 >= SPLIT_MIN).count();
-        let can_split = threads >= 4 && big * 4 <= threads;
-        let packed: Vec<Vec<PackedTrack>> = chunks
+        let can_split = threads >= SPLIT_THREADS && big * 4 <= threads;
+        let giant = |len| giant(len, file_bytes);
+        // (The budget only keeps the cutters from running far ahead: pieces stay on disk.)
+        let (budget, unseen) = (ByteBudget::new(LOADING_MAX), Progress::default());
+        let crew = cut::Crew::new(&budget, &dedup, vel_levels, piece_events, Some(path), progress);
+        let crew_threads = if chunks.iter().any(|c| giant(c.1)) { threads } else { 0 };
+        let packed: Vec<Vec<PackedTrack>> = crew.with(crew_threads, || chunks
             .into_par_iter()
             .map_init(
                 || (File::open(path), vec![0u8; WINDOW], Scratch::default()),
@@ -595,11 +613,13 @@ impl MidiFile {
                         let head = FileAt { file, offset, progress: &unseen };
                         spread_over_channels(&mut Input::streaming(window, head, len.min(SNIFF)))
                     };
-                    let mut input = Input::streaming(window, src, len);
                     let packed = if split {
-                        pack_track_split(&mut input, vel_levels, &dedup, SPLIT_BATCH)
+                        pack_track_split(&mut Input::streaming(window, src, len), vel_levels, &dedup, SPLIT_BATCH)
+                    } else if giant(len) {
+                        // (the threads that pack its pieces count what they read, not this one)
+                        crew.pack(&mut Input::streaming(window, cut::OnDisk::new(file, offset, &unseen), len)).map(|t| vec![t])
                     } else {
-                        pack_track(&mut input, vel_levels, scratch, &dedup, None).map(|t| vec![t])
+                        pack_track(&mut Input::streaming(window, src, len), vel_levels, scratch, &dedup, None).map(|t| vec![t])
                     };
                     scratch.trim();
                     let _ = progress.add(8);
@@ -609,7 +629,7 @@ impl MidiFile {
                     packed
                 },
             )
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, _>>())?;
         Ok(Self::assemble(division, packed, dedup, file_bytes, parse_start.elapsed()).with_smpte_tempo(&hdr))
     }
 
@@ -1159,10 +1179,10 @@ struct Scratch {
 }
 
 impl Scratch {
-    /// Drop a queue that a track with a stuck note blew up, instead of keeping that
-    /// capacity on every thread for the rest of the load.
+    /// Drop a queue that long notes blew up, instead of keeping that capacity on every thread
+    /// for the rest of the load.
     fn trim(&mut self) {
-        if self.queue.capacity() > 1 << 22 {
+        if self.queue.capacity() > 1 << 16 {
             self.queue = Default::default();
         }
     }
@@ -1240,13 +1260,16 @@ const MAX_SYSEX_PENDING: usize = 64 << 20;
 /// the oldest open note early, so a note that never ends can't use all the memory.
 const MAX_PENDING: usize = 1 << 24;
 
-/// Window size for reading a track (at least `Input::MIN_WINDOW`).
-const WINDOW: usize = 1 << 20;
+/// Window size for reading a track (at least `Input::MIN_WINDOW`): one for each thread, which
+/// should fit its cache.
+const WINDOW: usize = 1 << 18;
 
 /// Tracks at least this big may be split by channel (see `pack_track_split`), if their
 /// first `SNIFF` bytes show their channels all in use. Events go to a channel's thread
 /// in batches of `SPLIT_BATCH`.
 const SPLIT_MIN: usize = 32 << 20;
+/// Fewer threads than this don't gain from splitting tracks.
+const SPLIT_THREADS: usize = 4;
 const SNIFF: usize = 2 << 20;
 const SPLIT_BATCH: usize = 16384;
 
@@ -2537,7 +2560,18 @@ mod tests {
         std::fs::write(&path, &file).unwrap();
         let progress = Progress::default();
         let from_file = MidiFile::open_and_parse(&path, 127, &progress).unwrap();
-        assert!(progress.bytes.load(std::sync::atomic::Ordering::Relaxed) >= file.len() as u64 - 14 - 3 * 8);
+        let read = progress.bytes.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(read >= file.len() as u64 - 14 - 3 * 8);
+        // Every track cut into pieces: the same, and nothing is counted twice.
+        for piece_events in [1, 50, 1000] {
+            let progress = Progress::default();
+            let m = MidiFile::open_and_parse_with(&path, 127, |_, _| true, piece_events, &progress).unwrap();
+            for (i, want) in wants.iter().enumerate() {
+                assert_eq!(&decode(&m, i), want, "pieces of {piece_events}, track {i}");
+            }
+            assert_eq!((m.note_count, m.end_tick, m.file_bytes), (from_file.note_count, from_file.end_tick, file.len() as u64));
+            assert_eq!((progress.bytes.load(std::sync::atomic::Ordering::Relaxed), m.tracks.len()), (read, 3));
+        }
         let _ = std::fs::remove_file(&path);
         // all tracks pooled; only the biggest packed on the reading thread; all of them
         for pooled_max in [usize::MAX, 1000, 0] {
