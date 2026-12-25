@@ -982,6 +982,16 @@ enum RawEvent<'a> {
     Tempo(u32),
     /// Status (0xF0 or 0xF7) and payload; only for payloads up to `MAX_SYSEX`.
     SysEx(u8, &'a [u8]),
+    /// An event that isn't kept (text, other metas, empty or oversized SysEx): its payload's length.
+    Skipped(usize),
+}
+
+/// What it takes to go on reading a track in its middle, between two events.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct WalkState {
+    /// Tick of the last event read.
+    tick: u64,
+    running: u8,
 }
 
 /// Caps raw track bytes held in memory at once while loading (a single larger track
@@ -1145,8 +1155,6 @@ const GEAR: [u64; 256] = {
 struct Scratch {
     /// Events whose record can't be written yet (see `pack_track`).
     queue: std::collections::VecDeque<Pending>,
-    /// The chunk being written.
-    data: Vec<u8>,
 }
 
 impl Scratch {
@@ -1187,6 +1195,18 @@ impl Pending {
 
     fn new(tick: u64, dur: u32, next: u32, status: u8, d1: u8, d2: u8) -> Self {
         Pending { tick: tick as u32, tick_high: (tick >> 32) as u8, status, d1, d2, dur, next }
+    }
+
+    /// A note without an end so far.
+    #[inline]
+    fn is_open(&self) -> bool {
+        self.dur == OPEN
+    }
+
+    /// Its channel and key: channel * 256 + key.
+    #[inline]
+    fn slot(&self) -> usize {
+        (self.status as usize & 0x0F) << 8 | self.d1 as usize
     }
 
     #[inline]
@@ -1301,6 +1321,11 @@ impl<'a, R: Read> Input<'a, R> {
         Self::streaming(buf, src, UNSIZED)
     }
 
+    /// How many bytes of the track are not read yet (of a track whose length is known).
+    fn remaining(&self) -> usize {
+        self.end - self.pos + self.left
+    }
+
     /// The unread bytes: at least `n` of them unless the track ends first.
     #[inline]
     fn window(&mut self, n: usize) -> Result<&[u8], ParseError> {
@@ -1378,7 +1403,7 @@ struct Packer<'a> {
     dedup: &'a Dedup,
     vel_levels: u8,
     /// The chunk being written.
-    data: &'a mut Vec<u8>,
+    data: Vec<u8>,
     /// Finished chunks (ids from `Dedup::insert`).
     refs: Vec<u32>,
     logical_bytes: u64,
@@ -1392,12 +1417,11 @@ struct Packer<'a> {
 }
 
 impl<'a> Packer<'a> {
-    fn new(dedup: &'a Dedup, vel_levels: u8, data: &'a mut Vec<u8>) -> Self {
-        data.clear();
+    fn new(dedup: &'a Dedup, vel_levels: u8) -> Self {
         Packer {
             dedup,
             vel_levels,
-            data,
+            data: Vec::new(),
             refs: Vec::new(),
             logical_bytes: 0,
             stats: PackStats::default(),
@@ -1407,6 +1431,12 @@ impl<'a> Packer<'a> {
             running_dur: 0,
             hash: 0,
         }
+    }
+
+    /// Start in the middle of a track, after a record at `last_tick`: nothing else is known of
+    /// what came before, so whatever comes next is spelled out (no record has these values).
+    fn start_after(&mut self, last_tick: u64) {
+        (self.last_tick, self.running, self.running_vel, self.running_dur) = (last_tick, 0, 0xFF, u32::MAX);
     }
 
     fn into_track(self, seq: &Sequencer, tempos: Vec<(u64, u32)>, end_tick: u64) -> PackedTrack {
@@ -1425,7 +1455,7 @@ impl<'a> Packer<'a> {
 
     /// Write the record for `p` (its duration, if it's a note, is final).
     fn emit(&mut self, p: &Pending, payload: &[u8]) {
-        let data = &mut *self.data;
+        let data = &mut self.data;
         let delta = p.since(self.last_tick);
         self.last_tick += delta;
         let delta = delta << 2;
@@ -1455,7 +1485,7 @@ impl<'a> Packer<'a> {
         }
 
         let vel = quantize_velocity(p.d2, self.vel_levels);
-        let dur = if p.dur == OPEN { 0 } else { p.dur };
+        let dur = if p.is_open() { 0 } else { p.dur };
         let new_vel = vel != self.running_vel;
         let new_dur = dur != self.running_dur;
         put_vlv(data, delta | new_vel as u64 | (new_dur as u64) << 1);
@@ -1509,7 +1539,7 @@ impl<'a> Packer<'a> {
     fn flush(&mut self) {
         if !self.data.is_empty() {
             self.logical_bytes += self.data.len() as u64;
-            self.refs.push(self.dedup.insert(self.data));
+            self.refs.push(self.dedup.insert(&self.data));
             self.data.clear();
         }
         self.hash = 0;
@@ -1539,29 +1569,33 @@ fn pack_track<R: Read>(
     dedup: &Dedup,
     live: Option<&std::sync::atomic::AtomicU64>,
 ) -> Result<PackedTrack, ParseError> {
-    let Scratch { queue, data } = scratch;
-    let mut out = Packer::new(dedup, vel_levels, data);
-    let mut seq = Sequencer::new(queue);
+    let mut out = Packer::new(dedup, vel_levels);
+    let mut seq = Sequencer::new(&mut scratch.queue);
     let mut tempos = Vec::new();
     // The notes found so far are published every so many events, not every note.
     let mut since = 0u32;
-    let end_tick = walk_raw_track(input, |tick, ev| match ev {
-        RawEvent::Channel { status, d1, d2 } => {
-            seq.event(tick, status, d1, d2, &mut |p, x| out.emit(p, x));
-            since += 1;
-            if since >= 1 << 20 {
-                since = 0;
-                if let Some(l) = live {
-                    l.store(seq.note_count, std::sync::atomic::Ordering::Relaxed);
+    let mut at = WalkState::default();
+    walk_raw_track(input, &mut at, |tick, ev| {
+        match ev {
+            RawEvent::Channel { status, d1, d2 } => {
+                seq.event(tick, status, d1, d2, &mut |p, x| out.emit(p, x));
+                since += 1;
+                if since >= 1 << 20 {
+                    since = 0;
+                    if let Some(l) = live {
+                        l.store(seq.note_count, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             }
+            RawEvent::Tempo(t) => tempos.push((tick, t)),
+            RawEvent::SysEx(status, bytes) => seq.sysex(tick, status, bytes, &mut |p, x| out.emit(p, x)),
+            RawEvent::Skipped(_) => {}
         }
-        RawEvent::Tempo(t) => tempos.push((tick, t)),
-        RawEvent::SysEx(status, bytes) => seq.sysex(tick, status, bytes, &mut |p, x| out.emit(p, x)),
+        true
     })?;
     seq.finish(&mut |p, x| out.emit(p, x));
     out.flush();
-    Ok(out.into_track(&seq, tempos, end_tick))
+    Ok(out.into_track(&seq, tempos, at.tick))
 }
 
 /// Events sent to a channel's thread by `pack_track_split`: the low 32 bits of the tick, and
@@ -1587,8 +1621,8 @@ fn pack_track_split<R: Read>(
             let (tx, rx) = bounded::<Vec<Event>>(4);
             let spare_tx = spare_tx.clone();
             let handle = s.spawn(move || {
-                let (mut queue, mut data) = (Default::default(), Vec::new());
-                let mut out = Packer::new(dedup, vel_levels, &mut data);
+                let mut queue = Default::default();
+                let mut out = Packer::new(dedup, vel_levels);
                 let mut seq = Sequencer::new(&mut queue);
                 for mut events in rx {
                     for &[low, w] in &events {
@@ -1613,17 +1647,21 @@ fn pack_track_split<R: Read>(
             let _ = tx.send(events); // if the thread died, joining it reports why
         };
         let mut tempos = Vec::new();
-        let walked = walk_raw_track(input, |tick, ev| match ev {
-            RawEvent::Channel { status, d1, d2 } => {
-                let ch = status as usize & 0x0F;
-                pending[ch].push([tick as u32, status as u32 | (d1 as u32) << 8 | (d2 as u32) << 16 | ((tick >> 32) as u32) << 24]);
-                if pending[ch].len() >= batch {
-                    let fresh = spare_rx.try_recv().unwrap_or_default();
-                    deal(ch, std::mem::replace(&mut pending[ch], fresh));
+        let mut at = WalkState::default();
+        let walked = walk_raw_track(input, &mut at, |tick, ev| {
+            match ev {
+                RawEvent::Channel { status, d1, d2 } => {
+                    let ch = status as usize & 0x0F;
+                    pending[ch].push([tick as u32, status as u32 | (d1 as u32) << 8 | (d2 as u32) << 16 | ((tick >> 32) as u32) << 24]);
+                    if pending[ch].len() >= batch {
+                        let fresh = spare_rx.try_recv().unwrap_or_default();
+                        deal(ch, std::mem::replace(&mut pending[ch], fresh));
+                    }
                 }
+                RawEvent::Tempo(t) => tempos.push((tick, t)),
+                RawEvent::SysEx(..) | RawEvent::Skipped(_) => {} // no channel to deal it to
             }
-            RawEvent::Tempo(t) => tempos.push((tick, t)),
-            RawEvent::SysEx(..) => {} // no channel to deal it to
+            true
         });
         for (ch, events) in pending.into_iter().enumerate() {
             if !events.is_empty() {
@@ -1633,7 +1671,7 @@ fn pack_track_split<R: Read>(
         // Dropping the senders ends the threads.
         let handles: Vec<_> = workers.into_iter().flatten().map(|(_, h)| h).collect();
         let tracks: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
-        let end_tick = walked?;
+        walked?;
         let mut tracks = tracks
             .into_iter()
             .map(|t| t.map_err(|_| ParseError::from("Packing thread panicked")))
@@ -1643,7 +1681,7 @@ fn pack_track_split<R: Read>(
         }
         tracks[0].tempos = tempos;
         for t in &mut tracks {
-            t.end_tick = end_tick;
+            t.end_tick = at.tick;
         }
         Ok(tracks)
     })
@@ -1655,10 +1693,11 @@ fn pack_track_split<R: Read>(
 fn spread_over_channels<R: Read>(input: &mut Input<R>) -> bool {
     let mut counts = [0u64; 16];
     // A track cut off mid-event is an error we don't care about here.
-    let _ = walk_raw_track(input, |_, ev| {
+    let _ = walk_raw_track(input, &mut WalkState::default(), |_, ev| {
         if let RawEvent::Channel { status, .. } = ev {
             counts[status as usize & 0x0F] += 1;
         }
+        true
     });
     let total: u64 = counts.iter().sum();
     total > 0 && counts.iter().max().copied().unwrap_or(0) * 10 <= total * 6
@@ -1809,20 +1848,26 @@ fn data_byte(status: u8, b: u8) -> u8 {
     if status & 0xE0 == 0x80 { b } else { b & 0x7F }
 }
 
-/// Walk a track, calling `f` for channel events and tempo changes.
-/// Returns the tick of the last event.
+/// Walk a track on from `at`, calling `f` for each event, until `f` returns false: then `input`
+/// and `at` are right behind that event. Returns whether the track is over.
 fn walk_raw_track<R: Read>(
     input: &mut Input<R>,
-    mut f: impl FnMut(u64, RawEvent<'_>),
-) -> Result<u64, ParseError> {
-    let mut abs_tick: u64 = 0;
-    let mut running_status: u8 = 0;
+    at: &mut WalkState,
+    mut f: impl FnMut(u64, RawEvent<'_>) -> bool,
+) -> Result<bool, ParseError> {
+    let WalkState { tick: mut abs_tick, running: mut running_status } = *at;
+    let mut go_on = true;
 
     loop {
+        if !go_on {
+            *at = WalkState { tick: abs_tick, running: running_status };
+            return Ok(false);
+        }
         // Room for any event's fixed part: delta (4), status, type, length (4), tempo (3).
         let w = input.window(16)?;
         if w.is_empty() {
-            return Ok(abs_tick);
+            *at = WalkState { tick: abs_tick, running: running_status };
+            return Ok(true);
         }
         let len = w.len();
 
@@ -1845,8 +1890,11 @@ fn walk_raw_track<R: Read>(
             };
             running_status = status;
             abs_tick = abs_tick.wrapping_add(delta as u64);
-            f(abs_tick, RawEvent::Channel { status, d1, d2 });
+            go_on = f(abs_tick, RawEvent::Channel { status, d1, d2 });
             c = at + used;
+            if !go_on {
+                break;
+            }
         }
         if c > 0 {
             input.pos += c;
@@ -1882,7 +1930,7 @@ fn walk_raw_track<R: Read>(
                     return Err("Unexpected end of track in 2-byte MIDI event".into());
                 }
                 let (d1, d2) = (data_byte(status, w[cursor]), w[cursor + 1] & 0x7F);
-                f(abs_tick, RawEvent::Channel { status, d1, d2 });
+                go_on = f(abs_tick, RawEvent::Channel { status, d1, d2 });
                 cursor += 2;
             }
 
@@ -1891,7 +1939,7 @@ fn walk_raw_track<R: Read>(
                     return Err("Unexpected end of track in 1-byte MIDI event".into());
                 }
                 let d1 = w[cursor] & 0x7F;
-                f(abs_tick, RawEvent::Channel { status, d1, d2: 0 });
+                go_on = f(abs_tick, RawEvent::Channel { status, d1, d2: 0 });
                 cursor += 1;
             }
 
@@ -1902,6 +1950,8 @@ fn walk_raw_track<R: Read>(
                 skip = (sy_len as usize, "Unexpected end of track in sysex");
                 if (1..=MAX_SYSEX).contains(&(sy_len as usize)) {
                     sysex = Some((status, sy_len as usize));
+                } else {
+                    go_on = f(abs_tick, RawEvent::Skipped(sy_len as usize));
                 }
             }
 
@@ -1916,7 +1966,9 @@ fn walk_raw_track<R: Read>(
                 cursor += m_len_len;
                 if meta_type == 0x51 && m_len >= 3 {
                     let d = w.get(cursor..cursor + 3).ok_or("Unexpected end of track in meta data")?;
-                    f(abs_tick, RawEvent::Tempo(u32::from_be_bytes([0, d[0], d[1], d[2]])));
+                    go_on = f(abs_tick, RawEvent::Tempo(u32::from_be_bytes([0, d[0], d[1], d[2]])));
+                } else {
+                    go_on = f(abs_tick, RawEvent::Skipped(m_len as usize));
                 }
                 skip = (m_len as usize, "Unexpected end of track in meta data");
             }
@@ -1929,7 +1981,7 @@ fn walk_raw_track<R: Read>(
         if let Some((status, n)) = sysex {
             let w = input.window(n)?;
             if w.len() >= n {
-                f(abs_tick, RawEvent::SysEx(status, &w[..n]));
+                go_on = f(abs_tick, RawEvent::SysEx(status, &w[..n]));
                 input.pos += n;
             } else {
                 // Longer than the window: gather it piece by piece.
@@ -1943,7 +1995,7 @@ fn walk_raw_track<R: Read>(
                     bytes.extend_from_slice(&w[..take]);
                     input.pos += take;
                 }
-                f(abs_tick, RawEvent::SysEx(status, &bytes));
+                go_on = f(abs_tick, RawEvent::SysEx(status, &bytes));
             }
             continue;
         }
@@ -2207,10 +2259,10 @@ mod tests {
         }
     }
 
-    struct Rng(u64);
+    pub(super) struct Rng(pub u64);
 
     impl Rng {
-        fn below(&mut self, n: u64) -> u64 {
+        pub fn below(&mut self, n: u64) -> u64 {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
@@ -2219,8 +2271,8 @@ mod tests {
     }
 
     /// What a raw track should pack to.
-    struct Expected {
-        records: Vec<(u64, Record)>,
+    pub(super) struct Expected {
+        pub records: Vec<(u64, Record)>,
         tempos: Vec<(u64, u32)>,
         end_tick: u64,
         /// Bit per channel that has any event.
@@ -2230,7 +2282,7 @@ mod tests {
     /// A random raw track (overlapping notes on a few keys, controllers, running status,
     /// tempo, long meta and sysex payloads) and what packing it should give, with the
     /// note-offs paired to note-ons the slow, obvious way.
-    fn random_track(rng: &mut Rng, events: usize) -> (Vec<u8>, Expected) {
+    pub(super) fn random_track(rng: &mut Rng, events: usize) -> (Vec<u8>, Expected) {
         let mut raw = vec![];
         let mut want = Expected { records: vec![], tempos: vec![], end_tick: 0, channels: 0 };
         let mut open: std::collections::HashMap<(u8, u8), std::collections::VecDeque<usize>> = Default::default();
@@ -2314,7 +2366,7 @@ mod tests {
         (raw, want)
     }
 
-    fn decode(m: &MidiFile, i: usize) -> Vec<(u64, Record)> {
+    pub(super) fn decode(m: &MidiFile, i: usize) -> Vec<(u64, Record)> {
         let (mut r, mut out) = (TrackReader::default(), vec![]);
         while let Some((tick, mut rec)) = r.next(m.track(i)) {
             if let Record::Sysex { at, len, status } = &mut rec {
@@ -2412,6 +2464,53 @@ mod tests {
             let t = pack_track(&mut Input::whole(&mut raw), 127, &mut Scratch::default(), &dedup, None).unwrap();
             let m = MidiFile::assemble(96, [vec![t]], dedup, 0, Default::default());
             assert_eq!(decode(&m, 0), want.records, "seed {seed}, whole");
+        }
+    }
+
+    /// Walks `input` from `at`, stopping after `most` events, and notes each event in `out`.
+    fn walk_some<R: Read>(input: &mut Input<R>, at: &mut WalkState, most: usize, out: &mut Vec<(u64, [u32; 4], Vec<u8>)>) -> bool {
+        let mut n = 0;
+        walk_raw_track(input, at, |tick, ev| {
+            out.push(match ev {
+                RawEvent::Channel { status, d1, d2 } => (tick, [0, status as u32, d1 as u32, d2 as u32], vec![]),
+                RawEvent::Tempo(t) => (tick, [1, t, 0, 0], vec![]),
+                RawEvent::SysEx(status, bytes) => (tick, [2, status as u32, 0, 0], bytes.to_vec()),
+                RawEvent::Skipped(len) => (tick, [3, len as u32, 0, 0], vec![]),
+            });
+            n += 1;
+            n < most
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_walk_stopped_anywhere_goes_on_where_it_was() {
+        let mut rng = Rng(0x0DDB_1A5E_5BAD_5EED);
+        for seed in 0..100 {
+            let events = 1 + rng.below(200) as usize;
+            let (raw, want) = random_track(&mut rng, events);
+            for window in [16, 1 << 20] {
+                let (mut buf, mut at, mut whole) = (vec![0; window], WalkState::default(), vec![]);
+                assert!(walk_some(&mut Input::streaming(&mut buf, &raw[..], raw.len()), &mut at, usize::MAX, &mut whole));
+                assert_eq!((whole.len(), at.tick), (events, want.end_tick), "seed {seed}");
+                for most in [1, 2, 7, 100] {
+                    let (mut buf, mut now, mut parts) = (vec![0; window], WalkState::default(), vec![]);
+                    let mut input = Input::streaming(&mut buf, &raw[..], raw.len());
+                    loop {
+                        let over = walk_some(&mut input, &mut now, most, &mut parts);
+                        // Someone who starts here, knowing no more than `now`, reads the rest.
+                        let (mut from, mut rest) = (now, parts.clone());
+                        let left = &raw[raw.len() - input.remaining()..];
+                        assert!(walk_some(&mut Input::streaming(&mut vec![0; window], left, left.len()), &mut from, usize::MAX, &mut rest));
+                        assert!(rest == whole && from == at, "seed {seed}, window {window}, every {most}");
+                        if over {
+                            break;
+                        }
+                        assert_eq!(parts.len() % most, 0);
+                    }
+                    assert!(parts == whole && now == at, "seed {seed}, window {window}, every {most}");
+                }
+            }
         }
     }
 
