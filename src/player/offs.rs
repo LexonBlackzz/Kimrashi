@@ -53,8 +53,8 @@ pub(super) struct Offs {
     free: u32,
     /// Entries in the ring.
     near: usize,
-    /// Those at `horizon` and after. Looked at with `min_key_below` only: `min_key` would move
-    /// it past ticks that can still get note-offs.
+    /// Those at `horizon` and after. Only looked at below `horizon`: past that
+    /// ticks can still get note-offs.
     far: RadixHeap<Off>,
     /// The first tick in `far`, u64::MAX if it is empty: mostly there is no need to look there.
     far_next: u64,

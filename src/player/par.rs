@@ -640,22 +640,24 @@ impl Engine {
         if self.par.is_some() {
             return;
         }
-        let par = Parallel::new(threads, &self.cur.readers);
+        let readers = std::mem::replace(&mut self.pages, Pages::here(&self.song, Vec::new())).finish(&self.song);
+        let par = Parallel::new(threads, &readers);
         {
             let mut parts: Vec<_> = par.parts.iter().map(|p| p.lock().unwrap()).collect();
             for s in 0..SLOTS {
                 let w = &mut parts[par.part_of[s] as usize].skipper;
                 w.keys[s] = self.skipper.keys[s];
             }
-            for (t, ch, key) in self.cur.offs.keys() {
+            for (t, ch, key) in self.offs.keys() {
                 parts[par.part_of[Skipper::slot(ch, key)] as usize].heap.push(t, (ch, key));
             }
-            for (t, i) in self.cur.tracks.items() {
-                par.chunks[par.chunk_of(i as usize)].lock().unwrap().heap.push(t, i);
+            for (i, r) in readers.iter().enumerate() {
+                if let Some(t) = r.peek_tick(self.song.midi.track(i)) {
+                    par.chunks[par.chunk_of(i)].lock().unwrap().heap.push(t, i as u32);
+                }
             }
         }
-        self.cur.offs = Offs::new();
-        self.cur.tracks = RadixHeap::new();
+        self.offs = Offs::new();
         self.par = Some(par);
     }
 
@@ -664,7 +666,7 @@ impl Engine {
     pub(super) fn pending_offs(&self) -> usize {
         match &self.par {
             Some(par) => par.parts.iter().map(|p| p.lock().unwrap().heap.len()).sum(),
-            None => self.cur.offs.pending(),
+            None => self.offs.pending(),
         }
     }
 
@@ -682,19 +684,12 @@ impl Engine {
                 self.skipper.demand[s] += std::mem::take(n);
             }
             for (t, (ch, key)) in std::mem::replace(&mut part.heap, RadixHeap::new()).items() {
-                self.cur.offs.push(t, ch, key);
+                self.offs.push(t, ch, key);
             }
         }
-        for chunk in &par.chunks {
-            let mut chunk = chunk.lock().unwrap();
-            let first = chunk.first;
-            for (i, r) in chunk.readers.iter().enumerate() {
-                self.cur.readers[first + i] = *r;
-            }
-            for (k, i) in std::mem::replace(&mut chunk.heap, RadixHeap::new()).items() {
-                self.cur.tracks.push(k, i);
-            }
-        }
+        // The chunks have the tracks in order.
+        let readers = par.chunks.iter().flat_map(|c| std::mem::take(&mut c.lock().unwrap().readers)).collect();
+        self.pages = Pages::here(&self.song, readers);
     }
 
     /// Seconds each chunk and partition has been busy.
