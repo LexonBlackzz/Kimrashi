@@ -59,8 +59,12 @@ pub struct SchedStats {
     pub ticks_per_sec: u32,
     /// Fraction of wall time spent inside synth calls.
     pub synth_busy: f32,
-    /// Average time per synth call, in nanoseconds.
+    /// Average time per message, in nanoseconds, waiting for the synth included.
     pub synth_ns_per_msg: f32,
+    /// What a message costs without that, and the fraction of wall time spent waiting (see
+    /// `StatsAcc::price`).
+    pub synth_price_ns: f32,
+    pub synth_wait: f32,
     /// Longest time one slice's synth calls took (µs). A synth that blocks
     /// (e.g. a full buffer) shows up here.
     pub worst_batch_us: u32,
@@ -76,17 +80,46 @@ struct StatsAcc {
     msgs: u64,
     ticks: u32,
     synth: Duration,
+    /// The messages and time of the calls longer than `LONG`, which are in the sums above too.
+    long: (u64, Duration),
     worst_batch: Duration,
     sched: Duration,
 }
 
 impl StatsAcc {
+    /// A slice's messages (8,192 or so at most) take a synth less than this, unless its queue is
+    /// full and it makes the player wait.
+    const LONG: Duration = Duration::from_millis(1);
+
+    /// `msgs` messages were handed over in `time`.
+    fn call(&mut self, msgs: usize, time: Duration) {
+        self.msgs += msgs as u64;
+        self.synth += time;
+        self.worst_batch = self.worst_batch.max(time);
+        if time > Self::LONG {
+            self.long.0 += msgs as u64;
+            self.long.1 += time;
+        }
+    }
+
+    /// Nanoseconds a message costs, by the short calls (if there are any), and the time that the
+    /// long ones took beyond that: waiting.
+    fn price(&self) -> (f64, Duration) {
+        let (msgs, time) = match self.msgs - self.long.0 {
+            0 => (self.msgs, self.synth),
+            short => (short, self.synth - self.long.1),
+        };
+        let price = time.as_nanos() as f64 / msgs.max(1) as f64;
+        (price, self.long.1.saturating_sub(Duration::from_nanos((price * self.long.0 as f64) as u64)))
+    }
+
     fn new() -> Self {
         Self {
             started: Instant::now(),
             msgs: 0,
             ticks: 0,
             synth: Duration::ZERO,
+            long: Default::default(),
             worst_batch: Duration::ZERO,
             sched: Duration::ZERO,
         }
@@ -94,7 +127,10 @@ impl StatsAcc {
 
     fn take(&mut self) -> SchedStats {
         let wall = self.started.elapsed().as_secs_f64().max(1e-9);
+        let (price, waited) = self.price();
         let stats = SchedStats {
+            synth_price_ns: price as f32,
+            synth_wait: (waited.as_secs_f64() / wall) as f32,
             msgs_per_sec: (self.msgs as f64 / wall) as u32,
             ticks_per_sec: (self.ticks as f64 / wall) as u32,
             synth_busy: (self.synth.as_secs_f64() / wall) as f32,
@@ -198,7 +234,7 @@ impl StatsLog {
         writeln!(
             file,
             "wall_s,song_s,speed,output,skipping,nps,skipped_nps,polyphony,msgs_per_s,\
-             ticks_per_s,synth_ns_per_msg,synth_busy_pct,worst_batch_us,player_busy_pct,lag_ms,batched"
+             ticks_per_s,synth_ns_per_msg,synth_busy_pct,worst_batch_us,player_busy_pct,lag_ms,batched,synth_wait_pct"
         )?;
         Ok(Self {
             file,
@@ -216,7 +252,7 @@ impl StatsLog {
         // Flushed per row so the file is usable while playing (and after a crash).
         let _ = writeln!(
             self.file,
-            "{:.3},{:.3},{speed},{output},{skipping},{},{},{},{},{},{:.1},{:.2},{},{:.2},{:.3},{}",
+            "{:.3},{:.3},{speed},{output},{skipping},{},{},{},{},{},{:.1},{:.2},{},{:.2},{:.3},{},{:.2}",
             self.started.elapsed().as_secs_f64(),
             t.playback_time_us as f64 / 1e6,
             t.nps,
@@ -230,6 +266,7 @@ impl StatsLog {
             s.sched_busy * 100.0,
             t.lag_us as f64 / 1e3,
             s.batched,
+            s.synth_wait * 100.0,
         )
         .and_then(|_| self.file.flush());
     }
@@ -2079,9 +2116,7 @@ impl Player {
             }
             let done = Instant::now();
             let send_time = done - send_start;
-            acc.synth += send_time;
-            acc.worst_batch = acc.worst_batch.max(send_time);
-            acc.msgs += slice.msgs.len() as u64;
+            acc.call(slice.msgs.len(), send_time);
 
             // What the synth costs, for the skipper's budget (only from slices big
             // enough to measure).
@@ -2200,6 +2235,25 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_for_the_synth_is_not_its_price() {
+        let mut acc = StatsAcc::new();
+        for _ in 0..1000 {
+            acc.call(1000, Duration::from_micros(10));
+        }
+        acc.call(1000, Duration::from_millis(50));
+        let (price, waited) = acc.price();
+        assert!((price - 10.0).abs() < 0.01, "{price}");
+        assert_eq!(waited.as_micros(), 49_990);
+        // A synth that is just slow (WinMM, at a microsecond a message) is not waited for.
+        let mut acc = StatsAcc::new();
+        acc.call(8000, Duration::from_millis(8));
+        assert_eq!(acc.price(), (1000.0, Duration::ZERO));
+        acc.call(100, Duration::from_micros(100));
+        assert_eq!(acc.price(), (1000.0, Duration::ZERO));
+        assert_eq!(StatsAcc::new().price(), (0.0, Duration::ZERO));
+    }
 
     #[test]
     fn seek_chases_sounding_notes() {

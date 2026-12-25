@@ -808,7 +808,7 @@ pub(crate) fn loading_details(ui: &mut egui::Ui, l: &Loading) {
     use std::sync::atomic::Ordering::Relaxed;
     let p = &l.progress;
     let live = p.live_notes.load(Relaxed);
-    let (read, midi, notes) = (p.bytes.load(Relaxed), p.midi_bytes.load(Relaxed), p.notes.load(Relaxed) + live);
+    let (read, midi, notes) = (p.bytes.load(Relaxed), p.midi_bytes.load(Relaxed) + p.live_bytes.load(Relaxed), p.notes.load(Relaxed) + live);
     let done = p.tracks_done.load(Relaxed);
     let total = p.tracks_total.load(Relaxed).max(done); // (a header can undercount)
     let secs_f = l.started.elapsed().as_secs_f64().max(0.001);
@@ -1208,13 +1208,14 @@ FPS: {:>4.1}",
             "
 
 Synth:  {} msg/s, {:.0} ns/msg ({})
-        busy {:.0}%, worst batch {} us
-             Player: busy {:.0}%, {} ticks/s
+        busy {:.0}%, waiting for it {:.0}%, worst batch {} us
+Player: busy {:.0}%, {} ticks/s
 Lag:    {:.1} ms",
             si(telemetry.stats.msgs_per_sec as f64),
-            telemetry.stats.synth_ns_per_msg,
+            telemetry.stats.synth_price_ns,
             if telemetry.stats.batched { "batch call" } else { "per message" },
-            telemetry.stats.synth_busy * 100.0,
+            (telemetry.stats.synth_busy - telemetry.stats.synth_wait) * 100.0,
+            telemetry.stats.synth_wait * 100.0,
             telemetry.stats.worst_batch_us,
             telemetry.stats.sched_busy * 100.0,
             si(telemetry.stats.ticks_per_sec as f64),

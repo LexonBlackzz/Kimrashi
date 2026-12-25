@@ -105,8 +105,10 @@ pub struct Progress {
     /// `archive`), and how many tracks were taken on trust.
     pub verify_all: std::sync::atomic::AtomicBool,
     pub trusted_tracks: std::sync::atomic::AtomicU64,
-    /// Notes found so far in the big track being read on its own (0 between tracks).
+    /// Notes and bytes found so far in the giant tracks under way (not in `notes` and
+    /// `midi_bytes` yet).
     pub live_notes: std::sync::atomic::AtomicU64,
+    pub live_bytes: std::sync::atomic::AtomicU64,
     pub scan_unit: std::sync::atomic::AtomicU64,
     /// An FL project being turned into MIDI (see `archive`): the step under way ("" when
     /// none), how far it is (`flp_done` of `flp_total`: bytes while reading and parsing,
@@ -2626,6 +2628,7 @@ mod tests {
                 }
                 assert_eq!((m.note_count, m.end_tick, m.file_bytes), (from_file.note_count, from_file.end_tick, file.len() as u64));
                 assert_eq!(progress.notes.load(std::sync::atomic::Ordering::Relaxed), m.note_count);
+                assert_eq!(progress.midi_bytes.load(std::sync::atomic::Ordering::Relaxed), file.len() as u64 - 14);
             }
             // Broken off in the middle of any track: an error, and it does end.
             for len in (20..file.len()).step_by(997) {

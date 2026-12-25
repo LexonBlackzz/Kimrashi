@@ -172,7 +172,7 @@ fn load_timeline(path: &str) {
         std::thread::sleep(Duration::from_secs(1));
         let l = |a: &std::sync::atomic::AtomicU64| a.load(Relaxed);
         println!("{:>5.1}s read={:.0}MB midi={:.0}MB tracks={}/{} notes={}M trusted={} scan={:.0}MB live={}M layers={}",
-            start.elapsed().as_secs_f64(), mb(l(&progress.bytes)), mb(l(&progress.midi_bytes)), l(&progress.tracks_done), l(&progress.tracks_total),
+            start.elapsed().as_secs_f64(), mb(l(&progress.bytes)), mb(l(&progress.midi_bytes) + l(&progress.live_bytes)), l(&progress.tracks_done), l(&progress.tracks_total),
             l(&progress.notes) / 1_000_000, l(&progress.trusted_tracks), mb(l(&progress.scan_done)), l(&progress.live_notes) / 1_000_000,
             progress.layers.lock().unwrap());
     }

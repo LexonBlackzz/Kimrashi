@@ -427,8 +427,9 @@ struct State<'a> {
     pieces: Option<u32>,
     /// Jobs not done yet.
     jobs: usize,
-    /// Its share of `Progress::live_notes`.
+    /// Its share of `Progress::live_notes` and `live_bytes`.
     live: u64,
+    bytes: u64,
     error: Option<ParseError>,
 }
 
@@ -484,7 +485,7 @@ impl<'a> Crew<'a> {
 
     /// Pack a track: this thread finds its cuts.
     pub(super) fn pack<S: Reread>(&self, input: &mut Input<S>) -> Result<PackedTrack, ParseError> {
-        let state = State { joiner: Joiner::new(), early: HashMap::new(), pieces: None, jobs: 0, live: 0, error: None };
+        let state = State { joiner: Joiner::new(), early: HashMap::new(), pieces: None, jobs: 0, live: 0, bytes: 0, error: None };
         let track = Arc::new(Joining { state: Mutex::new(state), done: Condvar::new(), failed: AtomicBool::new(false) });
         let cut = self.cut(&track, input);
         let mut state = track.state.lock().unwrap();
@@ -497,6 +498,7 @@ impl<'a> Crew<'a> {
             state = track.done.wait(state).unwrap();
         }
         self.progress.live_notes.fetch_sub(state.live, Relaxed);
+        self.progress.live_bytes.fetch_sub(state.bytes, Relaxed);
         match state.error.take() {
             Some(e) => Err(e),
             None => Ok(std::mem::replace(&mut state.joiner, Joiner::new()).into_track()),
@@ -517,7 +519,12 @@ impl<'a> Crew<'a> {
                 self.budget.release(takes);
                 return Err(STOPPED.into());
             }
-            track.state.lock().unwrap().jobs += 1;
+            self.progress.live_bytes.fetch_add(len as u64, Relaxed);
+            {
+                let mut state = track.state.lock().unwrap();
+                state.jobs += 1;
+                state.bytes += len as u64;
+            }
             self.jobs.lock().unwrap().0.push_back(Job { track: track.clone(), no, work: Work::Pack(cut, bytes, takes) });
             self.more.notify_one();
             if over {
@@ -950,6 +957,31 @@ mod tests {
                     assert_eq!(t.note_count, whole(&raw, 127, &dedup).unwrap().note_count);
                 });
             }
+        });
+    }
+
+    #[test]
+    fn bytes_of_a_track_under_way_are_counted() {
+        within(20, || {
+            let raw = random_track(&mut Rng(0x6006_1331_6006_1331), 3000).0;
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let send = |part: &[u8]| part.chunks(100).for_each(|b| tx.send(Ok(b.to_vec())).unwrap());
+            let (dedup, progress, budget) = (Dedup::new(), Progress::default(), ByteBudget::new(1 << 20));
+            let crew = Crew::new(&budget, &dedup, 127, 20, None, &progress);
+            let live = || progress.live_bytes.load(Relaxed) as usize;
+            let half = raw.len() / 2;
+            send(&raw[..half]);
+            std::thread::scope(|s| {
+                let pack = s.spawn(|| crew.with(3, || crew.pack(&mut Input::streaming(&mut vec![0; 100], Blocks::new(rx, crossbeam_channel::unbounded().0), raw.len()))));
+                // All of what it can have so far, but for a piece and a window.
+                while live() < half - 1000 {
+                    std::thread::yield_now();
+                }
+                assert!(live() <= half);
+                send(&raw[half..]);
+                pack.join().unwrap().unwrap();
+            });
+            assert_eq!((live(), progress.live_notes.load(Relaxed)), (0, 0));
         });
     }
 
