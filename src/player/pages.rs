@@ -44,8 +44,6 @@ pub(super) struct Page {
     pub entries: Vec<Entry>,
     pub keys: Vec<u8>,
     pub sysex: Vec<SysexRef>,
-    /// The tracks read for this page, and where each one's reader stood before it.
-    pub starts: Vec<(u32, TrackReader)>,
 }
 
 impl Page {
@@ -71,6 +69,8 @@ pub(super) struct Maker {
     span: u64,
     want: usize,
     most: usize,
+    /// The tracks read for the page, and where each one's reader stood before it.
+    starts: Vec<(u32, TrackReader)>,
     /// Scratch for putting the entries in order.
     counts: Vec<u32>,
     sorted: Vec<Entry>,
@@ -80,7 +80,7 @@ impl Maker {
     /// `want` notes in the first page, twice as many in each one after it up to `most`.
     pub(super) fn new(song: &SongData, readers: Vec<TrackReader>, want: usize, most: usize) -> Self {
         let next = readers.iter().enumerate().map(|(i, r)| r.peek_tick(song.midi.track(i)).unwrap_or(u64::MAX)).collect();
-        Self { readers, next, soon: Vec::new(), soon_end: 0, span: 256, want, most, counts: Vec::new(), sorted: Vec::new() }
+        Self { readers, next, soon: Vec::new(), soon_end: 0, span: 256, want, most, starts: Vec::new(), counts: Vec::new(), sorted: Vec::new() }
     }
 
     /// Put the next page in `page`, whose buffers are reused. False at the end of the song.
@@ -107,10 +107,10 @@ impl Maker {
                 None => self.span /= 2,
             }
         };
-        for &(i, _) in &page.starts {
+        for &(i, _) in &self.starts {
             self.next[i as usize] = self.readers[i as usize].peek_tick(song.midi.track(i as usize)).unwrap_or(u64::MAX);
         }
-        if page.starts.len() > 1 {
+        if self.starts.len() > 1 {
             self.sort(page);
         }
         if records < self.want / 2 {
@@ -127,7 +127,7 @@ impl Maker {
         page.entries.clear();
         page.keys.clear();
         page.sysex.clear();
-        page.starts.clear();
+        self.starts.clear();
         let end = page.first.saturating_add(self.span);
         // (With a bulk run on top the buffers stay within a power of two, so they don't double.)
         let limit = 2 * self.want.max(16) - 16;
@@ -140,7 +140,7 @@ impl Maker {
                 continue;
             }
             let r = &mut self.readers[i];
-            page.starts.push((i as u32, *r));
+            self.starts.push((i as u32, *r));
             let (first, entries, sysex) = (page.first, &mut page.entries, &mut page.sysex);
             r.read_to(song.midi.track(i), end, &mut page.keys, &mut at, |tick, rec| {
                 let entry = Entry { tick: (tick - first) as u32, track: i as u32, ..Default::default() };
@@ -161,7 +161,7 @@ impl Maker {
                 if self.span == 1 {
                     break;
                 }
-                for &(i, start) in &page.starts {
+                for &(i, start) in &self.starts {
                     self.readers[i as usize] = start;
                 }
                 return None;
@@ -215,7 +215,6 @@ struct Reader {
     /// Played pages, whose buffers it uses again.
     spare: Sender<Page>,
     stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<Maker>>,
 }
 
 impl Drop for Reader {
@@ -241,7 +240,7 @@ impl Pages {
         let (spare, spares) = crossbeam_channel::bounded::<Page>(PAGES_AHEAD + 2);
         let stop = Arc::new(AtomicBool::new(false));
         let (song, flag) = (song.clone(), stop.clone());
-        let thread = thread::Builder::new()
+        thread::Builder::new()
             .name("engine-reader".into())
             .spawn(move || {
                 raise_thread_priority();
@@ -251,10 +250,9 @@ impl Pages {
                         break;
                     }
                 }
-                maker
             })
             .expect("spawn reader thread");
-        self.from = From::Ahead(Reader { rx, spare, stop, thread: Some(thread) });
+        self.from = From::Ahead(Reader { rx, spare, stop });
     }
 
     /// The tick of the next entry (waiting for its page if it has to), None at the end.
@@ -288,30 +286,6 @@ impl Pages {
         true
     }
 
-    /// Every track's reader where the engine stands, which is between two ticks.
-    pub(super) fn finish(mut self, song: &SongData) -> Vec<TrackReader> {
-        let next = self.next_tick(song);
-        // The pages made and not played, and the readers after the last of them.
-        let mut rest = vec![self.page];
-        let mut readers = match self.from {
-            From::Here(maker) => maker.readers,
-            From::Ahead(mut reader) => {
-                reader.stop.store(true, Ordering::Release);
-                rest.extend(reader.rx.iter());
-                reader.thread.take().unwrap().join().expect("reader thread panicked").readers
-            }
-        };
-        let Some(tick) = next else { return readers };
-        let mut seen = vec![false; readers.len()];
-        for &(i, start) in rest.iter().flat_map(|page| &page.starts) {
-            let i = i as usize;
-            if !std::mem::replace(&mut seen[i], true) {
-                readers[i] = start;
-                while readers[i].next_before(song.midi.track(i), tick).is_some() {}
-            }
-        }
-        readers
-    }
 }
 
 #[cfg(test)]

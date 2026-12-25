@@ -263,13 +263,9 @@ impl Offs {
     }
 
     /// Entries, one for all the runs that share it.
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.near + self.far.len()
-    }
-
-    /// Note-offs, at most: a run is counted as 16 (it holds up to that many).
-    pub(super) fn pending(&self) -> usize {
-        self.len() + 16 * (self.runs.len() - self.free_runs.len())
+        self.near + self.far.items().count()
     }
 
     /// Every note-off as (tick, channel, key), in no order.
@@ -367,7 +363,8 @@ mod tests {
             while let Some(tick) = offs.next_below(u64::MAX) {
                 assert_eq!(Some((tick, take(&mut offs))), model.pop_first());
             }
-            assert!(model.is_empty() && offs.len() == 0 && offs.pending() == 0);
+            assert!(model.is_empty() && offs.keys().count() == 0);
+            assert_eq!(offs.free_runs.len(), offs.runs.len(), "runs were not given back");
         }
     }
 

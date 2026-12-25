@@ -264,20 +264,6 @@ impl TrackReader {
         Some((at, self.body(t.store, v, p, end)))
     }
 
-    /// Decode the next record if it is at `tick`; otherwise leave the reader as it is.
-    #[inline]
-    pub fn next_at(&mut self, t: Track, tick: u64) -> Option<Record> {
-        let (pos, end, next_chunk) = self.locate(t)?;
-        let (v, p) = get_vlv(t.store, pos);
-        let at = self.tick.wrapping_add(v >> 2);
-        if at != tick {
-            return None;
-        }
-        self.next_chunk = next_chunk;
-        self.tick = at;
-        Some(self.body(t.store, v, p, end))
-    }
-
     /// Right after a note record: the records that follow it while they are plain notes at
     /// the same tick (two bytes each: no delay, velocity or duration of their own), up to 16
     /// and within the chunk. Consumes them, puts their keys in `keys`, and returns their

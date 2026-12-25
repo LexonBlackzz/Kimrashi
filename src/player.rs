@@ -22,7 +22,6 @@ use pages::Pages;
 
 mod offs;
 mod pages;
-mod par;
 
 pub enum PlayerCommand {
     Play(Arc<SongData>),
@@ -288,10 +287,6 @@ impl<T: Copy> RadixHeap<T> {
         self.buckets[b].push((key as u32, item));
     }
 
-    fn len(&self) -> usize {
-        self.buckets.iter().map(Vec::len).sum::<usize>() + self.far.len()
-    }
-
     /// Every item with its key, in no order.
     fn items(&self) -> impl Iterator<Item = (u64, T)> + '_ {
         self.buckets.iter().flatten().map(|&(low, item)| (self.whole(low), item)).chain(self.far.iter().copied())
@@ -376,9 +371,6 @@ impl<T: Copy> RadixHeap<T> {
         out.extend(self.buckets[0].drain(..).map(|(_, item)| item));
     }
 }
-
-/// A pending note-off: (channel, key).
-type PendingOff = (u8, u8);
 
 /// Playback position: a reader per track, and the note-offs that are due.
 pub(crate) struct Cursor {
@@ -956,18 +948,11 @@ struct Engine {
     /// due at the tick then are of its own zero-length notes, for the next call).
     part: Option<u64>,
     offs_done: bool,
-    /// Notes' slots split over threads (see `par`); while set, note-offs and the skipper's
-    /// per-slot state live there instead of in `offs` and `skipper`.
-    par: Option<par::Parallel>,
-    /// Note-offs at the start of the last `process_tick`'s messages (they go first).
-    off_count: usize,
 }
 
 impl Engine {
     fn new(song: Arc<SongData>, cur: Cursor, skipper: Skipper) -> Self {
         Self {
-            par: None,
-            off_count: 0,
             pages: Pages::here(&song, cur.readers),
             offs: cur.offs,
             song,
@@ -987,7 +972,6 @@ impl Engine {
 
     /// Go on from another position. (The reader thread, if any, is left behind.)
     fn restart(&mut self, cur: Cursor) {
-        self.par = None; // its tracks and slots are the old position's
         self.part = None;
         self.pages = Pages::here(&self.song, cur.readers);
         self.offs = cur.offs;
@@ -998,14 +982,11 @@ impl Engine {
         self.pages.read_ahead(&self.song);
     }
 
-    /// The next tick with anything due, in either mode (the same one again while it is
-    /// unfinished). The note-offs then stand there, so that every one added is at or after it.
+    /// The next tick with anything due (the same one again while it is unfinished). The
+    /// note-offs then stand there, so that every one added is at or after it.
     fn next_tick(&mut self) -> Option<u64> {
         if self.part.is_some() {
             return self.part;
-        }
-        if let Some(par) = &self.par {
-            return par.next_tick();
         }
         let t = self.pages.next_tick(&self.song);
         self.offs.next_below(t.unwrap_or(u64::MAX)).or(t)
@@ -1020,7 +1001,7 @@ impl Engine {
 
     /// `process_tick`, but stopping when `batch` has `most` messages (or up to `PART_OVER`
     /// more, with bulk runs); whether the tick is finished. If not, the next call carries on
-    /// with it, and until it is, only `restart` may change the engine's position or mode.
+    /// with it, and until it is, only `restart` may change the engine's position.
     fn process_part(&mut self, tick: u64, target_us: u64, us_per_tick: f32, batch: &mut Vec<u32>, most: usize) -> bool {
         if self.next_tick() != Some(tick) {
             return true;
@@ -1040,9 +1021,8 @@ impl Engine {
         batch: &mut Vec<u32>,
         mut visit: impl FnMut(u64, usize, bool),
     ) {
-        debug_assert!(self.par.is_none());
         let resumed = self.part.take();
-        let (mut offs_done, mut off_count) = if resumed.is_some() { (self.offs_done, self.off_count) } else { (false, 0) };
+        let mut offs_done = resumed.is_some() && self.offs_done;
         let (song, offs, pages, skipper) = (&*self.song, &mut self.offs, &mut self.pages, &mut self.skipper);
         let interval = skipper.interval_us;
         // All of this is counted here and added up at the end.
@@ -1057,7 +1037,6 @@ impl Engine {
             if going && target_us >= until.us {
                 break;
             }
-            let first = batch.len();
             let mut whole = true;
 
             // Note-offs due now go first, so a key struck again on this tick isn't cut off.
@@ -1099,7 +1078,6 @@ impl Engine {
                     }
                 }
             }
-            off_count += batch.len() - first;
 
             while whole && next == Some(tick) {
                 if batch.len() >= until.part {
@@ -1175,9 +1153,9 @@ impl Engine {
             if resumed.is_some() || batch.len() >= until.msgs {
                 break;
             }
-            (offs_done, off_count, going) = (false, 0, true);
+            (offs_done, going) = (false, true);
         }
-        (self.offs_done, self.off_count) = (offs_done, off_count);
+        self.offs_done = offs_done;
         (self.polyphony, self.peak_polyphony) = (poly, peak);
         self.decoded += decoded;
         self.notes_played += played;
@@ -1193,7 +1171,8 @@ impl Engine {
 /// Returns (notes decoded, notes counting repeated tracks, a hash of every message) so a
 /// change to the engine can be checked to leave its output as it was. `ENGINE_INTERVAL_US`
 /// runs it with note skipping at that interval, `ENGINE_HASH` computes the hash (it costs time),
-/// and `ENGINE_EXACT` keeps the serial engine's note-offs in their own order in it.
+/// `ENGINE_PIPE` reads the tracks on a thread of their own (see `pages`), and `ENGINE_FROM_S`
+/// and `ENGINE_STOP_S` (seconds) run only part of the song.
 pub fn bench_engine(song: &Arc<SongData>) -> (u64, u64, u64, f64) {
     let secs = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<f64>().ok());
     let from = secs("ENGINE_FROM_S").map_or(0, |s| song.tempo.time_to_tick((s * 1e6) as u64));
@@ -1219,56 +1198,22 @@ pub fn bench_engine(song: &Arc<SongData>) -> (u64, u64, u64, f64) {
     eng.skipper.interval_us = std::env::var("ENGINE_INTERVAL_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let hash = std::env::var_os("ENGINE_HASH").is_some();
     let (mut batch, mut h) = (Vec::new(), 0xcbf29ce484222325u64);
-    // `ENGINE_THREADS=n` runs the engine of `par` on n threads, in windows of
-    // `ENGINE_WINDOW_TICKS` (or 6) ticks; its messages are the serial engine's, except that
-    // the note-offs of a tick are by slot (the hash puts the serial ones in that order too).
-    // `ENGINE_FROM_S` and `ENGINE_STOP_S` (seconds) run only part of the song.
-    let threads: usize = std::env::var("ENGINE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let stop = secs("ENGINE_STOP_S").map_or(u64::MAX, |s| song.tempo.time_to_tick((s * 1e6) as u64));
-    let mut feed = |batch: &[u32]| {
-        if hash { for &m in batch { h = (h ^ m as u64).wrapping_mul(0x100000001b3); } }
-    };
-    if threads > 0 {
-        let span: u64 = std::env::var("ENGINE_WINDOW_TICKS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(6);
-        eng.enter_parallel(threads);
-        // Time follows the tick (1 tick = 1 ms), as below.
-        let time = |tick: u64, _seg: &mut usize| (tick * 1000, 1000.0f32);
-        let mut ends = Vec::new();
-        while let Some(first) = eng.next_tick().filter(|&t| t < stop) {
-            batch.clear();
-            ends.clear();
-            eng.process_window(song, first.saturating_add(span.max(1)), &time, &mut batch, &mut ends);
-            feed(&batch);
-        }
-    } else {
-        // `ENGINE_PIPE` reads the tracks on a thread of their own (see `pages`).
-        if std::env::var_os("ENGINE_PIPE").is_some() {
-            eng.read_ahead();
-        }
-        // The hash without `ENGINE_EXACT` sorts each tick's note-offs, so it goes tick by tick.
-        let sorted = hash && std::env::var_os("ENGINE_EXACT").is_none();
-        while let Some(tick) = eng.next_tick().filter(|&t| t < stop) {
-            batch.clear();
-            if !sorted {
-                let until = Until { us: stop.saturating_mul(1000), msgs: MAX_SLICE_MSGS, part: usize::MAX };
-                eng.play(until, |t| (t * 1000, 1000.0), &mut batch, |_, _, _| {});
-                feed(&batch);
-                continue;
+    if std::env::var_os("ENGINE_PIPE").is_some() {
+        eng.read_ahead();
+    }
+    while eng.next_tick().is_some_and(|t| t < stop) {
+        batch.clear();
+        // Time follows the tick (1 tick = 1 ms) so a skip interval means something.
+        let until = Until { us: stop.saturating_mul(1000), msgs: MAX_SLICE_MSGS, part: usize::MAX };
+        eng.play(until, |t| (t * 1000, 1000.0), &mut batch, |_, _, _| {});
+        if hash {
+            for &m in &batch {
+                h = (h ^ m as u64).wrapping_mul(0x100000001b3);
             }
-            // Time follows the tick (1 tick = 1 ms) so a skip interval means something.
-            eng.process_tick(tick, tick * 1000, 1000.0, &mut batch);
-            batch[..eng.off_count].sort_unstable_by_key(|&m| Skipper::slot(m as u8, (m >> 8) as u8));
-            feed(&batch);
         }
     }
     let secs = started.elapsed().as_secs_f64();
-    if let Some(par) = &eng.par {
-        let t = &par.spent;
-        eprintln!("stages (s): parse {:.2}, decide {:.2}, collect {:.2}, emit {:.2}; sent {}",
-            t[0].as_secs_f64(), t[1].as_secs_f64(), t[2].as_secs_f64(), t[3].as_secs_f64(), eng.sent);
-        let (c, p) = eng.busy();
-        eprintln!("busy: chunks {:.2?}, partitions {:.2?}", c, p);
-    }
     (eng.decoded, eng.notes_played, h, secs)
 }
 
@@ -1451,13 +1396,8 @@ struct Decoder {
     seg_idx: usize,
     /// The end of the song was reported (until the next seek).
     ended: bool,
-    /// Threads the engine may use when decoding falls behind the clock (0 = never), and when
-    /// to use them.
-    threads: usize,
-    mode: ModeSwitch,
-    /// The tracks are read on a thread of their own (see `pages`) while serial.
+    /// The tracks are read on a thread of their own (see `pages`).
     reader: bool,
-    ends: Vec<(u64, u32)>,
     /// Since the last finished tick: the notes decoded and sent before it, and the time and
     /// messages of the slices since.
     since: (u64, u64, Duration, usize),
@@ -1471,16 +1411,6 @@ struct Decoder {
     learn_render: bool,
 }
 
-/// Threads for the engine on this machine: it takes half the cores, which a weak machine
-/// can't spare. `KIM_ENGINE_THREADS` overrides (0 = never).
-fn engine_threads() -> usize {
-    if let Some(n) = std::env::var("KIM_ENGINE_THREADS").ok().and_then(|v| v.parse().ok()) {
-        return n;
-    }
-    let cores = thread::available_parallelism().map_or(1, |n| n.get());
-    if cores >= 6 { (cores / 2).clamp(2, 8) } else { 0 }
-}
-
 /// Whether the engine reads the tracks on a thread of its own: it takes one core, which
 /// a machine of 4 can spare. `KIM_ENGINE_READER` overrides (0 = never, 1 = always).
 fn engine_reader() -> bool {
@@ -1488,100 +1418,6 @@ fn engine_reader() -> bool {
         Ok("0") => false,
         Ok("1") => true,
         _ => thread::available_parallelism().map_or(1, |n| n.get()) >= 4,
-    }
-}
-
-/// Slices in a row the decoder is behind the clock before the engine goes parallel (once
-/// it has measured what serial gets through, behind the clock for a whole `MEASURE_LOAD`).
-const GO_PARALLEL_AFTER: u32 = 16;
-/// The engine's speed is measured over this long, in either mode. While parallel, it goes
-/// back to serial when the serial engine would have been busy less than `GO_SERIAL_LOAD`.
-const MEASURE_LOAD: Duration = Duration::from_millis(250);
-const GO_SERIAL_LOAD: f64 = 0.5;
-/// Parallel found slower than serial (behind the clock all along, it decoded less than the
-/// serial engine would have): it isn't tried again for this long, twice as long each time
-/// up to `HOLD_OFF_MOST`, until the next seek.
-const HOLD_OFF_FIRST: Duration = Duration::from_secs(1);
-const HOLD_OFF_MOST: Duration = Duration::from_secs(8);
-/// Measuring periods in a row parallel, at most: then serial again for a while, which
-/// measures its speed anew (the song may have changed since).
-const PROBE_SERIAL_AFTER: u32 = 16;
-
-/// Pending note-offs above which the engine stays in its mode: a switch moves every one
-/// (about 25 ns each), so with a 100 M-note chord it would cost seconds, more than either
-/// mode can win back.
-const SWITCH_MOST_PENDING: usize = 4_000_000;
-
-/// When the engine goes parallel and back. Parallel only pays while one thread can't keep
-/// up: its threads wake for every slice, which costs far more than a sparse slice's notes,
-/// and the skipper reads that cost as the engine's price per note.
-struct ModeSwitch {
-    /// Slices in a row behind the clock.
-    behind: u32,
-    /// Since when the load is measured, the notes decoded by then, and whether every slice
-    /// since was behind the clock.
-    since: Instant,
-    decoded: u64,
-    all_behind: bool,
-    /// No going parallel before this; the next hold-off.
-    hold_until: Instant,
-    hold: Duration,
-    /// Measuring periods since going parallel.
-    windows: u32,
-    /// What a note cost serially (wall ns), from the last period behind the clock all along.
-    serial_ns: Option<f64>,
-}
-
-impl ModeSwitch {
-    fn new(now: Instant) -> Self {
-        Self { behind: 0, since: now, decoded: 0, all_behind: true, hold_until: now, hold: HOLD_OFF_FIRST, windows: 0, serial_ns: None }
-    }
-
-    /// A switch has finished moving the engine's state over, or switching is held off
-    /// (`SWITCH_MOST_PENDING`): measure from now, so neither the move (seconds with 100 M
-    /// notes sounding) nor the held-off stretch is counted for the mode's next decision.
-    fn settled(&mut self, now: Instant, decoded: u64) {
-        (self.since, self.decoded, self.all_behind, self.behind) = (now, decoded, true, 0);
-    }
-
-    /// Before a slice: whether to go parallel (`Some(true)`) or serial (`Some(false)`), given
-    /// the mode, whether the slice is behind the clock and the notes decoded ever.
-    fn step(&mut self, parallel: bool, behind: bool, decoded: u64, now: Instant) -> Option<bool> {
-        self.all_behind &= behind;
-        let wall = now.saturating_duration_since(self.since);
-        let measured = wall >= MEASURE_LOAD;
-        let notes = decoded - self.decoded;
-        if measured {
-            (self.since, self.decoded) = (now, decoded);
-        }
-        if !parallel {
-            self.behind = if behind { self.behind + 1 } else { 0 };
-            if measured {
-                // Behind all along, the engine was busy all along: its speed.
-                self.serial_ns = (self.all_behind && notes > 0).then(|| wall.as_nanos() as f64 / notes as f64);
-                self.all_behind = true;
-            }
-            if self.behind < GO_PARALLEL_AFTER || now < self.hold_until || self.serial_ns.is_none() {
-                return None;
-            }
-            (self.behind, self.since, self.decoded, self.all_behind, self.windows) = (0, now, decoded, true, 0);
-            return Some(true);
-        }
-        if !measured {
-            return None;
-        }
-        let load = notes as f64 * self.serial_ns.unwrap_or(0.0) / wall.as_nanos() as f64;
-        let slower = self.all_behind && load < 1.0;
-        (self.all_behind, self.windows) = (true, self.windows + 1);
-        if slower {
-            self.hold_until = now + self.hold;
-            self.hold = (self.hold * 2).min(HOLD_OFF_MOST);
-        }
-        let serial = slower || load < GO_SERIAL_LOAD || self.windows >= PROBE_SERIAL_AFTER;
-        if serial {
-            self.serial_ns = None; // measured anew before going parallel again
-        }
-        serial.then_some(false)
     }
 }
 
@@ -1604,7 +1440,7 @@ impl Decoder {
         let (cmd_tx, cmds) = crossbeam_channel::unbounded();
         let (out, slices) = crossbeam_channel::bounded(SLICES_IN_FLIGHT);
         let (spare_tx, spare) = crossbeam_channel::bounded(SLICES_IN_FLIGHT * 2);
-        let d = Decoder { song, eng, cmds, out, spare, clock, feedback, epoch: 0, costs: Costs::default(), seg_idx: 0, ended: false, threads: engine_threads(), reader: engine_reader(), mode: ModeSwitch::new(Instant::now()), ends: Vec::new(), since: Default::default(), render_ns: 0.0, render_calm: 0, synth_seq: 0, learn_render: std::env::var("KIM_SYNTH_FEEDBACK").map_or(true, |v| v != "0") };
+        let d = Decoder { song, eng, cmds, out, spare, clock, feedback, epoch: 0, costs: Costs::default(), seg_idx: 0, ended: false, reader: engine_reader(), since: Default::default(), render_ns: 0.0, render_calm: 0, synth_seq: 0, learn_render: std::env::var("KIM_SYNTH_FEEDBACK").map_or(true, |v| v != "0") };
         thread::Builder::new().name("player-decode".into()).spawn(move || {
             raise_thread_priority();
             d.run()
@@ -1617,7 +1453,6 @@ impl Decoder {
         match cmd {
             ToDecoder::Seek { epoch, cursor, chase, started, time_us } => {
                 self.epoch = epoch;
-                self.mode = ModeSwitch::new(Instant::now());
                 self.eng.restart(cursor);
                 self.eng.notes_played = started;
                 self.eng.polyphony = chase.len() as u32;
@@ -1775,31 +1610,6 @@ impl Decoder {
                 thread::sleep(Duration::from_micros(wait.clamp(200, 2_000)));
                 continue;
             }
-            // Behind the clock: the engine alone is not keeping up, so give it threads; back
-            // to one once that would do. (Not in the middle of a tick.)
-            let may_switch = self.threads > 0 && !resumed;
-            if may_switch && self.eng.pending_offs() > SWITCH_MOST_PENDING {
-                self.mode.settled(Instant::now(), self.eng.decoded);
-            } else if may_switch {
-                let parallel = self.eng.par.is_some();
-                let switch = self.mode.step(parallel, first_us <= now_us, self.eng.decoded, Instant::now());
-                match switch {
-                    Some(true) => {
-                        self.eng.enter_parallel(self.threads);
-                    }
-                    Some(false) => {
-                        self.eng.leave_parallel();
-                        if self.reader {
-                            self.eng.read_ahead();
-                        }
-                    }
-                    None => {}
-                }
-                if switch.is_some() {
-                    self.mode.settled(Instant::now(), self.eng.decoded);
-                }
-            }
-
             let start = Instant::now();
             let mut slice = self.fresh();
             self.costs.speed = speed;
@@ -1807,7 +1617,7 @@ impl Decoder {
             let lag_us = self.feedback.lag_us.load(Ordering::Relaxed);
             self.learn_render_cost();
             self.costs.synth_ns = self.costs.synth_ns.max(self.render_ns);
-            self.eng.regulate(lag_us, start, self.costs);
+            self.eng.skipper.regulate(lag_us, start, self.costs);
             if !resumed {
                 self.since = (self.eng.decoded, self.eng.sent, Duration::ZERO, 0);
             }
@@ -1815,37 +1625,22 @@ impl Decoder {
             // Song time moves faster than wall time when sped up, and a slice is one send.
             let span = (SLICE_SPAN_US as f64 * speed.max(1.0)) as u64;
             (slice.first_us, slice.resumed) = (first_us, resumed);
-            if self.eng.par.is_some() {
-                let limit_us = (first_us + span).min(now_us.saturating_add(ahead));
-                let end_tick = tempo.time_to_tick(limit_us).max(tick + 1);
-                let time = |t: u64, seg: &mut usize| (tempo.tick_to_time_with_cache(t, seg), tempo.us_per_tick(*seg));
-                self.ends.clear();
-                self.eng.process_window(&self.song, end_tick, &time, &mut slice.msgs, &mut self.ends);
-                slice.ticks += self.ends.len() as u32;
+            let until = Until {
+                us: (first_us + span).min(now_us.saturating_add(ahead).saturating_add(1)),
+                msgs: MAX_SLICE_MSGS,
+                part: MAX_PART_MSGS,
+            };
+            let seg = &mut self.seg_idx;
+            let time = |t: u64| {
+                let us = tempo.tick_to_time_with_cache(t, seg);
+                (us, tempo.us_per_tick(*seg))
+            };
+            self.eng.play(until, time, &mut slice.msgs, |us, end, whole| {
+                slice.ticks += whole as u32;
                 if timed {
-                    for &(t, end) in &self.ends {
-                        let off = (tempo.tick_to_time_with_cache(t, &mut self.seg_idx) - first_us).min(u32::MAX as u64) as u32;
-                        slice.times.push((off, end));
-                    }
+                    slice.times.push(((us - first_us).min(u32::MAX as u64) as u32, end as u32));
                 }
-            } else {
-                let until = Until {
-                    us: (first_us + span).min(now_us.saturating_add(ahead).saturating_add(1)),
-                    msgs: MAX_SLICE_MSGS,
-                    part: MAX_PART_MSGS,
-                };
-                let seg = &mut self.seg_idx;
-                let time = |t: u64| {
-                    let us = tempo.tick_to_time_with_cache(t, seg);
-                    (us, tempo.us_per_tick(*seg))
-                };
-                self.eng.play(until, time, &mut slice.msgs, |us, end, whole| {
-                    slice.ticks += whole as u32;
-                    if timed {
-                        slice.times.push(((us - first_us).min(u32::MAX as u64) as u32, end as u32));
-                    }
-                });
-            }
+            });
             std::mem::swap(&mut self.eng.sysex, &mut slice.sysex);
             self.eng.sysex.clear();
             slice.own = start.elapsed();
@@ -2405,75 +2200,6 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Steps the switch every 500 µs, `per_slice` notes a slice, behind the clock or not,
-    /// until it says something or `limit_us` passes; how long that took.
-    fn mode_until(m: &mut ModeSwitch, parallel: bool, behind: bool, per_slice: u64, clock: &mut (u64, u64), limit_us: u64) -> Option<(bool, u64)> {
-        let t0 = mode_epoch();
-        let start = clock.0;
-        while clock.0 - start < limit_us {
-            (clock.0, clock.1) = (clock.0 + 500, clock.1 + per_slice);
-            if let Some(go) = m.step(parallel, behind, clock.1, t0 + Duration::from_micros(clock.0)) {
-                return Some((go, clock.0 - start));
-            }
-        }
-        None
-    }
-
-    fn mode_epoch() -> Instant {
-        static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        *T0.get_or_init(Instant::now)
-    }
-
-    #[test]
-    fn the_engine_goes_parallel_only_while_serial_cannot_keep_up() {
-        let window = MEASURE_LOAD.as_micros() as u64;
-        let mut clock = (0, 0);
-        let mut m = ModeSwitch::new(mode_epoch());
-        // On time: never.
-        assert_eq!(mode_until(&mut m, false, false, 50_000, &mut clock, 2_000_000), None);
-        // Behind, now and then on time again: not while no whole period was behind.
-        for _ in 0..8 {
-            assert_eq!(mode_until(&mut m, false, true, 50_000, &mut clock, window / 2), None);
-            assert_eq!(mode_until(&mut m, false, false, 50_000, &mut clock, 500), None);
-        }
-        // Behind for good: parallel once a whole period behind has measured serial's speed.
-        let (go, took) = mode_until(&mut m, false, true, 50_000, &mut clock, 2_000_000).unwrap();
-        assert!(go && took <= window * 2 + 500, "parallel after {took} µs");
-
-        // Dense: 80M notes/s at 10 ns each (as serial measured) is more than one thread does
-        // in that time, so it stays parallel, though it keeps up.
-        assert_eq!(mode_until(&mut m, true, false, 40_000, &mut clock, 1_000_000), None);
-        // Slices keep coming every 500 µs, but with 2M notes/s the serial engine would be
-        // 2% busy: back to serial within the measuring period, though it never waits long.
-        let (go, took) = mode_until(&mut m, true, false, 1_000, &mut clock, 1_000_000).expect("still parallel after a second of light load");
-        assert!(!go && took <= window * 2 + 500, "took {took} µs");
-    }
-
-    #[test]
-    fn the_engine_leaves_a_parallel_mode_slower_than_serial_and_waits_before_trying_again() {
-        let window = MEASURE_LOAD.as_micros() as u64;
-        let mut clock = (0, 0);
-        let mut m = ModeSwitch::new(mode_epoch());
-        // Serial does 100M notes/s (50k a slice), behind the clock all along.
-        assert_eq!(mode_until(&mut m, false, true, 50_000, &mut clock, 2_000_000).map(|x| x.0), Some(true));
-        // Faster (150M notes/s): parallel until it is time to measure serial again.
-        let (go, took) = mode_until(&mut m, true, true, 75_000, &mut clock, 10_000_000).unwrap();
-        let probe = window * PROBE_SERIAL_AFTER as u64;
-        assert!(!go && took >= probe && took <= probe + 20_000, "measured serial again after {took} µs");
-        // No hold-off after that: parallel again once serial is measured.
-        assert_eq!(mode_until(&mut m, false, true, 50_000, &mut clock, window * 2 + 500).map(|x| x.0), Some(true));
-        for hold in [HOLD_OFF_FIRST, HOLD_OFF_FIRST * 2] {
-            let hold = hold.as_micros() as u64;
-            // Behind all along, yet through 30M notes/s: back to serial soon.
-            let (go, took) = mode_until(&mut m, true, true, 15_000, &mut clock, 1_000_000).expect("still parallel after a second of it being slower");
-            assert!(!go && took <= window * 2 + 500);
-            // Behind again, but parallel was just found slower: not before the hold-off,
-            // which doubles each time.
-            assert_eq!(mode_until(&mut m, false, true, 50_000, &mut clock, hold - 1_000), None);
-            assert_eq!(mode_until(&mut m, false, true, 50_000, &mut clock, window + 1_000).map(|x| x.0), Some(true));
-        }
-    }
 
     #[test]
     fn seek_chases_sounding_notes() {
@@ -3134,7 +2860,7 @@ mod tests {
                         assert!(part.len() < most.saturating_add(PART_OVER), "{} messages in a part", part.len());
                         msgs.extend_from_slice(&part);
                         if whole {
-                            ticks.push((tick, msgs.len(), eng.off_count));
+                            ticks.push((tick, msgs.len()));
                         }
                     }
                     (msgs, eng.sysex, ticks, eng.skipper.skipped, eng.notes_played, eng.peak_polyphony, eng.polyphony)
@@ -3223,7 +2949,7 @@ mod tests {
         let spare = crossbeam_channel::bounded(1).1;
         let d = Decoder {
             song: song.clone(), eng: new_eng(), cmds, out, spare, clock, feedback: feedback.clone(), epoch: 0, costs: Costs::default(),
-            seg_idx: 0, ended: false, threads: 0, mode: ModeSwitch::new(Instant::now()), reader: true, ends: vec![],
+            seg_idx: 0, ended: false, reader: true,
             since: Default::default(), render_ns: 0.0, render_calm: 0, synth_seq: 0, learn_render: false,
         };
         let decoder = thread::spawn(move || d.run());
@@ -3258,70 +2984,6 @@ mod tests {
         assert!(got == want, "{} messages instead of {}", got.len(), want.len());
         drop(cmd_tx);
         decoder.join().unwrap();
-    }
-
-    /// Read the tracks here from now on; where each one's reader stands.
-    fn read_here(eng: &mut Engine) -> Vec<TrackReader> {
-        let song = eng.song.clone();
-        let readers = std::mem::replace(&mut eng.pages, Pages::here(&song, vec![])).finish(&song);
-        eng.pages = Pages::here(&song, readers.clone());
-        readers
-    }
-
-    /// Where the tracks stand with everything before the engine's next entry read.
-    fn where_it_stands(eng: &mut Engine) -> String {
-        let next = eng.pages.next_tick(&eng.song).unwrap_or(u64::MAX);
-        format!("{:?}", Cursor::seek(&eng.song, next).cursor.readers)
-    }
-
-    /// The reader hands a dense tick over in several pages, and is stopped with some of them
-    /// handed over and the rest unread: the tracks must come back where the engine stands.
-    #[test]
-    fn leaving_the_reader_inside_a_dense_tick_hands_back_the_start_of_it() {
-        let song = chord_song();
-        let new_eng = || Engine::new(song.clone(), Cursor::seek(&song, 0).cursor, Skipper::new(0, true));
-        // Leave before the `leave`th tick, then play the rest; 0 = never entered.
-        let play = |leave: usize, wait: bool| {
-            let mut eng = new_eng();
-            if leave > 0 {
-                eng.read_ahead();
-            }
-            let (mut msgs, mut n) = (vec![], 0);
-            while let Some(tick) = eng.next_tick() {
-                n += 1;
-                if n == leave {
-                    if wait {
-                        thread::sleep(Duration::from_millis(30)); // the reader fills its pages
-                    }
-                    let want = where_it_stands(&mut eng);
-                    assert!(format!("{:?}", read_here(&mut eng)) == want, "left at {leave}: the tracks are elsewhere");
-                }
-                eng.process_tick(tick, 0, 0.0, &mut msgs);
-            }
-            (msgs, n)
-        };
-        let (want, ticks) = play(0, false);
-        for leave in 1..=ticks {
-            for wait in [false, true] {
-                assert!(play(leave, wait).0 == want, "left at {leave}: the messages differ");
-            }
-        }
-        // And wherever it has got to in the first of the dense ticks, with the engine right before
-        // it (any earlier, and the pages of the ticks between say where the tracks were).
-        for step in 0..400 {
-            let mut eng = new_eng();
-            eng.read_ahead();
-            for _ in 0..2 {
-                let tick = eng.next_tick().unwrap();
-                eng.process_tick(tick, 0, 0.0, &mut vec![]);
-            }
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_micros(5 * step) {
-                std::hint::spin_loop();
-            }
-            let want = where_it_stands(&mut eng);
-            assert!(format!("{:?}", read_here(&mut eng)) == want, "left after {} us: the tracks are elsewhere", 5 * step);
-        }
     }
 
     #[test]
@@ -3441,57 +3103,19 @@ mod tests {
     }
 
     #[test]
-    fn leaving_the_reader_before_taking_anything_hands_back_the_start() {
-        // The reader is stopped wherever it is, often mid-tick: whatever it read, nothing
-        // was taken, so every track must come back where it started. One note a track, at
-        // ticks of their own.
-        let mut file = b"MThd".to_vec();
-        file.extend_from_slice(&[0, 0, 0, 6, 0, 1, 0x4E, 0x20, 0, 96]); // 20000 tracks
-        for i in 0..20_000u32 {
-            let d = [(i >> 14) as u8 | 0x80, (i >> 7) as u8 | 0x80, i as u8 & 0x7F];
-            let mut trk = d.to_vec();
-            trk.extend_from_slice(&[0x90, 60, 100, 1, 0x80, 60, 0, 0, 0xFF, 0x2F, 0]);
-            file.extend_from_slice(b"MTrk");
-            file.extend_from_slice(&(trk.len() as u32).to_be_bytes());
-            file.extend_from_slice(&trk);
-        }
-        let path = std::env::temp_dir().join(format!("kimrashi_sparse_{}.mid", std::process::id()));
-        std::fs::write(&path, file).unwrap();
-        let song = SongData::load(&path, 127, &Default::default()).unwrap();
-        let _ = std::fs::remove_file(&path);
-        let want = format!("{:?}", Cursor::seek(&song, 0).cursor.readers);
-        for _ in 0..20 {
-            let mut eng = Engine::new(song.clone(), Cursor::seek(&song, 0).cursor, Skipper::new(0, true));
-            eng.read_ahead();
-            assert!(format!("{:?}", read_here(&mut eng)) == want);
-        }
-    }
-
-    #[test]
     fn the_engine_reading_on_a_thread_of_its_own_sends_exactly_the_same() {
         let (random, _) = load_random_song("pipe");
         for (name, song) in [("runs", runs_song()), ("random", random), ("chords", chord_song()), ("dense", dense_song("ahead", 5))] {
             for interval in [0, 250, 800] {
-                // Piped from the start, and also leaving the reader and taking it back every
-                // `toggle` ticks (0 = never).
-                let play = |piped: bool, toggle: u32| {
+                let play = |piped: bool| {
                     let mut eng = Engine::new(song.clone(), Cursor::seek(&song, 0).cursor, Skipper::new(0, true));
                     eng.skipper.interval_us = interval;
                     if piped {
                         eng.read_ahead();
                     }
                     let (mut msgs, mut sysex) = (vec![], vec![]);
-                    let (mut per, mut n, mut ahead) = (vec![], 0, piped);
+                    let mut per = vec![];
                     while let Some(tick) = eng.next_tick() {
-                        n += 1;
-                        if piped && toggle > 0 && n % toggle == 0 {
-                            if ahead {
-                                read_here(&mut eng);
-                            } else {
-                                eng.read_ahead();
-                            }
-                            ahead = !ahead;
-                        }
                         let n0 = msgs.len();
                         eng.process_tick(tick, tick as u64 * 100, 100.0, &mut msgs);
                         per.push((tick, msgs[n0..].to_vec()));
@@ -3499,74 +3123,14 @@ mod tests {
                     }
                     (msgs, sysex, eng.skipper.skipped, eng.notes_played, eng.peak_polyphony, eng.polyphony, per)
                 };
-                let want = play(false, 0);
+                let want = play(false);
                 assert!(want.0.len() > 1000, "{name}");
-                for toggle in [0, 37] {
-                    let got = play(true, toggle);
-                    // The first tick that differs, to see what went wrong.
-                    if let Some(i) = want.6.iter().zip(&got.6).position(|(a, b)| a != b) {
-                        panic!("{name}, interval {interval}, toggle {toggle}: {:?} played as {:?}", want.6[i], got.6[i]);
-                    }
-                    assert!(want == got, "{name}, interval {interval}, toggle {toggle}");
+                let got = play(true);
+                // The first tick that differs, to see what went wrong.
+                if let Some(i) = want.6.iter().zip(&got.6).position(|(a, b)| a != b) {
+                    panic!("{name}, interval {interval}: {:?} played as {:?}", want.6[i], got.6[i]);
                 }
-            }
-        }
-    }
-
-    /// What the engine sends for the whole song, 100 us a tick, with a skip interval; the
-    /// parallel engine in windows of `span` ticks (0 = the serial one) and switching to the
-    /// other every `toggle` windows (0 = never). Note-offs of a tick are by slot, as the
-    /// parallel engine has them.
-    fn engine_stream(song: &Arc<SongData>, interval: u64, threads: usize, span: u64, toggle: u32, eager: bool) -> (Vec<u32>, Vec<SysexRef>, u64, u32) {
-        let mut eng = Engine::new(song.clone(), Cursor::seek(song, 0).cursor, Skipper::new(0, true));
-        eng.skipper.interval_us = interval;
-        let (mut all, mut batch, mut ends) = (vec![], vec![], vec![]);
-        let time = |tick: u64, _: &mut usize| (tick * 100, 100.0f32);
-        if span > 0 && toggle == 0 {
-            eng.enter_parallel(threads);
-            eng.par.as_mut().unwrap().eager = eager;
-        }
-        let mut step = 0;
-        while let Some(first) = eng.next_tick() {
-            step += 1;
-            if toggle > 0 && step % toggle == 0 {
-                if eng.par.is_some() {
-                    eng.leave_parallel()
-                } else {
-                    eng.enter_parallel(threads);
-                    eng.par.as_mut().unwrap().eager = eager;
-                }
-            }
-            batch.clear();
-            if eng.par.is_some() {
-                ends.clear();
-                eng.process_window(song, first + span.max(1), &time, &mut batch, &mut ends);
-                assert!(ends.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1));
-                assert_eq!(ends.last().map_or(0, |e| e.1) as usize, batch.len());
-            } else {
-                eng.process_tick(first, first as u64 * 100, 100.0, &mut batch);
-                batch[..eng.off_count].sort_unstable_by_key(|&m| Skipper::slot(m as u8, (m >> 8) as u8));
-            }
-            all.extend_from_slice(&batch);
-        }
-        eng.leave_parallel();
-        (all, eng.sysex, eng.notes_played, eng.polyphony)
-    }
-
-    #[test]
-    fn the_parallel_engine_sends_what_the_serial_one_does() {
-        let song = dense_song("par", 7);
-        for interval in [0, 600, 2_000] {
-            let want = engine_stream(&song, interval, 1, 0, 0, false);
-            assert!(want.0.len() > 2_000 && !want.1.is_empty(), "{}", want.0.len());
-            if interval > 0 {
-                assert!(want.0.len() < engine_stream(&song, 0, 1, 0, 0, false).0.len(), "nothing was skipped");
-            }
-            for (threads, span, toggle) in [(1, 1, 0), (3, 1, 0), (3, 4, 0), (4, 25, 0), (8, 1000, 0), (3, 3, 5), (2, 20, 2)] {
-                for eager in [false, true] {
-                    let got = engine_stream(&song, interval, threads, span, toggle, eager);
-                    assert!(got == want, "interval {interval}, {threads} threads, windows of {span} ticks, toggling every {toggle}, eager {eager}");
-                }
+                assert!(want == got, "{name}, interval {interval}");
             }
         }
     }
@@ -3752,29 +3316,16 @@ mod tests {
         let ons = |us: u64, msgs: &[u32], got: &mut Vec<(u64, u8)>| {
             got.extend(msgs.iter().filter(|&&m| m & 0xF0 == 0x90).map(|&m| (us, (m >> 8) as u8)));
         };
-        for mode in ["serial", "reader", "parallel"] {
+        for mode in ["here", "reader"] {
             let mut eng = Engine::new(song.clone(), Cursor::seek(&song, 0).cursor, Skipper::new(0, true));
-            match mode {
-                "reader" => eng.read_ahead(),
-                "parallel" => eng.enter_parallel(3),
-                _ => {}
+            if mode == "reader" {
+                eng.read_ahead();
             }
-            let (mut got, mut msgs, mut ends) = (vec![], vec![], vec![]);
-            let time = |t, seg: &mut usize| (tempo.tick_to_time_with_cache(t, seg), tempo.us_per_tick(*seg));
+            let (mut got, mut msgs) = (vec![], vec![]);
             while let Some(tick) = eng.next_tick() {
                 msgs.clear();
-                ends.clear();
-                if mode == "parallel" {
-                    eng.process_window(&song, tick + 1_000, &time, &mut msgs, &mut ends);
-                } else {
-                    eng.process_tick(tick, 0, 0.0, &mut msgs);
-                    ends.push((tick, msgs.len() as u32));
-                }
-                let mut from = 0;
-                for &(t, to) in &ends {
-                    ons(time(t, &mut 0).0, &msgs[from..to as usize], &mut got);
-                    from = to as usize;
-                }
+                eng.process_tick(tick, 0, 0.0, &mut msgs);
+                ons(tempo.tick_to_time_with_cache(tick, &mut 0), &msgs, &mut got);
                 assert!(got.len() <= want.len(), "{mode}: notes are played again");
             }
             assert_eq!(got, want, "{mode}");
@@ -3822,7 +3373,7 @@ mod tests {
                 }
                 let least = model.first_key_value().map(|(&k, _)| k);
                 assert_eq!(heap.peek_min(), least);
-                assert_eq!(heap.len(), model.values().map(Vec::len).sum::<usize>());
+                assert_eq!(heap.items().count(), model.values().map(Vec::len).sum::<usize>());
                 let limit = now + rnd(spread);
                 let below = heap.min_key_below(limit);
                 assert_eq!(below, least.filter(|&k| k < limit), "below {limit}");
