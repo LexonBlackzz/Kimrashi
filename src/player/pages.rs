@@ -16,6 +16,8 @@ pub(super) const NOTES_FIRST: usize = 4_096;
 pub(super) const NOTES_MOST: usize = 16_384;
 /// Pages the reader thread may be ahead.
 pub(super) const PAGES_AHEAD: usize = 8;
+/// Pages between two looks at every track (see `Maker::soon`).
+const SOON_PAGES: u64 = 64;
 
 /// A run of 1 to 16 notes of a track that share all but their key, or one other record.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -61,6 +63,10 @@ pub(super) struct Maker {
     readers: Vec<TrackReader>,
     /// The tick of each track's next record, u64::MAX if it has none.
     next: Vec<u64>,
+    /// The tracks whose next record is before `soon_end`, in order. A song can have tens of
+    /// thousands of tracks and a page notes of a few hundred, so only these are looked at.
+    soon: Vec<u32>,
+    soon_end: u64,
     /// Ticks to put in a page, and notes wanted in it, now and at most.
     span: u64,
     want: usize,
@@ -74,16 +80,26 @@ impl Maker {
     /// `want` notes in the first page, twice as many in each one after it up to `most`.
     pub(super) fn new(song: &SongData, readers: Vec<TrackReader>, want: usize, most: usize) -> Self {
         let next = readers.iter().enumerate().map(|(i, r)| r.peek_tick(song.midi.track(i)).unwrap_or(u64::MAX)).collect();
-        Self { readers, next, span: 256, want, most, counts: Vec::new(), sorted: Vec::new() }
+        Self { readers, next, soon: Vec::new(), soon_end: 0, span: 256, want, most, counts: Vec::new(), sorted: Vec::new() }
     }
 
     /// Put the next page in `page`, whose buffers are reused. False at the end of the song.
     pub(super) fn fill(&mut self, song: &SongData, page: &mut Page) -> bool {
-        // A pass over every track for each page: next to reading them it is nothing, even with
-        // tens of thousands.
-        page.first = self.next.iter().copied().min().unwrap_or(u64::MAX);
-        if page.first == u64::MAX {
-            return false;
+        let (next, soon_end) = (&self.next, self.soon_end);
+        page.first = u64::MAX;
+        self.soon.retain(|&i| {
+            page.first = page.first.min(next[i as usize]);
+            next[i as usize] < soon_end
+        });
+        // (The page may be up to `span` long, but no longer: it only gets shorter below.)
+        if self.soon.is_empty() || page.first.saturating_add(self.span) > soon_end {
+            page.first = next.iter().copied().min().unwrap_or(u64::MAX);
+            if page.first == u64::MAX {
+                return false;
+            }
+            self.soon_end = page.first.saturating_add(self.span * SOON_PAGES);
+            self.soon.clear();
+            self.soon.extend((0..next.len() as u32).filter(|&i| next[i as usize] < self.soon_end));
         }
         let records = loop {
             match self.read(song, page) {
@@ -119,8 +135,8 @@ impl Maker {
         page.entries.reserve(limit + 16);
         page.keys.resize(limit + 48, 0);
         let (mut records, mut at) = (0, 0);
-        for (i, &next) in self.next.iter().enumerate() {
-            if next >= end {
+        for i in self.soon.iter().map(|&i| i as usize) {
+            if self.next[i] >= end {
                 continue;
             }
             let r = &mut self.readers[i];
@@ -376,6 +392,50 @@ mod tests {
         assert!(carried_on >= 100, "{carried_on}");
         // A page is only as full as it can be when there is no way to make it shorter.
         assert!(pages.iter().all(|p| records(p) <= 1_984 || last(p) == p.first));
+    }
+
+    #[test]
+    fn a_page_only_looks_at_the_tracks_that_play_soon() {
+        // 300 tracks of ten notes, each starting 500 ticks after the one before, but every
+        // seventh at the very start too.
+        let mut file = b"MThd\0\0\0\x06\0\x01\x01\x2C\0\x60".to_vec();
+        let vlq = |t: u32| [(t >> 14) as u8 | 0x80, (t >> 7) as u8 | 0x80, t as u8 & 0x7F];
+        for i in 0..300u32 {
+            let mut trk = vec![];
+            if i % 7 == 0 {
+                trk.extend([0, 0x90, 20, 90, 0, 0x80, 20, 0]);
+            }
+            trk.extend(vlq(i * 500));
+            for k in 0..10 {
+                trk.extend([0x90, 30 + k, 90, 100, 0x80, 30 + k, 0, 0]);
+            }
+            trk.extend([0xFF, 0x2F, 0]);
+            file.extend_from_slice(b"MTrk");
+            file.extend_from_slice(&(trk.len() as u32).to_be_bytes());
+            file.extend_from_slice(&trk);
+        }
+        let path = super::super::tests::temp_mid("relay");
+        std::fs::write(&path, file).unwrap();
+        let song = SongData::load(&path, 127, &Default::default()).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let n = song.midi.tracks.len();
+        let mut want = vec![];
+        for i in 0..n {
+            let mut r = TrackReader::default();
+            while let Some((tick, rec)) = r.next(song.midi.track(i)) {
+                want.push((tick, i as u32, rec));
+            }
+        }
+        want.sort_by_key(|x| x.0);
+        let mut maker = Maker::new(&song, vec![TrackReader::default(); n], 16, 16);
+        let (mut got, mut looked, mut pages, mut page) = (vec![], 0, 0, Page::default());
+        while maker.fill(&song, &mut page) {
+            got.extend(taken_apart(&page));
+            (looked, pages) = (looked + maker.soon.len(), pages + 1);
+        }
+        assert!(got == want);
+        assert!(pages > 100 && looked < pages * n / 2, "{looked} tracks looked at in {pages} pages, of {n}");
     }
 
     #[test]
