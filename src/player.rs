@@ -736,7 +736,7 @@ impl Skipper {
     const NEVER: u64 = u64::MAX;
     /// How much of the thread's time to plan on using; the rest absorbs jitter.
     const UTILIZATION: f32 = 0.9;
-    /// The least of that to leave for sending, whatever decoding takes.
+    /// The part of that left for sending when decoding would take all of it.
     const SENDING_LEAST: f32 = 0.25;
     /// Seconds between budget updates.
     const STEP: f32 = 0.004;
@@ -872,9 +872,12 @@ impl Skipper {
             _ => self.gain,
         };
         // Decoding runs on a thread of its own, so however much there is to decode, some of the
-        // time goes to sending: without that a dense enough song falls nearly silent.
-        let plan_ns = 1e9 * Self::UTILIZATION * self.gain;
-        let budget_ns = (plan_ns - asked * costs.engine_ns).max(plan_ns * Self::SENDING_LEAST);
+        // time goes to sending: without that a dense enough song falls nearly silent. A third of
+        // what decoding takes, that is, up to `SENDING_LEAST`: not less for any lag (see `gain`),
+        // which then is decoding's, and sending less doesn't make that faster.
+        let decode_ns = asked * costs.engine_ns;
+        let least_ns = (decode_ns / 3.0).min(1e9 * Self::UTILIZATION * Self::SENDING_LEAST);
+        let budget_ns = (1e9 * Self::UTILIZATION * self.gain - decode_ns).max(least_ns);
         let mut can_send = (budget_ns / (costs.msgs_per_note.max(1.0) * costs.synth_ns).max(1.0)).max(2_000.0);
         if self.limit_nps != 0 {
             can_send = can_send.min(self.limit_nps as f32);
@@ -3713,6 +3716,31 @@ mod tests {
         assert_eq!(run(5_000.0), run(900.0)); // however slow decoding is
         // Up to three quarters nothing changes: 0.9 - 0.45 s send 225,000 notes/s.
         assert!((4_350..4_550).contains(&run(450.0)), "{}", run(450.0));
+    }
+
+    #[test]
+    fn lag_from_decoding_does_not_cut_the_sending() {
+        // A million notes/s over 1000 keys, with the lag growing at every step.
+        let run = |engine_ns| {
+            let mut s = Skipper::new(0, true);
+            let costs = Costs { synth_ns: 1000.0, engine_ns, msgs_per_note: 2.0, speed: 1.0 };
+            for step in 1..=40 {
+                for slot in 0..1000 {
+                    for _ in 0..5 {
+                        s.note_on(slot, 0, Some(1), 0);
+                    }
+                }
+                s.regulate(step * 10_000, s.window_start + Duration::from_millis(5), costs);
+            }
+            s.interval_us
+        };
+        // Decoding takes all the time there is, or nearly: sending less wouldn't help, so it
+        // keeps its quarter (112,500 notes/s).
+        for engine_ns in [5_000.0, 700.0] {
+            assert!((8_700..9_100).contains(&run(engine_ns)), "{engine_ns}: {}", run(engine_ns));
+        }
+        // Decoding is quick, so it's the synth that is behind: that is cut for.
+        assert!(run(10.0) > 20_000, "{}", run(10.0));
     }
 
     /// Every way the engine can run, over a song with more ticks than 32 bits hold (see
