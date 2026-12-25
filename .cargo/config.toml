@@ -1,0 +1,4 @@
+[env]
+# The xz library's build under Visual Studio doesn't find its own fast paths: with these it unpacks
+# 2-3 times faster. (What needs a newer CPU is still checked when running.)
+CFLAGS_x86_64_pc_windows_msvc = "-DHAVE_IMMINTRIN_H=1 -DTUKLIB_FAST_UNALIGNED_ACCESS=1 -DHAVE_USABLE_CLMUL=1 -DHAVE__MM_MOVEMASK_EPI8=1"

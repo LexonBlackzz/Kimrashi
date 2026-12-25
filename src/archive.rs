@@ -14,9 +14,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+
+use crossbeam_channel::{Receiver, Sender};
 
 use crate::parser::{MidiFile, ParseError, Plain, Progress, Source};
 
@@ -356,50 +358,154 @@ pub fn choices(path: &Path) -> Vec<(String, u64)> {
     list
 }
 
-/// Block count and largest uncompressed block size of an .xz file, from the index of
-/// its last stream (None if it can't be read; callers then just stream), and the whole
-/// file's uncompressed size if that stream is all of it.
-fn xz_blocks(path: &Path) -> Option<(u64, u64, Option<u64>)> {
+/// A block of an .xz file: where its stream begins, where it is itself, and its size unpacked.
+struct XzBlock {
+    stream: u64,
+    at: u64,
+    len: u64,
+    size: u64,
+}
+
+/// The blocks of an .xz file, from the indexes of its streams (None if they can't be read;
+/// callers then just stream).
+fn xz_blocks(path: &Path) -> Option<Vec<XzBlock>> {
     let mut f = File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    let mut footer = [0u8; 12];
-    f.seek(SeekFrom::Start(len.checked_sub(12)?)).ok()?;
-    f.read_exact(&mut footer).ok()?;
-    if &footer[10..] != b"YZ" {
-        return None;
+    let mut end = f.metadata().ok()?.len();
+    let mut blocks = Vec::new(); // the last one first
+    while end > 0 {
+        let mut footer = [0u8; 12];
+        f.seek(SeekFrom::Start(end.checked_sub(12)?)).ok()?;
+        f.read_exact(&mut footer).ok()?;
+        if footer[8..] == [0; 4] {
+            end -= 4; // (streams may have zeros between them)
+            continue;
+        }
+        if &footer[10..] != b"YZ" {
+            return None;
+        }
+        let index_len = (u32::from_le_bytes(footer[4..8].try_into().ok()?) as u64 + 1) * 4;
+        let index_at = end.checked_sub(12 + index_len)?;
+        f.seek(SeekFrom::Start(index_at)).ok()?;
+        let mut index = vec![0u8; index_len as usize];
+        f.read_exact(&mut index).ok()?;
+        // Index: 0x00, record count, then (unpadded size, uncompressed size) per block.
+        if index[0] != 0 {
+            return None;
+        }
+        let (count, mut i) = xz_vli(&index, 1)?;
+        let mut sizes = Vec::new();
+        for _ in 0..count {
+            let (packed, next) = xz_vli(&index, i)?;
+            let (size, next) = xz_vli(&index, next)?;
+            i = next;
+            sizes.push((packed.checked_add(3)? / 4 * 4, size));
+        }
+        let mut at = index_at;
+        let stream = sizes.iter().try_fold(index_at, |at, b| at.checked_sub(b.0))?.checked_sub(12)?;
+        for &(len, size) in sizes.iter().rev() {
+            at -= len;
+            blocks.push(XzBlock { stream, at, len, size });
+        }
+        end = stream;
     }
-    let index_len = (u32::from_le_bytes(footer[4..8].try_into().ok()?) as u64 + 1) * 4;
-    f.seek(SeekFrom::Start(len.checked_sub(12 + index_len)?)).ok()?;
-    let mut index = vec![0u8; index_len as usize];
-    f.read_exact(&mut index).ok()?;
-    // Index: 0x00, record count, then (unpadded size, uncompressed size) per block,
-    // as little-endian base-128 numbers.
-    let mut pos = 1;
-    let mut num = || {
-        let mut v = 0u64;
-        for shift in (0..63).step_by(7) {
-            let b = *index.get(pos)?;
-            pos += 1;
-            v |= ((b & 0x7F) as u64) << shift;
-            if b & 0x80 == 0 {
-                return Some(v);
+    blocks.reverse();
+    Some(blocks)
+}
+
+/// Most unpacked bytes of an .xz file's blocks held at once (see `XzBlocks`).
+const XZ_AHEAD: u64 = 1 << 30;
+
+/// A piece of a block unpacked, and how many bytes of the file it took.
+type Unpacked = std::io::Result<(Vec<u8>, u64)>;
+
+/// An .xz file unpacked block by block, several at once: each has its own thread. What is
+/// unpacked ahead of the reader waits in memory, so only for files whose blocks are not too big
+/// (one written as one big block would need all of it).
+struct XzBlocks<'a> {
+    path: PathBuf,
+    blocks: std::vec::IntoIter<XzBlock>,
+    at_once: usize,
+    /// The blocks under way, the one being read first, and how much of each is still to come.
+    ahead: VecDeque<(Receiver<Unpacked>, u64)>,
+    piece: Vec<u8>,
+    pos: usize,
+    /// Pieces that were read, to be filled again.
+    spare: (Sender<Vec<u8>>, Receiver<Vec<u8>>),
+    progress: &'a Progress,
+}
+
+impl<'a> XzBlocks<'a> {
+    fn new(path: &Path, blocks: Vec<XzBlock>, at_once: usize, progress: &'a Progress) -> Self {
+        let spare = crossbeam_channel::unbounded();
+        Self { path: path.into(), blocks: blocks.into_iter(), at_once, ahead: VecDeque::new(), piece: Vec::new(), pos: 0, spare, progress }
+    }
+
+    /// Unpack a block to `out`, a piece at a time. The library checks it as it does whole files:
+    /// all it is given is the stream's header and the block.
+    fn unpack(path: &Path, block: &XzBlock, spare: &Receiver<Vec<u8>>, out: &Sender<Unpacked>) -> std::io::Result<()> {
+        let mut f = File::open(path)?;
+        let mut header = [0u8; 12];
+        f.seek(SeekFrom::Start(block.stream))?;
+        f.read_exact(&mut header)?;
+        f.seek(SeekFrom::Start(block.at))?;
+        let mut packed = BufReader::with_capacity(1 << 18, Cursor::new(header).chain(f.take(block.len)));
+        let mut xz = liblzma::stream::Stream::new_stream_decoder(u64::MAX, 0)?;
+        let mut told = 0;
+        loop {
+            let mut piece = spare.try_recv().unwrap_or_else(|_| Vec::with_capacity(1 << 20));
+            piece.clear();
+            let mut over = false;
+            while piece.len() < piece.capacity() && !over {
+                let input = packed.fill_buf()?;
+                over = input.is_empty();
+                let before = xz.total_in();
+                xz.process_vec(input, &mut piece, liblzma::stream::Action::Run)?;
+                packed.consume((xz.total_in() - before) as usize);
+            }
+            if over && (xz.total_in(), xz.total_out()) != (12 + block.len, block.size) {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            let read = xz.total_in() - told;
+            told += read;
+            if out.send(Ok((piece, read))).is_err() || over {
+                return Ok(()); // (nobody reads on, or that was all)
             }
         }
-        None
-    };
-    if index.first() != Some(&0) {
-        return None;
     }
-    let count = num()?;
-    let (mut largest, mut total, mut packed) = (0, 0u64, 0u64);
-    for _ in 0..count {
-        packed += (num()? + 3) / 4 * 4;
-        let size = num()?;
-        largest = largest.max(size);
-        total += size;
+}
+
+impl Read for XzBlocks<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos == self.piece.len() {
+            while self.ahead.len() < self.at_once {
+                let Some(block) = self.blocks.next() else { break };
+                let (tx, rx) = crossbeam_channel::unbounded();
+                self.ahead.push_back((rx, block.size));
+                let (path, spare) = (self.path.clone(), self.spare.1.clone());
+                std::thread::Builder::new().name("xz-block".into()).spawn(move || {
+                    if let Err(e) = Self::unpack(&path, &block, &spare, &tx) {
+                        let _ = tx.send(Err(e));
+                    }
+                })?;
+            }
+            let Some((pieces, left)) = self.ahead.front_mut() else { return Ok(0) };
+            match pieces.recv() {
+                Ok(piece) => {
+                    let (piece, packed) = piece?;
+                    self.progress.add(packed)?;
+                    *left = left.saturating_sub(piece.len() as u64);
+                    let _ = self.spare.0.send(std::mem::replace(&mut self.piece, piece));
+                    self.pos = 0;
+                }
+                Err(_) if *left == 0 => drop(self.ahead.pop_front()),
+                Err(_) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            }
+        }
+        let n = buf.len().min(self.piece.len() - self.pos);
+        buf[..n].copy_from_slice(&self.piece[self.pos..][..n]);
+        self.pos += n;
+        Ok(n)
     }
-    let whole = (12 + packed + index_len + 12 == len).then_some(total);
-    Some((count, largest, whole))
 }
 
 fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -720,7 +826,13 @@ struct RepeatedXz<'a> {
     tail: Option<Box<dyn Read + 'a>>,
     /// How many bytes the layer is, if known.
     layer_total: Option<u64>,
+    /// The stream decoded last, and what it decodes to once it came a second time in a row
+    /// (None if that is too much to keep).
+    again: Option<(usize, Option<std::sync::Arc<[u8]>>)>,
 }
+
+/// Most bytes kept of a stream that is decoded over and over.
+const AGAIN_MAX: u64 = 16 << 20;
 
 impl<'a> RepeatedXz<'a> {
     fn new(store: Vec<Vec<u8>>, order: Vec<(usize, u64)>, more: Option<(Pull<'a>, RunIndex)>) -> Self {
@@ -740,6 +852,7 @@ impl<'a> RepeatedXz<'a> {
             tracks: Vec::new(),
             tail: None,
             layer_total: None,
+            again: None,
         }
     }
 
@@ -760,6 +873,28 @@ impl<'a> RepeatedXz<'a> {
     fn decode(bytes: &[u8]) -> Box<dyn Read> {
         let end = stream_end(bytes).unwrap_or(bytes.len());
         Box::new(liblzma::read::XzDecoder::new_multi_decoder(Cursor::new(bytes[..end].to_vec())))
+    }
+
+    /// Stream `id` decoded. One that comes many times in a row is only decoded twice.
+    fn decoded(&mut self, id: usize) -> Box<dyn Read> {
+        match &self.again {
+            Some((last, Some(bytes))) if *last == id => Box::new(Cursor::new(bytes.clone())),
+            Some((last, None)) if *last == id => {
+                let mut bytes = Vec::new();
+                // (what is wrong with it shows when it is decoded as usual)
+                let whole = Self::decode(&self.store[id]).take(AGAIN_MAX + 1).read_to_end(&mut bytes).is_ok_and(|n| n as u64 <= AGAIN_MAX);
+                if !whole {
+                    return Self::decode(&self.store[id]);
+                }
+                let bytes: std::sync::Arc<[u8]> = bytes.into();
+                self.again = Some((id, Some(bytes.clone())));
+                Box::new(Cursor::new(bytes))
+            }
+            _ => {
+                self.again = Some((id, None));
+                Self::decode(&self.store[id])
+            }
+        }
     }
 
     /// The next stream of the layer, or None at its end.
@@ -864,7 +999,7 @@ impl Read for RepeatedXz<'_> {
                     return Ok(n);
                 };
                 self.log.push((self.pos, id));
-                self.decoder = Some(Self::decode(&self.store[id]));
+                self.decoder = Some(self.decoded(id));
             }
             let n = self.decoder.as_mut().unwrap().read(buf)?;
             if n > 0 {
@@ -1068,25 +1203,16 @@ impl<'a> Ctx<'a> {
                 if let XzScan::Repeats(repeated) = scan_xz(self.reader(path)?, Some(self.progress), None)? {
                     return self.stream(Box::new(repeated), depth + 1);
                 }
-                // On disk, xz blocks can be decoded on several threads, but each worker
-                // holds a whole decoded block: only do that when blocks are small. A file
-                // written as one big block (common for "ultra" settings) would otherwise
-                // need its entire uncompressed size in memory.
-                const BUDGET: u64 = 1 << 30;
-                let cores = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
-                let blocks = xz_blocks(path);
-                self.layer_total = blocks.and_then(|b| b.2);
-                match blocks {
-                    Some((blocks, largest, _)) if blocks > 1 && largest * 2 <= BUDGET => {
-                        let workers = (BUDGET / (largest * 2)).clamp(1, cores) as u32;
-                        let xz = lzma_rust2::XzReaderMt::new(self.reader(path)?, true, workers)?;
-                        self.stream(plain(xz), depth + 1)
-                    }
-                    _ => {
-                        let xz = liblzma::read::XzDecoder::new_multi_decoder(self.reader(path)?);
-                        self.stream(plain(xz), depth + 1)
-                    }
+                let blocks = xz_blocks(path).unwrap_or_default();
+                self.layer_total = (!blocks.is_empty()).then(|| blocks.iter().map(|b| b.size).sum());
+                let largest = blocks.iter().map(|b| b.size).max().unwrap_or(0).max(1);
+                let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+                let at_once = ((XZ_AHEAD / largest) as usize).min(cores).min(blocks.len());
+                if at_once > 1 {
+                    return self.stream(plain(XzBlocks::new(path, blocks, at_once, self.progress)), depth + 1);
                 }
+                let xz = liblzma::read::XzDecoder::new_multi_decoder(self.reader(path)?);
+                self.stream(plain(xz), depth + 1)
             }
             Kind::Gz | Kind::Zstd | Kind::Tar => {
                 let r = self.reader(path)?;
@@ -1668,6 +1794,60 @@ mod tests {
         assert_eq!(xz_total(&two), Some(71_000));
         assert_eq!(xz_total(&xz(&[])), Some(0));
         assert_eq!(xz_total(b"not xz at all, not xz at all, not xz at all"), None);
+    }
+
+    /// Files of several blocks and streams, unpacked block by block: the same bytes, and damage in
+    /// any block is found.
+    #[test]
+    fn blocks_of_an_xz_file_are_unpacked_side_by_side() {
+        let dir = std::env::temp_dir().join(format!("fmp_xz_blocks_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blocks.xz");
+        let data: Vec<u8> = (0..6_000_000u32).map(|i| (i * i >> 11) as u8).collect();
+        let blocks = |data: &[u8]| {
+            let mut o = lzma_rust2::XzOptions::with_preset(1);
+            o.set_block_size(std::num::NonZeroU64::new(1_300_000));
+            let mut w = lzma_rust2::XzWriter::new(Vec::new(), o).unwrap();
+            w.write_all(data).unwrap();
+            w.finish().unwrap()
+        };
+        let file = [blocks(&data[..4_000_000]), vec![0; 8], xz(&[]), blocks(&data[4_000_000..])].concat();
+        std::fs::write(&path, &file).unwrap();
+        let found = xz_blocks(&path).unwrap();
+        assert_eq!(found.iter().map(|b| b.size).collect::<Vec<_>>(), [1_300_000, 1_300_000, 1_300_000, 100_000, 1_300_000, 700_000]);
+        for at_once in [1, 2, 20] {
+            let progress = Progress::default();
+            let mut got = Vec::new();
+            XzBlocks::new(&path, xz_blocks(&path).unwrap(), at_once, &progress).read_to_end(&mut got).unwrap();
+            assert!(got == data, "{at_once} at once");
+        }
+        for at in [found[0].at + 30, found[3].at + found[3].len / 2, found[5].at + found[5].len - 1, found[5].stream + 7] {
+            let mut bad = file.clone();
+            bad[at as usize] ^= 0x20;
+            std::fs::write(&path, &bad).unwrap();
+            let progress = Progress::default();
+            let read = XzBlocks::new(&path, xz_blocks(&path).unwrap(), 3, &progress).read_to_end(&mut Vec::new());
+            assert!(read.is_err(), "damage at {at}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stream_that_comes_again_and_again_is_unpacked_twice() {
+        let (a, b) = (vec![7u8; 5000], (0..90_000u32).map(|i| (i * i >> 7) as u8).collect::<Vec<_>>());
+        let mut r = RepeatedXz::new(vec![xz(&a), xz(&b)], vec![(0, 3), (1, 2), (0, 1), (1, 40)], None);
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).unwrap();
+        assert!(got == [a.repeat(3), b.repeat(2), a.clone(), b.repeat(40)].concat());
+        assert!(matches!(&r.again, Some((1, Some(kept))) if kept[..] == b[..]));
+        // one that is too big to keep, and a damaged one
+        let big = vec![1u8; AGAIN_MAX as usize + 1];
+        let mut r = RepeatedXz::new(vec![xz(&big)], vec![(0, 3)], None);
+        assert_eq!(std::io::copy(&mut r, &mut std::io::sink()).unwrap(), 3 * big.len() as u64);
+        assert!(matches!(r.again, Some((0, None))));
+        let mut bad = xz(&b);
+        bad[200] ^= 1;
+        assert!(RepeatedXz::new(vec![bad], vec![(0, 3)], None).read_to_end(&mut Vec::new()).is_err());
     }
 
     #[test]
