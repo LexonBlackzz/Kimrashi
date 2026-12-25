@@ -91,8 +91,9 @@ impl Maker {
             page.first = page.first.min(next[i as usize]);
             next[i as usize] < soon_end
         });
-        // (The page may be up to `span` long, but no longer: it only gets shorter below.)
-        if self.soon.is_empty() || page.first.saturating_add(self.span) > soon_end {
+        // (The page may be up to `span` long, but no longer: it only gets shorter below.) And
+        // pages that got much shorter don't go on with what a quiet passage took for soon.
+        if self.soon.is_empty() || page.first.saturating_add(self.span) > soon_end || soon_end - page.first > 2 * self.span * SOON_PAGES {
             page.first = next.iter().copied().min().unwrap_or(u64::MAX);
             if page.first == u64::MAX {
                 return false;
@@ -368,10 +369,9 @@ mod tests {
         assert!(pages.iter().all(|p| records(p) <= 1_984 || last(p) == p.first));
     }
 
-    #[test]
-    fn a_page_only_looks_at_the_tracks_that_play_soon() {
-        // 300 tracks of ten notes, each starting 500 ticks after the one before, but every
-        // seventh at the very start too.
+    /// 300 tracks of ten notes, each starting 500 ticks after the one before, but every
+    /// seventh at the very start too. They come after `quiet` ticks with a note now and then.
+    fn relay_song(quiet: u32) -> Arc<SongData> {
         let mut file = b"MThd\0\0\0\x06\0\x01\x01\x2C\0\x60".to_vec();
         let vlq = |t: u32| [(t >> 14) as u8 | 0x80, (t >> 7) as u8 | 0x80, t as u8 & 0x7F];
         for i in 0..300u32 {
@@ -379,7 +379,13 @@ mod tests {
             if i % 7 == 0 {
                 trk.extend([0, 0x90, 20, 90, 0, 0x80, 20, 0]);
             }
-            trk.extend(vlq(i * 500));
+            let mut wait = quiet + i * 500;
+            while i == 0 && wait > 0 {
+                trk.extend(vlq(5_000));
+                trk.extend([0x90, 21, 90, 0, 0x80, 21, 0]);
+                wait -= 5_000;
+            }
+            trk.extend(vlq(wait));
             for k in 0..10 {
                 trk.extend([0x90, 30 + k, 90, 100, 0x80, 30 + k, 0, 0]);
             }
@@ -392,24 +398,34 @@ mod tests {
         std::fs::write(&path, file).unwrap();
         let song = SongData::load(&path, 127, &Default::default()).unwrap();
         let _ = std::fs::remove_file(&path);
+        song
+    }
 
-        let n = song.midi.tracks.len();
-        let mut want = vec![];
-        for i in 0..n {
-            let mut r = TrackReader::default();
-            while let Some((tick, rec)) = r.next(song.midi.track(i)) {
-                want.push((tick, i as u32, rec));
+    #[test]
+    fn a_page_only_looks_at_the_tracks_that_play_soon() {
+        // Also after a quiet passage, whose pages are long.
+        for quiet in [0, 300_000] {
+            let song = relay_song(quiet);
+            let n = song.midi.tracks.len();
+            let mut want = vec![];
+            for i in 0..n {
+                let mut r = TrackReader::default();
+                while let Some((tick, rec)) = r.next(song.midi.track(i)) {
+                    want.push((tick, i as u32, rec));
+                }
             }
+            want.sort_by_key(|x| x.0);
+            let mut maker = Maker::new(&song, vec![TrackReader::default(); n], 16, 16);
+            let (mut got, mut looked, mut pages, mut page) = (vec![], 0, 0, Page::default());
+            while maker.fill(&song, &mut page) {
+                got.extend(taken_apart(&page));
+                if page.first >= quiet as u64 {
+                    (looked, pages) = (looked + maker.soon.len(), pages + 1);
+                }
+            }
+            assert!(got == want);
+            assert!(pages > 100 && looked < pages * n / 3, "{looked} tracks looked at in {pages} pages, of {n}, after {quiet} quiet ticks");
         }
-        want.sort_by_key(|x| x.0);
-        let mut maker = Maker::new(&song, vec![TrackReader::default(); n], 16, 16);
-        let (mut got, mut looked, mut pages, mut page) = (vec![], 0, 0, Page::default());
-        while maker.fill(&song, &mut page) {
-            got.extend(taken_apart(&page));
-            (looked, pages) = (looked + maker.soon.len(), pages + 1);
-        }
-        assert!(got == want);
-        assert!(pages > 100 && looked < pages * n / 2, "{looked} tracks looked at in {pages} pages, of {n}");
     }
 
     #[test]
