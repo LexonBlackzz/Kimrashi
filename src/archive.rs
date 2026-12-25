@@ -1006,6 +1006,9 @@ fn with_xz_total<'a>(mut r: Box<dyn Read + 'a>) -> std::io::Result<(Box<dyn Read
     Ok((Box::new(Cursor::new(buf)), total))
 }
 
+/// What songs and the archives they come in are called.
+pub const EXTENSIONS: [&str; 12] = ["mid", "midi", "flp", "zip", "7z", "rar", "xz", "gz", "zst", "tar", "tgz", "txz"];
+
 /// Load the MIDI inside the archive or compressed file at `path`.
 pub fn open(path: &Path, vel_levels: u8, progress: &Progress) -> Result<MidiFile, ParseError> {
     let size = std::fs::metadata(path)?.len();

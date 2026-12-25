@@ -37,6 +37,13 @@ cargo build --release
 
 The binary is `target/release/kimrashi.exe`. To use KDMAPI, install OmniMIDI (or SVMS) so `OmniMIDI.dll` is on the loader path.
 
+To measure how fast songs load, use `--benchmark-load` with any number of files and folders.
+Each song is loaded in a process of its own; `--runs 3` takes the best of three:
+
+```powershell
+.\target\release\kimrashi.exe --benchmark-load 'D:\MIDIs' 'song.mid' --runs 3
+```
+
 To measure rendering without the synth or vsync, use `--benchmark-render` with a
 MIDI path, `polyphony`, or `nps`. It reports advance/build/upload CPU times and a
 GPU timestamp for the real note pipeline. `KIM_FRAMELOG` also writes the usual CSV.

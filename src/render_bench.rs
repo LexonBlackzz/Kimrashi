@@ -4,7 +4,7 @@
 //! window and deterministic 60 Hz song time. GPU times exclude fences/readback;
 //! frame budget is CPU advance + build + upload + GPU draw. No synth or vsync.
 
-use std::{future::Future, io::Cursor, sync::Arc, task::{Context, Poll, Wake, Waker}, time::{Duration, Instant}};
+use std::{future::Future, io::Cursor, path::PathBuf, sync::Arc, task::{Context, Poll, Wake, Waker}, time::{Duration, Instant}};
 use eframe::wgpu;
 use crate::{gpu, parser::{MidiFile, Plain, Progress}, song::{SongData, TempoMap}, FrameLog, FrameTimes, VisibleNotes, VisualSong};
 
@@ -180,10 +180,104 @@ fn load_timeline(path: &str) {
     println!("loaded in {:.1}s: {tracks} packed tracks, {notes} notes, {:.0}MB packed", start.elapsed().as_secs_f64(), mb(packed));
 }
 
+/// The songs in `paths`: files as they are, folders with everything below them, by name.
+fn songs_in(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let song = |p: &PathBuf| p.is_dir() || p.extension().is_some_and(|x| crate::archive::EXTENSIONS.iter().any(|e| x.eq_ignore_ascii_case(e)));
+    paths.iter().flat_map(|p| {
+        if !p.is_dir() { return vec![p.clone()]; }
+        let mut inside: Vec<_> = std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).filter(song).collect();
+        inside.sort();
+        songs_in(&inside)
+    }).collect()
+}
+
+/// The memory of this process alone in bytes: the most it had, and what it has now.
+fn own_memory() -> (u64, u64) {
+    #[cfg(windows)]
+    unsafe {
+        use winapi::um::{processthreadsapi::GetCurrentProcess, psapi::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS}};
+        let mut m: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        GetProcessMemoryInfo(GetCurrentProcess(), &mut m, std::mem::size_of_val(&m) as u32);
+        (m.PeakPagefileUsage as u64, m.PagefileUsage as u64)
+    }
+    #[cfg(not(windows))]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let kb = |name: &str| status.lines().find_map(|l| l.strip_prefix(name)?.trim().strip_suffix(" kB")?.parse::<u64>().ok()).unwrap_or(0);
+        (kb("VmHWM:") << 10, kb("VmRSS:") << 10)
+    }
+}
+
+/// `--benchmark-load-once <file>`: load it and print the numbers of a row in `load_many`'s table.
+fn load_once(path: &str) {
+    let start = Instant::now();
+    match SongData::load(path, 127, &Progress::default()) {
+        Ok(song) => {
+            let (time, m, (most, now)) = (start.elapsed().as_secs_f64(), &song.midi, own_memory());
+            println!("{time} {} {} {} {most} {now}", m.file_bytes, m.note_count, m.packed_bytes());
+        }
+        Err(e) => println!("{e}"),
+    }
+}
+
+/// `--benchmark-load <files and folders...> [--runs n]`: how long each song takes to load (the best
+/// of `n`) and the memory that takes. Each load is a process of its own: none finds the memory of
+/// the one before it, and one that fails doesn't end the rest.
+fn load_many(paths: &[PathBuf], runs: usize) {
+    let songs = songs_in(paths);
+    println!("{:>9} {:>9} {:>7} {:>10} {:>9} {:>8} {:>8}  song", "seconds", "MIDI MB", "GB/s", "M notes", "packed MB", "most MB", "then MB");
+    let (mut sum, mut slow, mut failed) = ([0f64; 3], Vec::new(), 0);
+    for song in &songs {
+        let name = song.file_name().unwrap_or(song.as_os_str()).to_string_lossy();
+        let mut best: Option<Vec<f64>> = None;
+        let mut why = String::new();
+        for _ in 0..runs.max(1) {
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).arg("--benchmark-load-once").arg(song)
+                .env("KIM_NO_SEEK_INDEX", "1").output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let row: Vec<f64> = text.split(' ').map_while(|v| v.parse().ok()).collect();
+            if row.len() != 6 { why = if text.is_empty() { format!("ended with {}", out.status) } else { text }; break; }
+            if best.as_ref().is_none_or(|b| row[0] < b[0]) { best = Some(row); }
+        }
+        let Some(b) = best else { failed += 1; println!("   failed: {name}: {why}"); continue };
+        println!("{:>9.3} {:>9.1} {:>7.2} {:>10.2} {:>9.1} {:>8.0} {:>8.0}  {name}", b[0], b[1] / 1e6, b[1] / 1e9 / b[0], b[2] / 1e6, b[3] / 1e6, b[4] / 1e6, b[5] / 1e6);
+        for k in 0..3 { sum[k] += b[k]; }
+        slow.push((b[0], name.into_owned()));
+    }
+    println!("{} songs in {:.2} s: {:.1} GB of MIDI, {:.1} M notes{}", slow.len(), sum[0], sum[1] / 1e9, sum[2] / 1e6, if failed > 0 { format!("; {failed} failed") } else { String::new() });
+    slow.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (time, name) in slow.iter().take(5) { println!("  slowest: {time:.3} s  {name}"); }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn folders_give_the_songs_in_them() {
+        let dir = std::env::temp_dir().join(format!("kimrashi_songs_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        for f in ["c.mid", "a.MID.xz", "b/x.7z", "notes.txt", "none"] { std::fs::write(dir.join(f), "").unwrap(); }
+        let odd = dir.join("notes.txt");
+        let found = super::songs_in(&[dir.clone(), odd.clone()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // (A file that was asked for is tried whatever it is called.)
+        assert_eq!(found, [dir.join("a.MID.xz"), dir.join("b/x.7z"), dir.join("c.mid"), odd]);
+    }
+}
+
 pub fn run_from_args() -> bool {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let Some(i) = args.iter().position(|a| a == "--benchmark-load-once") {
+        load_once(&args[i + 1]);
+        return true;
+    }
     if let Some(i) = args.iter().position(|a| a == "--benchmark-load") {
-        load_timeline(args.get(i + 1).expect("--benchmark-load needs a file"));
+        let paths: Vec<PathBuf> = args[i + 1..].iter().take_while(|a| !a.starts_with("--")).map(PathBuf::from).collect();
+        let runs = args.iter().position(|a| a == "--runs").map(|i| args[i + 1].parse().expect("--runs needs a number"));
+        match &paths[..] {
+            [] => panic!("--benchmark-load needs files or folders"),
+            [one] if runs.is_none() && !one.is_dir() => load_timeline(&args[i + 1]),
+            _ => load_many(&paths, runs.unwrap_or(1)),
+        }
         return true;
     }
     let Some(i) = args.iter().position(|a| a == "--benchmark-render") else { return false };

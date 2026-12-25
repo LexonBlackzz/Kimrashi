@@ -2559,10 +2559,7 @@ impl AppState {
 
     fn open_file(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter(
-                "MIDI file or archive",
-                &["mid", "midi", "flp", "zip", "7z", "rar", "xz", "gz", "zst", "tar", "tgz", "txz"],
-            )
+            .add_filter("MIDI file or archive", &archive::EXTENSIONS)
             .add_filter("All files", &["*"])
             .pick_file()
         else {
