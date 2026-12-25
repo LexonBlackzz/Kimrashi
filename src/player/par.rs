@@ -647,33 +647,24 @@ impl Engine {
                 let w = &mut parts[par.part_of[s] as usize].skipper;
                 w.keys[s] = self.skipper.keys[s];
             }
-            let old = std::mem::replace(&mut self.cur.due, RadixHeap::new());
-            for (k, d) in old.items() {
-                match d {
-                    Due::Track(i) => par.chunks[par.chunk_of(i as usize)].lock().unwrap().heap.push(k, i),
-                    Due::Off((ch, key)) => parts[par.part_of[Skipper::slot(ch, key)] as usize].heap.push(k, (ch, key)),
-                    Due::Run(from, n) => {
-                        for run in &self.cur.runs[from as usize..][..n as usize] {
-                            for &key in &run.keys[..run.n as usize] {
-                                parts[par.part_of[Skipper::slot(run.ch, key)] as usize].heap.push(k, (run.ch, key));
-                            }
-                        }
-                    }
-                }
+            for (t, ch, key) in self.cur.offs.keys() {
+                parts[par.part_of[Skipper::slot(ch, key)] as usize].heap.push(t, (ch, key));
+            }
+            for (t, i) in self.cur.tracks.items() {
+                par.chunks[par.chunk_of(i as usize)].lock().unwrap().heap.push(t, i);
             }
         }
-        self.cur.runs.clear();
-        self.cur.free_runs.clear();
+        self.cur.offs = Offs::new();
+        self.cur.tracks = RadixHeap::new();
         self.par = Some(par);
     }
 
-    /// Note-offs waiting in the queues, at most: what a mode switch has to move. A bulk
-    /// run is counted as 16 (it holds up to that many). Unlike the polyphony, notes
-    /// that never end don't count.
+    /// Note-offs waiting in the queues, at most: what a mode switch has to move. Unlike the
+    /// polyphony, notes that never end don't count.
     pub(super) fn pending_offs(&self) -> usize {
         match &self.par {
             Some(par) => par.parts.iter().map(|p| p.lock().unwrap().heap.len()).sum(),
-            None => self.cur.due.len() + 16 * (self.cur.runs.len() - self.cur.free_runs.len()),
+            None => self.cur.offs.pending(),
         }
     }
 
@@ -690,8 +681,8 @@ impl Engine {
             for (s, n) in part.skipper.demand.iter_mut().enumerate() {
                 self.skipper.demand[s] += std::mem::take(n);
             }
-            for (k, off) in std::mem::replace(&mut part.heap, RadixHeap::new()).items() {
-                self.cur.due.push(k, Due::Off(off));
+            for (t, (ch, key)) in std::mem::replace(&mut part.heap, RadixHeap::new()).items() {
+                self.cur.offs.push(t, ch, key);
             }
         }
         for chunk in &par.chunks {
@@ -701,7 +692,7 @@ impl Engine {
                 self.cur.readers[first + i] = *r;
             }
             for (k, i) in std::mem::replace(&mut chunk.heap, RadixHeap::new()).items() {
-                self.cur.due.push(k, Due::Track(i));
+                self.cur.tracks.push(k, i);
             }
         }
     }

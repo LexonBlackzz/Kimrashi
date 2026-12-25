@@ -21,7 +21,7 @@ pub(super) enum Rec {
     Sysex { status: u8, at: usize, len: u32 },
 }
 
-/// `Due::Track` of the reader's next tick in the engine's queue, standing for the tracks'.
+/// The reader's next tick in the engine's queue of tracks, standing for theirs.
 pub(super) const READER: u32 = u32::MAX;
 
 /// Records per block, about. A dense tick takes several, so that the engine can play its first

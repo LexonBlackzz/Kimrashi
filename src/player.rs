@@ -15,6 +15,11 @@ use crate::output::{Output, OutputChoice, SvmsSetup};
 use crate::parser::{Record, TrackReader};
 use crate::song::SongData;
 
+#[cfg(test)]
+use offs::NO_RUN_GROUPS;
+use offs::{Off, OffRun, Offs, RUNS_MOST};
+
+mod offs;
 mod par;
 mod pipe;
 
@@ -375,13 +380,6 @@ impl<T: Copy> RadixHeap<T> {
         self.buckets[b].last_mut().filter(|(k, _)| *k == key as u32).map(|(_, item)| item)
     }
 
-    /// Push `items`, all at `key`, in order.
-    fn extend_from(&mut self, key: u64, items: impl Iterator<Item = T>) {
-        for item in items {
-            self.push(key, item);
-        }
-    }
-
     /// Move the items with the smallest key into `out` (call `min_key` first).
     #[inline]
     fn take_min(&mut self, out: &mut Vec<T>) {
@@ -392,47 +390,12 @@ impl<T: Copy> RadixHeap<T> {
 /// A pending note-off: (channel, key).
 type PendingOff = (u8, u8);
 
-/// Something due at a tick.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Due {
-    /// This track has records at the tick.
-    Track(u32),
-    Off(PendingOff),
-    /// The note-offs of the sent notes of some bulk runs, in order: this many of
-    /// `Cursor::runs` from this one on.
-    Run(u32, u8),
-}
-
-/// Bulk runs one `Due::Run` stands for at most. DYHTM lets go of 100 M notes at one tick: an
-/// entry for each of their runs took 60 ms to move when the tick came.
-const RUNS_MOST: u8 = 64;
-
-/// Notes read in one bulk run (`TrackReader::same_tick_run`) share their channel and end
-/// tick, so the note-offs of those sent take one queue entry instead of one each, and runs
-/// that follow one another and end together share it too. It stands where theirs would have,
-/// so they come out in the same order.
-#[derive(Clone, Copy)]
-struct OffRun {
-    ch: u8,
-    n: u8,
-    keys: [u8; 16],
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Tests: give every note-off its own queue entry, as before runs shared one.
-    static NO_RUN_GROUPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Playback position: a reader per track plus everything still due. Tracks and
-/// note-offs share one queue so its position is always the tick being played, which
-/// keeps every push at or after it (what a radix heap needs).
+/// Playback position: a reader per track, and what is due.
 pub(crate) struct Cursor {
     readers: Vec<TrackReader>,
-    due: RadixHeap<Due>,
-    /// What `Due::Run`s stand for, and the free places in it.
-    runs: Vec<OffRun>,
-    free_runs: Vec<u32>,
+    /// Each track with records left, at its next one's tick.
+    tracks: RadixHeap<u32>,
+    offs: Offs,
 }
 
 /// A SysEx message to send. In a batch of messages it stands as `sysex_marker(index)`,
@@ -533,7 +496,7 @@ const CHASE_SYSEX: usize = 1024;
 impl SeekResult {
     /// Whether both leave playback in the same state.
     pub(crate) fn same_as(&self, other: &Self) -> bool {
-        let due = |c: &Cursor| { let mut v: Vec<_> = c.due.items().collect(); v.sort(); v };
+        let due = |c: &Cursor| { let mut v: Vec<_> = c.offs.keys().collect(); v.sort(); v };
         self.started == other.started && self.chase == other.chase && self.controllers == other.controllers && self.sysex == other.sysex
             && format!("{:?}", self.cursor.readers) == format!("{:?}", other.cursor.readers) && due(&self.cursor) == due(&other.cursor)
     }
@@ -642,9 +605,8 @@ impl Cursor {
         let mut res = SeekResult {
             cursor: Cursor {
                 readers: Vec::with_capacity(midi.tracks.len()),
-                due: RadixHeap::new(),
-                runs: Vec::new(),
-                free_runs: Vec::new(),
+                tracks: RadixHeap::new(),
+                offs: Offs::new(),
             },
             chase: Vec::new(),
             started: resume.map_or(0, |r| r.started),
@@ -656,7 +618,7 @@ impl Cursor {
         let mut latest: std::collections::HashMap<u64, (u64, usize, u32, u32)> = Default::default();
         for (i, (r, active, started, ctl, sx)) in per_track.into_iter().enumerate() {
             if let Some(t) = r.peek_tick(midi.track(i)) {
-                res.cursor.due.push(t, Due::Track(i as u32));
+                res.cursor.tracks.push(t, i as u32);
             }
             res.cursor.readers.push(r);
             res.started += started * midi.track_copies[i];
@@ -670,7 +632,7 @@ impl Cursor {
             for (ch, key, vel, end) in active {
                 res.chase.push(pack_short(0x90 | ch, key, vel));
                 if let Some(e) = end {
-                    res.cursor.due.push(e, Due::Off((ch, key)));
+                    res.cursor.offs.push(e, ch, key);
                 }
             }
         }
@@ -692,8 +654,11 @@ impl Cursor {
         res
     }
 
+    /// The next tick with anything due. The note-offs then stand there, which keeps every one
+    /// added at or after it.
     fn next_tick(&mut self) -> Option<u64> {
-        self.due.min_key()
+        let t = self.tracks.min_key();
+        self.offs.next_below(t.unwrap_or(u64::MAX)).or(t)
     }
 }
 
@@ -990,17 +955,17 @@ struct Engine {
     peak_polyphony: u32,
     /// The SysEx messages whose markers are in the batch being built (see `SysexRef`).
     sysex: Vec<SysexRef>,
-    /// Scratch: what's due this tick, and its tracks.
-    due_buf: Vec<Due>,
+    /// Scratch: this tick's tracks.
     track_buf: Vec<u32>,
-    /// The tick `process_part` has left unfinished, how far it got in `due_buf` and
+    /// The tick `process_part` has left unfinished, whether it is past the note-offs (any due
+    /// at the tick then are of its own zero-length notes, for the next call), how far it got in
     /// `track_buf`, and how many tracks the one it is in stands for.
     part: Option<u64>,
-    due_at: usize,
+    offs_done: bool,
     track_at: usize,
     copies: u64,
     /// Notes' slots split over threads (see `par`); while set, note-offs and the skipper's
-    /// per-slot state live there instead of in `cur.due` and `skipper`.
+    /// per-slot state live there instead of in `cur.offs` and `skipper`.
     par: Option<par::Parallel>,
     /// The tracks' reader thread, while it reads them (see `pipe`); `cur.readers` is empty then.
     pipe: Option<pipe::Pipe>,
@@ -1024,10 +989,9 @@ impl Engine {
             polyphony: 0,
             peak_polyphony: 0,
             sysex: Vec::new(),
-            due_buf: Vec::new(),
             track_buf: Vec::new(),
             part: None,
-            due_at: 0,
+            offs_done: false,
             track_at: 0,
             copies: 1,
         }
@@ -1048,7 +1012,6 @@ impl Engine {
     /// Forget an unfinished tick (the position changes).
     fn drop_part(&mut self) {
         self.part = None;
-        self.due_buf.clear();
         self.track_buf.clear();
     }
 
@@ -1070,11 +1033,14 @@ impl Engine {
         // Note-offs due now go first, so a key struck again on this tick isn't cut off.
         if self.part.is_none() {
             self.off_count = 0;
-            if cur.due.min_key() != Some(tick) {
+            let t = cur.tracks.min_key();
+            if cur.offs.next_below(t.unwrap_or(u64::MAX)).or(t) != Some(tick) {
                 return true;
             }
-            cur.due.take_min(&mut self.due_buf);
-            (self.part, self.due_at, self.track_at, self.copies) = (Some(tick), 0, 0, 1);
+            if t == Some(tick) {
+                cur.tracks.take_min(&mut self.track_buf);
+            }
+            (self.part, self.offs_done, self.track_at, self.copies) = (Some(tick), false, 0, 1);
         }
         debug_assert_eq!(self.part, Some(tick));
         macro_rules! off {
@@ -1085,23 +1051,25 @@ impl Engine {
                         self.polyphony = self.polyphony.saturating_sub(1);
                         batch.push(pack_short(0x80 | ch, key, 0));
                     }
-                    OffAction::Postpone(t2) => cur.due.push(t2, Due::Off((ch, key))),
+                    OffAction::Postpone(t2) => cur.offs.push(t2, ch, key),
                     OffAction::Hold => {}
                 }
             }};
         }
-        for (at, &due) in self.due_buf.iter().enumerate().skip(self.due_at) {
-            if batch.len() >= most {
-                self.due_at = at;
+        while !self.offs_done {
+            if batch.len() >= most && cur.offs.any() {
                 self.off_count += batch.len() - first;
                 return false;
             }
-            match due {
-                Due::Off((ch, key)) => off!(ch, key),
-                Due::Track(i) => self.track_buf.push(i),
-                Due::Run(from, n) => {
-                    let runs = from..from + n as u32;
-                    for run in &cur.runs[runs.start as usize..runs.end as usize] {
+            match cur.offs.pop() {
+                None => {
+                    self.offs_done = true;
+                    self.off_count += batch.len() - first;
+                }
+                Some(Off::Key(ch, key)) => off!(ch, key),
+                Some(Off::Run(from, n)) => {
+                    for i in from..from + n as u32 {
+                        let run = cur.offs.run(i);
                         let keys = &run.keys[..run.n as usize];
                         if skipper.run_off(run.ch, keys) {
                             self.polyphony = self.polyphony.saturating_sub(run.n as u32);
@@ -1112,14 +1080,10 @@ impl Engine {
                             }
                         }
                     }
-                    // The first on top, so that they are taken again in order.
-                    cur.free_runs.extend(runs.rev());
+                    cur.offs.free(from, n);
                 }
             }
         }
-        self.due_buf.clear();
-        self.due_at = 0;
-        self.off_count += batch.len() - first;
 
         // A track standing for identical ones counts them; they are not played again.
         let mut copies = self.copies;
@@ -1141,7 +1105,7 @@ impl Engine {
         }
         macro_rules! note {
             ($ch:expr, $key:expr, $vel:expr, $dur:expr) => {{
-                let sent = note!($ch, $key, $vel, $dur, |e, ch, key| cur.due.push(e, Due::Off((ch, key))));
+                let sent = note!($ch, $key, $vel, $dur, |e, ch, key| cur.offs.push(e, ch, key));
                 count!(1, sent as u32);
             }};
             ($ch:expr, $key:expr, $vel:expr, $dur:expr, |$e:ident, $c:ident, $k:ident| $off:expr) => {{
@@ -1187,30 +1151,7 @@ impl Engine {
                     }
                 }
                 count!(keys.len() as u64, sent);
-                #[cfg(test)]
-                let one_each = NO_RUN_GROUPS.with(|g| g.get());
-                #[cfg(not(test))]
-                let one_each = false;
-                if run.n == 1 || one_each {
-                    for &key in &run.keys[..run.n as usize] {
-                        cur.due.push(end, Due::Off((ch, key)));
-                    }
-                } else if run.n > 1 {
-                    let i = match cur.free_runs.pop() {
-                        Some(i) => {
-                            cur.runs[i as usize] = run;
-                            i
-                        }
-                        None => {
-                            cur.runs.push(run);
-                            cur.runs.len() as u32 - 1
-                        }
-                    };
-                    match cur.due.last_at(end) {
-                        Some(Due::Run(from, n)) if *from + *n as u32 == i && *n < RUNS_MOST => *n += 1,
-                        _ => cur.due.push(end, Due::Run(i, 1)),
-                    }
-                }
+                cur.offs.push_run(end, run);
             }};
         }
         macro_rules! sysex {
@@ -1245,7 +1186,7 @@ impl Engine {
                     }
                 }
                 if let Some(t) = p.peek_tick() {
-                    cur.due.push(t, Due::Track(pipe::READER));
+                    cur.tracks.push(t, pipe::READER);
                 }
                 self.track_buf.clear();
             }
@@ -1280,7 +1221,7 @@ impl Engine {
                 }
             }
             if let Some(t) = r.peek_tick(data) {
-                cur.due.push(t, Due::Track(i));
+                cur.tracks.push(t, i);
             }
         }
         self.track_buf.clear();
@@ -1293,25 +1234,12 @@ impl Engine {
         if self.pipe.is_some() || self.par.is_some() {
             return;
         }
-        // Tracks to the reader, note-offs stay: taken out in order, so the note-offs of a
-        // tick keep theirs.
-        let (mut tracks, mut offs, mut buf) = (RadixHeap::new(), RadixHeap::new(), Vec::new());
-        while let Some(t) = self.cur.due.min_key() {
-            self.cur.due.take_min(&mut buf);
-            for d in buf.drain(..) {
-                match d {
-                    Due::Track(i) => tracks.push(t, i),
-                    d => offs.push(t, d),
-                }
-            }
-        }
+        let tracks = std::mem::replace(&mut self.cur.tracks, RadixHeap::new());
         let mut p = pipe::Pipe::new(song, std::mem::take(&mut self.cur.readers), tracks);
-        // The reader's next tick stands in the queue for the tracks' (as the serial engine has
-        // them there, so the queue never moves past the tick being played).
+        // The reader's next tick stands in the queue for the tracks'.
         if let Some(t) = p.peek_tick() {
-            offs.push(t, Due::Track(pipe::READER));
+            self.cur.tracks.push(t, pipe::READER);
         }
-        self.cur.due = offs;
         self.pipe = Some(p);
     }
 
@@ -1320,18 +1248,13 @@ impl Engine {
     /// No seek: that rescans seconds of a dense song, and ran on every switch to parallel.
     fn leave_pipe(&mut self, song: &SongData) {
         let Some(p) = self.pipe.take() else { return };
-        let (mut due, mut buf) = (RadixHeap::new(), Vec::new());
-        while let Some(t) = self.cur.due.min_key() {
-            self.cur.due.take_min(&mut buf);
-            due.extend_from(t, buf.drain(..).filter(|&d| d != Due::Track(pipe::READER)));
-        }
         self.cur.readers = p.finish();
+        self.cur.tracks = RadixHeap::new();
         for (i, r) in self.cur.readers.iter().enumerate() {
             if let Some(t) = r.peek_tick(song.midi.track(i)) {
-                due.push(t, Due::Track(i as u32));
+                self.cur.tracks.push(t, i as u32);
             }
         }
-        self.cur.due = due;
     }
 }
 
@@ -2643,10 +2566,9 @@ mod tests {
         assert_eq!(s.chase, [pack_short(0x91, 48, 80), pack_short(0x90, 60, 100)]);
         let mut cursor = s.cursor;
         assert_eq!(cursor.next_tick(), Some(192));
-        let mut offs: Vec<_> = cursor.due.items().collect();
-        offs.retain(|(_, d)| matches!(d, Due::Off(_)));
+        let mut offs: Vec<_> = cursor.offs.keys().collect();
         offs.sort();
-        assert_eq!(offs, [(192, Due::Off((0, 60))), (384, Due::Off((1, 48)))]);
+        assert_eq!(offs, [(192, 0, 60), (384, 1, 48)]);
     }
 
     #[test]
@@ -2697,7 +2619,7 @@ mod tests {
 
         let mut eng = Engine::new(Cursor::seek(&song, 0).cursor, Skipper::new(0, true));
         let mut batch = vec![];
-        while let Some(tick) = eng.cur.next_tick() {
+        while let Some(tick) = eng.next_tick() {
             eng.process_tick(&song, tick, 0, 0.0, &mut batch);
         }
         let m = &song.midi;
@@ -2802,7 +2724,7 @@ mod tests {
         let (song, _) = load_random_song("pipeline");
         let mut eng = Engine::new(Cursor::seek(&song, 0).cursor, Skipper::new(0, true));
         let mut want = vec![];
-        while let Some(tick) = eng.cur.next_tick() {
+        while let Some(tick) = eng.next_tick() {
             eng.process_tick(&song, tick, 0, 0.0, &mut want);
         }
         assert!(want.len() > 500);
@@ -2861,12 +2783,23 @@ mod tests {
         clock.set_running(0);
         finished();
         check(take(), 32);
-        stop.store(true, Ordering::SeqCst);
+        wind_down(&stop, cmd_tx, tel_rx);
         *crate::output::CAPTURE.lock().unwrap() = None;
     }
 
     /// Tests that play on the closed output with a capture on, one at a time: it is shared.
     static ONE_PLAYER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Stop a player and wait until its thread is gone: it sends all-notes-off as it ends, which
+    /// the next test's capture would get.
+    fn wind_down(stop: &AtomicBool, cmd_tx: Sender<PlayerCommand>, tel_rx: Receiver<PlayerTelemetry>) {
+        stop.store(true, Ordering::SeqCst);
+        drop(cmd_tx);
+        let start = Instant::now();
+        while !matches!(tel_rx.recv_timeout(Duration::from_millis(50)), Err(crossbeam_channel::RecvTimeoutError::Disconnected)) {
+            assert!(start.elapsed() < Duration::from_secs(20), "the player did not stop");
+        }
+    }
 
     #[test]
     fn a_tick_sent_in_parts_keeps_its_messages_their_order_and_one_timestamp() {
@@ -2876,7 +2809,7 @@ mod tests {
         // What each tick sends; a zero-length note's note-off is a turn of its own.
         let mut eng = Engine::new(Cursor::seek(&song, 0).cursor, Skipper::new(0, true));
         let (mut want, mut ticks) = (vec![], vec![]);
-        while let Some(tick) = eng.cur.next_tick() {
+        while let Some(tick) = eng.next_tick() {
             let from = want.len();
             eng.process_tick(&song, tick, 0, 0.0, &mut want);
             let shorts: Vec<u32> = want.drain(from..).filter(|&m| m as u8 != 0xF0).collect();
@@ -2898,7 +2831,7 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(20), "the song did not finish");
         }
         let got = crate::output::CAPTURE_TIMED.lock().unwrap().take().unwrap();
-        stop.store(true, Ordering::SeqCst);
+        wind_down(&stop, cmd_tx, tel_rx);
 
         // All of it, then the all-notes-off (2 messages x 16 channels).
         assert_eq!(got.len(), want.len() + 32);
@@ -2937,7 +2870,7 @@ mod tests {
         let (song, _) = load_random_song("stream");
         let mut eng = Engine::new(Cursor::seek(&song, 0).cursor, Skipper::new(0, true));
         let (mut batch, mut sent) = (vec![], 0);
-        while let Some(tick) = eng.cur.next_tick() {
+        while let Some(tick) = eng.next_tick() {
             eng.process_tick(&song, tick, 0, 0.0, &mut batch);
         }
         let batch = batch.repeat(20); // enough for several chunks
@@ -3034,6 +2967,12 @@ mod tests {
         assert_eq!(s.note_off(slot, 400), OffAction::Send);
         assert_eq!(s.keys[slot].sounding, 0);
     }
+    /// A file of its own for each call: the tests run at the same time.
+    pub(super) fn temp_mid(name: &str) -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        std::env::temp_dir().join(format!("kimrashi_{name}_{}_{}.mid", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
+    }
+
     /// What a tick should send: its note-offs (sorted), then its messages in track order.
     type Tick = (Vec<u32>, Vec<u32>);
 
@@ -3101,7 +3040,7 @@ mod tests {
     }
 
     fn load_random_song(name: &str) -> (Arc<SongData>, std::collections::BTreeMap<u64, Tick>) {
-        let path = std::env::temp_dir().join(format!("kimrashi_{name}_{}.mid", std::process::id()));
+        let path = temp_mid(name);
         let want = random_song(&path);
         let song = SongData::load(&path, 127, &Default::default()).unwrap();
         let _ = std::fs::remove_file(&path);
@@ -3113,7 +3052,7 @@ mod tests {
         let (song, want) = load_random_song("engine");
         let mut eng = Engine::new(Cursor::seek(&song, 0).cursor, Skipper::new(0, true));
         let mut got: std::collections::BTreeMap<u64, Tick> = Default::default();
-        while let Some(tick) = eng.cur.next_tick() {
+        while let Some(tick) = eng.next_tick() {
             let mut batch = vec![];
             eng.process_tick(&song, tick, 0, 0.0, &mut batch);
             let n_offs = batch.iter().take_while(|&&m| m & 0xF0 == 0x80).count();
@@ -3134,7 +3073,7 @@ mod tests {
         eng.skipper.interval_us = 600; // 100 us per tick: a key can sound every 6th tick
         let (mut ons, mut offs) = ([0i32; SLOTS], [0i32; SLOTS]);
         let mut sent = 0;
-        while let Some(tick) = eng.cur.next_tick() {
+        while let Some(tick) = eng.next_tick() {
             let mut batch = vec![];
             eng.process_tick(&song, tick, tick as u64 * 100, 100.0, &mut batch);
             for m in batch {
@@ -3158,7 +3097,7 @@ mod tests {
     /// A song to compare engines on: `tracks` tracks of notes on few keys (so keys are
     /// struck again while sounding), some of them zero-length, with controllers and SysEx
     /// among them.
-    fn dense_song(name: &str, tracks: usize) -> Arc<SongData> {
+    pub(super) fn dense_song(name: &str, tracks: usize) -> Arc<SongData> {
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
         let mut rnd = move |n: u64| {
             x ^= x << 13;
@@ -3202,7 +3141,7 @@ mod tests {
             file.extend_from_slice(&(trk.len() as u32).to_be_bytes());
             file.extend_from_slice(&trk);
         }
-        let path = std::env::temp_dir().join(format!("kimrashi_{name}_{}.mid", std::process::id()));
+        let path = temp_mid(name);
         std::fs::write(&path, file).unwrap();
         let song = SongData::load(&path, 127, &Default::default()).unwrap();
         let _ = std::fs::remove_file(&path);
@@ -3212,7 +3151,7 @@ mod tests {
     /// 40 tracks that strike 5000 notes each at one tick (every other note with a velocity of
     /// its own, so they are read one by one), let go of them at a later one, and do it again
     /// with a SysEx and zero-length notes among them. A few notes around that.
-    fn chord_song() -> Arc<SongData> {
+    pub(super) fn chord_song() -> Arc<SongData> {
         const TRACKS: usize = 40;
         let mut file = b"MThd".to_vec();
         file.extend_from_slice(&[0, 0, 0, 6, 0, 1, 0, TRACKS as u8, 0, 96]);
@@ -3239,9 +3178,7 @@ mod tests {
             file.extend_from_slice(&(trk.len() as u32).to_be_bytes());
             file.extend_from_slice(&trk);
         }
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("kimrashi_chord_{}_{n}.mid", std::process::id()));
+        let path = temp_mid("chord");
         std::fs::write(&path, file).unwrap();
         let song = SongData::load(&path, 127, &Default::default()).unwrap();
         let _ = std::fs::remove_file(&path);
@@ -3351,7 +3288,7 @@ mod tests {
     fn leaving_the_reader_inside_a_dense_tick_hands_back_the_start_of_it() {
         let song = chord_song();
         let state = |eng: &Engine| {
-            let mut due: Vec<_> = eng.cur.due.items().filter(|d| matches!(d.1, Due::Track(_))).collect();
+            let mut due: Vec<_> = eng.cur.tracks.items().collect();
             due.sort();
             (format!("{:?}", eng.cur.readers), due)
         };
@@ -3404,7 +3341,7 @@ mod tests {
     }
 
     /// Three tracks of same-tick runs (bulk reads), now and then broken by a note of its own.
-    fn runs_song() -> Arc<SongData> {
+    pub(super) fn runs_song() -> Arc<SongData> {
         let mut x = 0x2545_F491_4F6C_DD1Du64;
         let mut rnd = move |n: u64| {
             x ^= x << 13;
@@ -3445,7 +3382,7 @@ mod tests {
             file.extend_from_slice(&(trk.len() as u32).to_be_bytes());
             file.extend_from_slice(&trk);
         }
-        let path = std::env::temp_dir().join(format!("kimrashi_runs_{}.mid", std::process::id()));
+        let path = temp_mid("runs");
         std::fs::write(&path, file).unwrap();
         let song = SongData::load(&path, 127, &Default::default()).unwrap();
         let _ = std::fs::remove_file(&path);
@@ -3462,9 +3399,9 @@ mod tests {
             let mut eng = Engine::new(Cursor::seek(&song, 0).cursor, Skipper::new(0, true));
             eng.skipper.interval_us = interval;
             let (mut msgs, mut most) = (vec![], 0);
-            while let Some(tick) = eng.cur.next_tick() {
+            while let Some(tick) = eng.next_tick() {
                 eng.process_tick(&song, tick, tick as u64 * 100, 100.0, &mut msgs);
-                most = most.max(eng.cur.due.len());
+                most = most.max(eng.cur.offs.len());
             }
             NO_RUN_GROUPS.with(|g| g.set(false));
             assert_eq!(eng.polyphony, 0);
@@ -3832,7 +3769,7 @@ mod tests {
         }
 
         let mut heap = RadixHeap::new();
-        heap.push(1, Due::Track(0));
+        heap.push(1, Off::Run(0, 1));
         assert_eq!(std::mem::size_of_val(&heap.buckets[1][0]), 12);
         assert_eq!(std::mem::size_of::<crate::seek::LongNote>(), 16);
     }
