@@ -10,9 +10,10 @@ use super::*;
 /// Ticks a page covers at most.
 pub(super) const SPAN_MOST: u64 = 1 << 14;
 /// Notes wanted in the first page, which the engine waits for, and in the later ones. A page
-/// may have up to twice as many.
+/// may have up to twice as many. (Bigger ones don't stay in the cache between the thread that
+/// makes them and the one that plays them, and are slower.)
 pub(super) const NOTES_FIRST: usize = 4_096;
-pub(super) const NOTES_MOST: usize = 65_536;
+pub(super) const NOTES_MOST: usize = 16_384;
 /// Pages the reader thread may be ahead.
 pub(super) const PAGES_AHEAD: usize = 8;
 
@@ -43,6 +44,15 @@ pub(super) struct Page {
     pub sysex: Vec<SysexRef>,
     /// The tracks read for this page, and where each one's reader stood before it.
     pub starts: Vec<(u32, TrackReader)>,
+}
+
+impl Page {
+    /// 16 keys from `at` on, whatever of them belongs to the entry there: copying a fixed
+    /// number is quicker. (After the last entry's come 16 more.)
+    #[inline]
+    pub(super) fn keys16(&self, at: u32) -> [u8; 16] {
+        self.keys[at as usize..][..16].try_into().unwrap()
+    }
 }
 
 /// Makes a song's pages one after another.
@@ -105,51 +115,43 @@ impl Maker {
         let end = page.first.saturating_add(self.span);
         // (With a bulk run on top the buffers stay within a power of two, so they don't double.)
         let limit = 2 * self.want.max(16) - 16;
-        let (mut records, mut keys) = (0, [0u8; 16]);
+        // No more entries or keys than records, and 16 keys are written at a time.
+        page.entries.reserve(limit + 16);
+        page.keys.resize(limit + 48, 0);
+        let (mut records, mut at) = (0, 0);
         for (i, &next) in self.next.iter().enumerate() {
             if next >= end {
                 continue;
             }
-            let (data, r) = (song.midi.track(i), &mut self.readers[i]);
+            let r = &mut self.readers[i];
             page.starts.push((i as u32, *r));
-            while let Some((tick, rec)) = r.next_before(data, end) {
-                let entry = Entry { tick: (tick - page.first) as u32, track: i as u32, ..Default::default() };
-                records += 1;
-                match rec {
-                    Record::Note { ch, key, vel, dur } => {
-                        let entry = Entry { dur: dur.map_or(0, |d| d + 1), status: 0x90 | ch, vel, ..entry };
-                        page.entries.push(Entry { at: page.keys.len() as u32, n: 1, ..entry });
-                        page.keys.push(key);
-                        // The plain notes right after it share everything but the key.
-                        while records <= limit {
-                            let Some((.., n)) = r.same_tick_run(data, &mut keys) else { break };
-                            records += n;
-                            let last = page.entries.last_mut().unwrap();
-                            if last.n as usize + n <= 16 {
-                                last.n += n as u8;
-                            } else {
-                                page.entries.push(Entry { at: page.keys.len() as u32, n: n as u8, ..entry });
-                            }
-                            page.keys.extend_from_slice(&keys[..n]);
-                        }
+            let (first, entries, sysex) = (page.first, &mut page.entries, &mut page.sysex);
+            r.read_to(song.midi.track(i), end, &mut page.keys, &mut at, |tick, rec| {
+                let entry = Entry { tick: (tick - first) as u32, track: i as u32, ..Default::default() };
+                let (entry, n) = match rec {
+                    Bulk::Notes { ch, vel, dur, at, n } => (Entry { at: at as u32, dur, status: 0x90 | ch, vel, n: n as u8, ..entry }, n),
+                    Bulk::Other(Record::Sysex { status, at, len }) => {
+                        sysex.push(SysexRef { status, at, len });
+                        (Entry { status, at: sysex.len() as u32 - 1, ..entry }, 1)
                     }
-                    Record::Other { status, d1, d2 } => page.entries.push(Entry { status, vel: d1, n: d2, ..entry }),
-                    Record::Sysex { status, at, len } => {
-                        page.entries.push(Entry { status, at: page.sysex.len() as u32, ..entry });
-                        page.sysex.push(SysexRef { status, at, len });
-                    }
+                    Bulk::Other(Record::Other { status, d1, d2 }) => (Entry { status, vel: d1, n: d2, ..entry }, 1),
+                    Bulk::Other(Record::Note { .. }) => unreachable!("notes come as `Notes`"),
+                };
+                entries.push(entry);
+                records += n;
+                records <= limit
+            });
+            if records > limit {
+                if self.span == 1 {
+                    break;
                 }
-                if records > limit {
-                    if self.span == 1 {
-                        return Some(records);
-                    }
-                    for &(i, start) in &page.starts {
-                        self.readers[i as usize] = start;
-                    }
-                    return None;
+                for &(i, start) in &page.starts {
+                    self.readers[i as usize] = start;
                 }
+                return None;
             }
         }
+        page.keys.truncate(at + 16); // see `keys16`
         Some(records)
     }
 

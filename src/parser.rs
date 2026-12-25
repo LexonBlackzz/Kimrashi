@@ -202,6 +202,15 @@ pub struct Chunk {
     len: u32,
 }
 
+/// What `TrackReader::read_to` gives: one record, or several notes at once.
+#[derive(Clone, Copy, Debug)]
+pub enum Bulk {
+    /// 1 to 16 notes that share all but their keys, which are the `n` from `at` on. `dur` is
+    /// their duration + 1, 0 if they are never released.
+    Notes { ch: u8, vel: u8, dur: u32, at: usize, n: usize },
+    Other(Record),
+}
+
 /// Read position in a packed track. Cheap to copy, so callers can peek ahead.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TrackReader {
@@ -305,6 +314,67 @@ impl TrackReader {
         self.pos += 2 * n;
         self.left -= 2 * n as u32;
         Some((self.running & 0x0F, self.vel, self.dur.checked_sub(1), n))
+    }
+
+    /// Read on to `end` (not including it), or until `out` returns false, which gets the tick of
+    /// what is read. Notes' keys go to `keys` from `at` on, where there must be 16 bytes
+    /// more than are used.
+    ///
+    /// The same as `next_before` over and over, but a chunk is walked in one go, with the
+    /// position and the running values in registers.
+    pub fn read_to(&mut self, t: Track, end: u64, keys: &mut [u8], at: &mut usize, mut out: impl FnMut(u64, Bulk) -> bool) {
+        while let Some((start, stop, next_chunk)) = self.locate(t) {
+            let b = &t.store[..stop];
+            let Self { mut tick, mut running, mut vel, mut dur, .. } = *self;
+            let (mut p, mut k, mut go_on) = (start, *at, true);
+            while go_on && p < stop {
+                let (v, mut q) = get_vlv(b, p);
+                let now = tick.wrapping_add(v >> 2);
+                if now >= end {
+                    go_on = false;
+                    break;
+                }
+                tick = now;
+                let status = if b[q] & 0x80 != 0 { b[q] } else { running };
+                if !matches!(status & 0xF0, 0x80 | 0x90) {
+                    let mut r = Self { tick, running, vel, dur, ..*self };
+                    let rec = r.body(b, v, q, stop);
+                    (p, running) = (r.pos, r.running);
+                    go_on = out(tick, Bulk::Other(rec));
+                    continue;
+                }
+                q += (b[q] >> 7) as usize;
+                running = status;
+                let room = &mut keys[k..k + 16];
+                room[0] = b[q] | (!running & 0x10) << 3;
+                q += 1;
+                if v & 1 != 0 {
+                    vel = b[q];
+                    q += 1;
+                }
+                if v & 2 != 0 {
+                    let (d, after) = get_vlv(b, q);
+                    (dur, q) = (d as u32, after);
+                }
+                // The plain notes after it: no delay, velocity or duration of their own.
+                let mut n = 1;
+                while n < 16 && q + 1 < stop && b[q] == 0 && b[q + 1] < 0x80 && running & 0xF0 == 0x90 {
+                    room[n] = b[q + 1];
+                    (n, q) = (n + 1, q + 2);
+                }
+                p = q;
+                go_on = out(tick, Bulk::Notes { ch: running & 0x0F, vel, dur, at: k, n });
+                k += n;
+            }
+            if p == start {
+                return;
+            }
+            *self = Self { pos: p, left: (stop - p) as u32, next_chunk, tick, running, vel, dur };
+            *at = k;
+            if !go_on {
+                return;
+            }
+        }
     }
 
     /// Decode the next record and its absolute tick.
@@ -2269,6 +2339,70 @@ mod tests {
             out.push((tick, rec));
         }
         out
+    }
+
+    /// Chords of plain notes, of which some are longer than a bulk read takes at once.
+    fn chords(rng: &mut Rng) -> Vec<u8> {
+        let mut raw = vec![0, 0x90];
+        for _ in 0..200 {
+            let (keys, vel) = (rng.below(60) as u8 + 1, 60 + rng.below(3) as u8);
+            for k in 0..keys {
+                // Now and then one of its own velocity in the middle.
+                raw.extend([30 + k, if rng.below(30) == 0 { 100 } else { vel }, 0]);
+            }
+            *raw.last_mut().unwrap() = 1 + rng.below(3) as u8;
+            for k in 0..keys {
+                raw.extend([30 + k, 0, 0]);
+            }
+            *raw.last_mut().unwrap() = rng.below(4) as u8;
+        }
+        raw.extend([30, 1]);
+        raw
+    }
+
+    #[test]
+    fn reading_to_a_tick_gives_what_reading_one_by_one_does() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut longest = 0;
+        for seed in 0..200 {
+            let raw = if seed % 4 == 0 { chords(&mut rng) } else { random_track(&mut rng, 1 + (seed * 7) % 900).0 };
+            let m = pack_one(&raw);
+            let t = m.track(0);
+            let (mut one, mut r, mut tick) = (TrackReader::default(), TrackReader::default(), 0);
+            let (mut keys, mut at) = (vec![0u8; 100_000], 0);
+            loop {
+                // To some tick, and at most this many times.
+                let (end, most) = (tick + rng.below(40) * rng.below(40), 1 + rng.below(200));
+                let (mut got, mut times) = (vec![], 0);
+                r.read_to(t, end, &mut keys, &mut at, |tick, rec| {
+                    got.push((tick, rec));
+                    times += 1;
+                    times < most
+                });
+                for (tick, rec) in got {
+                    let mut next = || one.next_before(t, end).expect("a record too many");
+                    match rec {
+                        Bulk::Notes { ch, vel, dur, at, n } => {
+                            longest = longest.max(n);
+                            for &key in &keys[at..at + n] {
+                                assert_eq!(next(), (tick, Record::Note { ch, key, vel, dur: dur.checked_sub(1) }), "seed {seed}");
+                            }
+                        }
+                        Bulk::Other(rec) => assert_eq!(next(), (tick, rec), "seed {seed}"),
+                    }
+                }
+                // Both stand at the same place, also when it was stopped or had nothing to read.
+                assert_eq!(format!("{r:?}"), format!("{one:?}"), "seed {seed}");
+                if times < most {
+                    assert!(one.next_before(t, end).is_none(), "seed {seed}: it left some");
+                    tick = end;
+                }
+                if r.peek_tick(t).is_none() {
+                    break;
+                }
+            }
+        }
+        assert_eq!(longest, 16);
     }
 
     #[test]

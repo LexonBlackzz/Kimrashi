@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use crate::clock::PlaybackClock;
 use crate::omnimidi::{pack_short, OmniMIDI};
 use crate::output::{Output, OutputChoice, SvmsSetup};
-use crate::parser::{Record, TrackReader};
+use crate::parser::{Bulk, Record, TrackReader};
 use crate::song::SongData;
 
 #[cfg(test)]
@@ -916,6 +916,15 @@ fn fair_share(rates: &[f32], budget: f32) -> f32 {
     lo
 }
 
+/// Where `Engine::play` stops: before the first tick at or after `us`, after the tick that
+/// brings the batch to `msgs` messages, and inside a tick that brings it to `part`.
+#[derive(Clone, Copy)]
+struct Until {
+    us: u64,
+    msgs: usize,
+    part: usize,
+}
+
 /// The playback thread's hot path: turns ticks into MIDI messages. Free of clocks,
 /// channels and synth calls, so it can be benchmarked on its own.
 struct Engine {
@@ -935,7 +944,7 @@ struct Engine {
     peak_polyphony: u32,
     /// The SysEx messages whose markers are in the batch being built (see `SysexRef`).
     sysex: Vec<SysexRef>,
-    /// The tick `process_part` has left unfinished, and whether it is past the note-offs (any
+    /// The tick `play` has left unfinished, and whether it is past the note-offs (any
     /// due at the tick then are of its own zero-length notes, for the next call).
     part: Option<u64>,
     offs_done: bool,
@@ -1005,144 +1014,168 @@ impl Engine {
     /// more, with bulk runs); whether the tick is finished. If not, the next call carries on
     /// with it, and until it is, only `restart` may change the engine's position or mode.
     fn process_part(&mut self, tick: u64, target_us: u64, us_per_tick: f32, batch: &mut Vec<u32>, most: usize) -> bool {
-        let first = batch.len();
-        if self.part.is_none() {
-            self.off_count = 0;
-            if self.next_tick() != Some(tick) {
-                return true;
-            }
-            (self.part, self.offs_done) = (Some(tick), false);
+        if self.next_tick() != Some(tick) {
+            return true;
         }
-        debug_assert_eq!(self.part, Some(tick));
+        self.play(Until { us: u64::MAX, msgs: 0, part: most }, |_| (target_us, us_per_tick), batch, |_, _, _| {});
+        self.part.is_none()
+    }
+
+    /// Append the messages of the next tick, whenever it is, and of those after it as far as
+    /// `until` says. A tick carried on, or left unfinished, is the last. `time` gives a tick's
+    /// time and length (us); `visit` gets each tick's time, where its messages end in `batch`,
+    /// and whether it is finished.
+    fn play(
+        &mut self,
+        until: Until,
+        mut time: impl FnMut(u64) -> (u64, f32),
+        batch: &mut Vec<u32>,
+        mut visit: impl FnMut(u64, usize, bool),
+    ) {
+        debug_assert!(self.par.is_none());
+        let resumed = self.part.take();
+        let (mut offs_done, mut off_count) = if resumed.is_some() { (self.offs_done, self.off_count) } else { (false, 0) };
         let (song, offs, pages, skipper) = (&*self.song, &mut self.offs, &mut self.pages, &mut self.skipper);
-        // Note-offs due now go first, so a key struck again on this tick isn't cut off.
-        macro_rules! off {
-            ($ch:expr, $key:expr) => {{
-                let (ch, key): (u8, u8) = ($ch, $key);
-                match skipper.note_off(Skipper::slot(ch, key), tick) {
-                    OffAction::Send => {
-                        self.polyphony = self.polyphony.saturating_sub(1);
-                        batch.push(pack_short(0x80 | ch, key, 0));
-                    }
-                    OffAction::Postpone(t2) => offs.push(t2, ch, key),
-                    OffAction::Hold => {}
-                }
-            }};
-        }
-        while !self.offs_done {
-            if batch.len() >= most && offs.any() {
-                self.off_count += batch.len() - first;
-                return false;
+        let interval = skipper.interval_us;
+        // All of this is counted here and added up at the end.
+        let (mut decoded, mut played, mut sent) = (0u64, 0u64, 0u64);
+        let (mut poly, mut peak) = (self.polyphony, self.peak_polyphony);
+        // The tick of the next entry.
+        let mut next = pages.next_tick(song);
+        let mut going = false;
+        loop {
+            let Some(tick) = resumed.or_else(|| offs.next_below(next.unwrap_or(u64::MAX)).or(next)) else { break };
+            let (target_us, us_per_tick) = time(tick);
+            if going && target_us >= until.us {
+                break;
             }
-            match offs.pop() {
-                None => {
-                    self.offs_done = true;
-                    self.off_count += batch.len() - first;
+            let first = batch.len();
+            let mut whole = true;
+
+            // Note-offs due now go first, so a key struck again on this tick isn't cut off.
+            macro_rules! off {
+                ($ch:expr, $key:expr) => {{
+                    let (ch, key): (u8, u8) = ($ch, $key);
+                    match skipper.note_off(Skipper::slot(ch, key), tick) {
+                        OffAction::Send => {
+                            poly = poly.saturating_sub(1);
+                            batch.push(pack_short(0x80 | ch, key, 0));
+                        }
+                        OffAction::Postpone(t2) => offs.push(t2, ch, key),
+                        OffAction::Hold => {}
+                    }
+                }};
+            }
+            while !offs_done {
+                if batch.len() >= until.part && offs.any() {
+                    whole = false;
+                    break;
                 }
-                Some(Off::Key(ch, key)) => off!(ch, key),
-                Some(Off::Run(from, n)) => {
-                    for i in from..from + n as u32 {
-                        let run = offs.run(i);
-                        let keys = &run.keys[..run.n as usize];
-                        if skipper.run_off(run.ch, keys) {
-                            self.polyphony = self.polyphony.saturating_sub(run.n as u32);
-                            batch.extend(keys.iter().map(|&key| pack_short(0x80 | run.ch, key, 0)));
-                        } else {
-                            for &key in keys {
-                                off!(run.ch, key);
+                match offs.pop() {
+                    None => offs_done = true,
+                    Some(Off::Key(ch, key)) => off!(ch, key),
+                    Some(Off::Run(from, n)) => {
+                        for i in from..from + n as u32 {
+                            let run = offs.run(i);
+                            let keys = &run.keys[..run.n as usize];
+                            if skipper.run_off(run.ch, keys) {
+                                poly = poly.saturating_sub(run.n as u32);
+                                batch.extend(keys.iter().map(|&key| pack_short(0x80 | run.ch, key, 0)));
+                            } else {
+                                for &key in keys {
+                                    off!(run.ch, key);
+                                }
+                            }
+                        }
+                        offs.free(from, n);
+                    }
+                }
+            }
+            off_count += batch.len() - first;
+
+            while whole && next == Some(tick) {
+                if batch.len() >= until.part {
+                    whole = false;
+                    break;
+                }
+                let e = pages.page.entries[pages.at];
+                if e.status & 0xF0 != 0x90 {
+                    if e.status >= 0xF0 {
+                        batch.push(sysex_marker(self.sysex.len()));
+                        self.sysex.push(pages.page.sysex[e.at as usize]);
+                    } else {
+                        batch.push(pack_short(e.status, e.vel, e.n));
+                    }
+                    pages.at += 1;
+                    next = pages.next_tick(song);
+                    continue;
+                }
+                // A track standing for identical ones counts them; they are not played again.
+                decoded += e.n as u64;
+                played += e.n as u64 * song.midi.track_copies[e.track as usize];
+                let ch = e.status & 0x0F;
+                // (The note-off of a zero-length note lands on this tick: it's taken the next
+                // time round, after this note-on, as in the file.)
+                let end = e.dur.checked_sub(1).map(|d| tick + d as u64);
+                let dur_us = if interval > 0 { (e.dur.saturating_sub(1) as f32 * us_per_tick) as u64 } else { 0 };
+                let msg = |key: u8| pack_short(e.status, key, e.vel);
+                let sent_now = if e.n == 1 {
+                    let key = pages.page.keys[e.at as usize];
+                    // A skipped note leaves nothing behind: no note-off, no polyphony.
+                    let send = skipper.note_on(Skipper::slot(ch, key), target_us, end, dur_us);
+                    if send {
+                        batch.push(msg(key));
+                        if let Some(end) = end {
+                            offs.push(end, ch, key);
+                        }
+                    }
+                    send as u32
+                } else {
+                    let mut run = OffRun { ch, n: e.n, keys: pages.page.keys16(e.at) };
+                    if interval == 0 {
+                        let keys = &run.keys[..e.n as usize];
+                        skipper.run_on(ch, keys, target_us);
+                        batch.extend(keys.iter().map(|&key| msg(key)));
+                    } else {
+                        run.n = 0;
+                        for i in 0..e.n as usize {
+                            let key = run.keys[i];
+                            if skipper.note_on(Skipper::slot(ch, key), target_us, end, dur_us) {
+                                batch.push(msg(key));
+                                run.keys[run.n as usize] = key;
+                                run.n += 1;
                             }
                         }
                     }
-                    offs.free(from, n);
-                }
-            }
-        }
-
-        // A track standing for identical ones counts them; they are not played again.
-        let mut copies;
-        // Within a run notes only add to the counters, so they are counted all at once. `note!`
-        // says whether the note was sent, and gives the end tick of one that has it, and its
-        // channel and key, to queue its note-off.
-        macro_rules! count {
-            ($decoded:expr, $sent:expr) => {{
-                let (decoded, sent): (u64, u32) = ($decoded, $sent);
-                self.notes_played += copies * decoded;
-                self.repeats_skipped += (copies - 1) * decoded;
-                self.decoded += decoded;
-                self.notes_this_second += copies * decoded;
-                self.sent += sent as u64;
-                self.polyphony += sent;
-                self.peak_polyphony = self.peak_polyphony.max(self.polyphony);
-            }};
-        }
-        macro_rules! note {
-            ($ch:expr, $key:expr, $vel:expr, $dur:expr, |$e:ident, $c:ident, $k:ident| $off:expr) => {{
-                let (ch, key, vel, dur): (u8, u8, u8, Option<u32>) = ($ch, $key, $vel, $dur);
-                let end = dur.map(|d| tick + d as u64);
-                let dur_us = match dur {
-                    Some(d) if skipper.interval_us > 0 => (d as f32 * us_per_tick) as u64,
-                    _ => 0,
+                    if let Some(end) = end {
+                        offs.push_run(end, run);
+                    }
+                    run.n as u32
                 };
-                // A skipped note leaves nothing behind: no note-off, no polyphony.
-                let sent = skipper.note_on(Skipper::slot(ch, key), target_us, end, dur_us);
-                if sent {
-                    if let Some($e) = end {
-                        // A zero-length note's off lands on this tick: it's taken on
-                        // the next call, after this note-on, as in the file.
-                        let ($c, $k) = (ch, key);
-                        $off;
-                    }
-                    batch.push(pack_short(0x90 | ch, key, vel));
-                }
-                sent
-            }};
-        }
-        // Notes that share all but their key.
-        macro_rules! run {
-            ($ch:expr, $vel:expr, $dur:expr, $keys:expr) => {{
-                let (ch, vel, dur, keys): (u8, u8, Option<u32>, &[u8]) = ($ch, $vel, $dur, $keys);
-                let mut run = OffRun { ch, n: 0, keys: [0; 16] };
-                let (mut end, mut sent) = (0, 0);
-                if skipper.interval_us == 0 {
-                    skipper.run_on(ch, keys, target_us);
-                    batch.extend(keys.iter().map(|&key| pack_short(0x90 | ch, key, vel)));
-                    sent = keys.len() as u32;
-                    if let Some(d) = dur {
-                        run.keys[..keys.len()].copy_from_slice(keys);
-                        (run.n, end) = (keys.len() as u8, tick + d as u64);
-                    }
-                } else {
-                    for &key in keys {
-                        sent += note!(ch, key, vel, dur, |e, _c, k| {
-                            (run.keys[run.n as usize], run.n, end) = (k, run.n + 1, e);
-                        }) as u32;
-                    }
-                }
-                count!(keys.len() as u64, sent);
-                offs.push_run(end, run);
-            }};
-        }
-        while pages.next_tick(song) == Some(tick) {
-            if batch.len() >= most {
-                return false;
+                sent += sent_now as u64;
+                poly += sent_now;
+                pages.at += 1;
+                next = pages.next_tick(song);
             }
-            let e = pages.page.entries[pages.at];
-            pages.at += 1;
-            match e.status {
-                0x90..=0x9F => {
-                    copies = song.midi.track_copies[e.track as usize];
-                    let keys = &pages.page.keys[e.at as usize..][..e.n as usize];
-                    run!(e.status & 0x0F, e.vel, e.dur.checked_sub(1), keys);
-                }
-                0xF0.. => {
-                    batch.push(sysex_marker(self.sysex.len()));
-                    self.sysex.push(pages.page.sysex[e.at as usize]);
-                }
-                status => batch.push(pack_short(status, e.vel, e.n)),
+            // (Entries only add to it.)
+            peak = peak.max(poly);
+            visit(target_us, batch.len(), whole);
+            if !whole {
+                self.part = Some(tick);
+                break;
             }
+            if resumed.is_some() || batch.len() >= until.msgs {
+                break;
+            }
+            (offs_done, off_count, going) = (false, 0, true);
         }
-        self.part = None;
-        true
+        (self.offs_done, self.off_count) = (offs_done, off_count);
+        (self.polyphony, self.peak_polyphony) = (poly, peak);
+        self.decoded += decoded;
+        self.notes_played += played;
+        self.notes_this_second += played;
+        self.repeats_skipped += played - decoded;
+        self.sent += sent;
     }
 }
 
@@ -1204,13 +1237,19 @@ pub fn bench_engine(song: &Arc<SongData>) -> (u64, u64, u64, f64) {
         if std::env::var_os("ENGINE_PIPE").is_some() {
             eng.read_ahead();
         }
+        // The hash without `ENGINE_EXACT` sorts each tick's note-offs, so it goes tick by tick.
+        let sorted = hash && std::env::var_os("ENGINE_EXACT").is_none();
         while let Some(tick) = eng.next_tick().filter(|&t| t < stop) {
             batch.clear();
+            if !sorted {
+                let until = Until { us: stop.saturating_mul(1000), msgs: MAX_SLICE_MSGS, part: usize::MAX };
+                eng.play(until, |t| (t * 1000, 1000.0), &mut batch, |_, _, _| {});
+                feed(&batch);
+                continue;
+            }
             // Time follows the tick (1 tick = 1 ms) so a skip interval means something.
             eng.process_tick(tick, tick * 1000, 1000.0, &mut batch);
-            if hash && std::env::var_os("ENGINE_EXACT").is_none() {
-                batch[..eng.off_count].sort_unstable_by_key(|&m| Skipper::slot(m as u8, (m >> 8) as u8));
-            }
+            batch[..eng.off_count].sort_unstable_by_key(|&m| Skipper::slot(m as u8, (m >> 8) as u8));
             feed(&batch);
         }
     }
@@ -1768,7 +1807,6 @@ impl Decoder {
             // Song time moves faster than wall time when sped up, and a slice is one send.
             let span = (SLICE_SPAN_US as f64 * speed.max(1.0)) as u64;
             (slice.first_us, slice.resumed) = (first_us, resumed);
-            let (mut tick, mut tick_us) = (tick, first_us);
             if self.eng.par.is_some() {
                 let limit_us = (first_us + span).min(now_us.saturating_add(ahead));
                 let end_tick = tempo.time_to_tick(limit_us).max(tick + 1);
@@ -1783,23 +1821,22 @@ impl Decoder {
                     }
                 }
             } else {
-            loop {
-                let us_per_tick = tempo.us_per_tick(self.seg_idx);
-                let whole = self.eng.process_part(tick, tick_us, us_per_tick, &mut slice.msgs, MAX_PART_MSGS);
-                slice.ticks += whole as u32;
-                if timed {
-                    slice.times.push(((tick_us - first_us).min(u32::MAX as u64) as u32, slice.msgs.len() as u32));
-                }
-                if !whole || resumed || slice.msgs.len() >= MAX_SLICE_MSGS {
-                    break;
-                }
-                let Some(next) = self.eng.next_tick() else { break };
-                let next_us = tempo.tick_to_time_with_cache(next, &mut self.seg_idx);
-                if next_us - first_us >= span || next_us > now_us.saturating_add(ahead) {
-                    break;
-                }
-                (tick, tick_us) = (next, next_us);
-            }
+                let until = Until {
+                    us: (first_us + span).min(now_us.saturating_add(ahead).saturating_add(1)),
+                    msgs: MAX_SLICE_MSGS,
+                    part: MAX_PART_MSGS,
+                };
+                let seg = &mut self.seg_idx;
+                let time = |t: u64| {
+                    let us = tempo.tick_to_time_with_cache(t, seg);
+                    (us, tempo.us_per_tick(*seg))
+                };
+                self.eng.play(until, time, &mut slice.msgs, |us, end, whole| {
+                    slice.ticks += whole as u32;
+                    if timed {
+                        slice.times.push(((us - first_us).min(u32::MAX as u64) as u32, end as u32));
+                    }
+                });
             }
             std::mem::swap(&mut self.eng.sysex, &mut slice.sysex);
             self.eng.sysex.clear();
@@ -3101,6 +3138,53 @@ mod tests {
                     for piped in [false, true] {
                         assert!(play(piped, most) == want, "{name}, interval {interval}, parts of {most}, piped {piped}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_slice_is_its_ticks_played_one_by_one() {
+        for (name, song) in [("chords", chord_song()), ("runs", runs_song()), ("dense", dense_song("slice", 5))] {
+            for (interval, ahead) in [(0, false), (0, true), (800, false), (800, true)] {
+                let new_eng = || {
+                    let mut eng = Engine::new(song.clone(), Cursor::seek(&song, 0).cursor, Skipper::new(0, true));
+                    eng.skipper.interval_us = interval;
+                    if ahead {
+                        eng.read_ahead();
+                    }
+                    eng
+                };
+                let time = |tick: u64| (tick * 100, 100.0f32);
+                // The messages, when each tick was finished and with which message, and the counters.
+                let result = |eng: Engine, msgs: Vec<u32>, ticks: Vec<(u64, usize)>| {
+                    (msgs, ticks, eng.sysex, eng.skipper.skipped, eng.notes_played, eng.peak_polyphony, eng.polyphony)
+                };
+                let (mut eng, mut msgs, mut ticks) = (new_eng(), vec![], vec![]);
+                while let Some(tick) = eng.next_tick() {
+                    eng.process_tick(tick, time(tick).0, 100.0, &mut msgs);
+                    ticks.push((time(tick).0, msgs.len()));
+                }
+                let one = result(eng, msgs, ticks);
+                for (span, most, part) in [(500, 8_192, usize::MAX), (500, 8_192, 1_000), (u64::MAX, 64, 7)] {
+                    let (mut eng, mut msgs, mut ticks, mut slices) = (new_eng(), vec![], vec![], 0);
+                    while let Some(first) = eng.next_tick() {
+                        let us = time(first).0.saturating_add(span);
+                        let (resumed, mut slice, mut visits) = (eng.part.is_some(), vec![], vec![]);
+                        eng.play(Until { us, msgs: most, part }, time, &mut slice, |us, end, whole| visits.push((us, end, whole)));
+                        slices += 1;
+                        assert!(visits.iter().skip(1).all(|v| v.0 < us), "{name}: past the slice's end");
+                        assert!(!resumed || visits.len() == 1, "{name}: a tick carried on is the last");
+                        assert!(visits.iter().rev().skip(1).all(|v| v.2 && v.1 < most), "{name}: went on after its last tick");
+                        assert_eq!(visits.last().unwrap().2, eng.part.is_none());
+                        ticks.extend(visits.iter().filter(|v| v.2).map(|v| (v.0, msgs.len() + v.1)));
+                        msgs.append(&mut slice);
+                    }
+                    // (The chords are nine ticks, each more than a slice.)
+                    if part == usize::MAX && name != "chords" {
+                        assert!(slices * 3 < ticks.len() * 2, "{name}: {slices} slices for {} ticks", ticks.len());
+                    }
+                    assert!(result(eng, msgs, ticks) == one, "{name}, interval {interval}, ahead {ahead}, {span} us, {most}, {part}");
                 }
             }
         }
