@@ -1,6 +1,7 @@
 # Notes stored as chords, and loading on all cores
 
-Status: waiting for approval. Written 2026-12-25. Builds on the branch `loading-in-pieces`.
+Status: approved on 2026-12-25 with the changed order within a tick, and built on the branch `loading-in-pieces`. What came
+out differently is in the last section.
 Replaces `2026-12-25-smaller-songs-in-memory-design.md` (zstd), which was never built.
 
 ## Intent
@@ -285,3 +286,27 @@ progress display, and putting the finished parts of the store together.
 - How threads wait for a piece's start. (Waking all of them at once was slow.)
 - What the load info shows instead of today's numbers about packing. Notes per chord would be nice.
 - The exact way into the xz library for single blocks. Its checksums are still checked.
+
+## As built
+
+Differences from the plan above:
+
+- Steps 4 and 5 were built together. The loader on all cores is the only one, also for a single thread.
+- **A cut can be inside a chord**: at over 4 KB of events for one tick no better place is looked for. The two halves become one chord
+  again when the loose ends are written (`Writer::rewrite`). A piece that is less than a chunk when packed goes on into the
+  next one. Before this, F2A took 34 MB.
+- The end of a chunk is only settled when the next moment begins, as half a chord must not decide it.
+- Notes that wait for a release in a later piece take about 20 bytes instead of 64 (`Releases`). F3 peaked at 910 MB before,
+  at 400 now.
+- A page entry counts up to 64 copies of its keys, so copies cost next to nothing when notes are skipped.
+
+Goals that are missed:
+
+- **Memory:** F2A has 27 MB, not 22-24, The Nuker 4 has 4.1, not 3.2. About every second join doesn't get back in step with what one
+  long track would give, and leaves a chunk nobody else has. With pieces of 4 MB they have 23.7 and 3.5, but some songs need more
+  memory while loading. Going on into the piece's own chunks until both agree would help, and needs the chunks that nobody
+  uses any more to be dropped at the end.
+- **Peak while loading:** songs under about 1 GB need up to 130 MB more than before, for the buffers of 20 threads. DYHTM and Funky Stars
+  need more, too: more of them is unpacked ahead.
+- **Skipping every note of gold2** is about 15% slower than before. It has 1.2 notes per chord, so there is nothing to gain. With nothing
+  skipped it is as fast as before.

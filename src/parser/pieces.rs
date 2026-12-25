@@ -129,8 +129,9 @@ struct Piece<'a> {
     lists: [Vec<u32>; 3],
 }
 
-/// The loose ends of a piece that is written.
+/// The loose ends of a piece that is written. Without a `cut`, the end of a chunk, in it, it is all head.
 struct Ends {
+    cut: bool,
     head: Vec<u8>,
     tail: Vec<u8>,
 }
@@ -481,39 +482,23 @@ impl<'a> Crew<'a> {
         Ok(())
     }
 
-    /// Write the rest of a piece, and its loose ends with those of its neighbours that are written.
+    /// Write the rest of a piece, and its loose ends with those of its neighbours if they are written.
     fn write(&self, me: &mut Worker<'a>, track: &Big<'a>, k: usize, mut parked: Box<Parked<'a>>) {
         me.pairer.finish(&mut parked);
         self.spare_parked.lock().unwrap().push(parked);
         let out = &mut me.pairer.out;
-        // (A piece without the end of a chunk is all head.)
-        let ends = if out.loose { Ends { head: out.take_rest(), tail: Vec::new() } } else { Ends { head: std::mem::take(&mut out.head), tail: out.take_rest() } };
+        let cut = !out.loose;
+        let ends = if cut { Ends { cut, head: std::mem::take(&mut out.head), tail: out.take_rest() } } else { Ends { cut, head: out.take_rest(), tail: Vec::new() } };
         let list = std::mem::take(&mut out.refs);
 
         let mut state = track.state.lock().unwrap();
         state.track.add(out);
-        let last = state.all - 1;
-        state.piece(k).lists[1] = list;
-        state.pieces[k].ends = Some(ends);
-        // Ends that belong together: the tail of a piece, and the head of the next.
-        let mut joins: Vec<(usize, usize, [Vec<u8>; 2])> = Vec::new();
-        let mut join = |state: &mut State<'a>, k: usize| {
-            let head = |s: &mut State<'a>, k: usize| s.pieces[k].ends.as_mut().map(|e| std::mem::take(&mut e.head));
-            if k > 0 && state.piece(k - 1).ends.is_none() || state.piece(k).ends.is_none() {
-                return;
-            }
-            let tail = if k > 0 { std::mem::take(&mut state.pieces[k - 1].ends.as_mut().unwrap().tail) } else { Vec::new() };
-            joins.push((k, 0, [tail, head(state, k).unwrap()]));
-        };
-        join(&mut state, k);
-        if k < last {
-            join(&mut state, k + 1);
-        } else {
-            joins.push((k, 2, [std::mem::take(&mut state.pieces[k].ends.as_mut().unwrap().tail), Vec::new()]));
-        }
+        let piece = state.piece(k);
+        (piece.lists[1], piece.ends) = (list, Some(ends));
+        let joins = [state.loose(k, true), if cut { state.loose(k, false) } else { None }];
         drop(state);
         let mut written = Vec::new();
-        for (k, list, parts) in joins {
+        for (k, list, parts) in joins.into_iter().flatten() {
             me.joins.rewrite(&parts);
             written.push((k, list, std::mem::take(&mut me.joins.refs), me.joins.written));
         }
@@ -542,6 +527,28 @@ impl<'a> State<'a> {
             self.pieces.resize_with(k + 1, Piece::default);
         }
         &mut self.pieces[k]
+    }
+
+    /// The loose ends that belong together with the head of piece `k`, or with its tail: from the last cut
+    /// before to the next one. Also in which of a piece's lists they go. None if some aren't written yet.
+    fn loose(&mut self, k: usize, head: bool) -> Option<(usize, usize, Vec<Vec<u8>>)> {
+        let cut = |k: usize| self.pieces.get(k).and_then(|p| p.ends.as_ref()).map(|e| e.cut);
+        // They are the tail of piece `from - 1` (if there is one) and the heads from there up to piece `to`.
+        let (mut from, mut to) = if head { (k, k) } else { (k + 1, k + 1) };
+        while from > 0 && !cut(from - 1)? {
+            from -= 1;
+        }
+        while to < self.all && !cut(to)? {
+            to += 1;
+        }
+        let mut parts = Vec::with_capacity(to + 2 - from);
+        if from > 0 {
+            parts.push(std::mem::take(&mut self.pieces[from - 1].ends.as_mut()?.tail));
+        }
+        for p in &mut self.pieces[from..self.all.min(to + 1)] {
+            parts.push(std::mem::take(&mut p.ends.as_mut()?.head));
+        }
+        Some(if to < self.all { (to, 0, parts) } else { (to - 1, 2, parts) })
     }
 
     /// Add up the looks whose turn it is.

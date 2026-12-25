@@ -510,6 +510,8 @@ pub(super) struct Writer<'a> {
     data: Vec<u8>,
     at: usize,
     key: (u64, u64),
+    /// It ends with the last moment, unless a cut turns out to be inside that one (see `rewrite`).
+    due: bool,
     /// As in `ChordReader`.
     last: [Chord; 32],
     seen: u32,
@@ -537,6 +539,7 @@ impl<'a> Writer<'a> {
             data: Vec::new(),
             at: 0,
             key: NO_KEY,
+            due: false,
             last: [Chord::NONE; 32],
             seen: 0,
             before: Vec::new(),
@@ -578,12 +581,17 @@ impl<'a> Writer<'a> {
 
     /// The chords struck at `tick`, in their order (`Pairer::group` gives them so). They are left in no particular state.
     pub fn moment(&mut self, tick: u64, chords: &mut Vec<Chord>) {
+        if self.due {
+            self.flush();
+        }
         self.moments += 1;
         self.chords += chords.len() as u64;
         // (a chord takes 40 bytes at most)
         self.room(16 + chords.len() * 48);
         let wait = tick - self.tick;
         self.tick = tick;
+        // (Then it may be the second half of a moment, and says nothing.)
+        let half = self.loose && self.at == 0 && wait == 0;
         let mut hash = mix(wait, 5);
         self.number(wait);
         let mut q = 0;
@@ -632,6 +640,7 @@ impl<'a> Writer<'a> {
         let weight = 1 + 5 * chords.len() as u64;
         std::mem::swap(&mut self.before, chords);
         self.end_moment(hash, weight);
+        self.due &= !half;
     }
 
     /// Keys in whichever way is shortest.
@@ -679,6 +688,9 @@ impl<'a> Writer<'a> {
 
     /// Another event at `tick`: a controller or the like, or a SysEx with its payload.
     pub fn other(&mut self, tick: u64, status: u8, d1: u8, d2: u8, payload: &[u8]) {
+        if self.due {
+            self.flush();
+        }
         self.room(32 + payload.len());
         let wait = tick - self.tick;
         self.tick = tick;
@@ -704,7 +716,7 @@ impl<'a> Writer<'a> {
         self.end_moment(hash, 5);
     }
 
-    /// End the chunk if the moment just written says so. The more there was in it (`weight`), the likelier that is.
+    /// Whether the chunk is to end with the moment just written. The more there was in it (`weight`), the likelier that is.
     #[inline]
     fn end_moment(&mut self, hash: u64, weight: u64) {
         self.key = (mix(self.key.0, hash), mix(hash, self.key.1.rotate_left(23)));
@@ -713,9 +725,7 @@ impl<'a> Writer<'a> {
         if len > CHUNK * 2 {
             chance = chance.saturating_mul(1 + (len - CHUNK * 2) / 16);
         }
-        if len >= CHUNK / 4 && mix(hash, 77) <= chance {
-            self.flush();
-        }
+        self.due = len >= CHUNK / 4 && mix(hash, 77) <= chance;
     }
 
     /// End the chunk here, if there is one.
@@ -733,7 +743,7 @@ impl<'a> Writer<'a> {
     }
 
     fn begin_chunk(&mut self) {
-        (self.at, self.key, self.seen) = (0, NO_KEY, 0);
+        (self.at, self.key, self.seen, self.due) = (0, NO_KEY, 0, false);
         self.before.clear();
     }
 
@@ -744,24 +754,40 @@ impl<'a> Writer<'a> {
         rest
     }
 
-    /// Write loose parts of chunks again, one after another. (Then `refs` are only theirs.)
+    /// Write loose parts of chunks again, one after another. (Then `refs` are only theirs.) If the cut between
+    /// two is inside a tick, what was struck there becomes one moment again: halves would match nothing.
     pub fn rewrite(&mut self, parts: &[Vec<u8>]) {
         self.start(0);
+        // The last chords and their tick, which aren't written before it is clear that no more belong to them.
+        let (mut last, mut tick) = (Vec::new(), 0);
         for part in parts {
             let b = &[&part[..], &[0; PADDING]].concat()[..];
             let mut reader = ChordReader::default();
             while reader.at < part.len() {
+                let begins = reader.at == 0;
                 let (wait, p) = get_vlv(b, reader.at);
-                let tick = self.tick + wait;
                 let got;
                 (got, reader.at) = reader.moment(b, p, 0);
-                match reader.show(got) {
-                    Moment::Chords(chords) => self.moment(tick, &mut chords.to_vec()),
+                let moment = reader.show(got);
+                if let (true, 0, false, Moment::Chords(chords)) = (begins, wait, last.is_empty(), moment) {
+                    together(&mut last, chords);
+                    continue;
+                }
+                if !last.is_empty() {
+                    self.moment(tick, &mut last);
+                    last.clear();
+                }
+                tick += wait;
+                match moment {
+                    Moment::Chords(chords) => last.extend_from_slice(chords),
                     Moment::Other(Record::Sysex { status, at, len }) => self.other(tick, status, 0, 0, &b[at..at + len as usize]),
                     Moment::Other(Record::Other { status, d1, d2 }) => self.other(tick, status, d1, d2, &[]),
                     Moment::Other(Record::Note { .. }) => unreachable!("notes come as chords"),
                 }
             }
+        }
+        if !last.is_empty() {
+            self.moment(tick, &mut last);
         }
         self.flush();
     }
@@ -774,6 +800,29 @@ impl<'a> Writer<'a> {
         self.head.clear();
         self.refs.clear();
         (self.written, self.moments, self.chords, self.channels, self.keys) = (0, 0, 0, 0, [0; 2]);
+    }
+}
+
+/// Add chords struck at the same tick to `chords`, as if they had been found together (see `Pairer::group`).
+fn together(chords: &mut Vec<Chord>, more: &[Chord]) {
+    // How often each key is struck, by all else, in the order of the chords.
+    let mut groups = std::collections::BTreeMap::<(u8, u32, u8), [u32; 128]>::new();
+    for c in chords.iter().chain(more) {
+        let counts = groups.entry((c.slot, c.len.wrapping_sub(1), c.vel)).or_insert([0; 128]);
+        for key in c.keys() {
+            counts[key as usize & 127] += c.copies;
+        }
+    }
+    chords.clear();
+    for ((slot, len, vel), mut counts) in groups {
+        while let Some(&copies) = counts.iter().find(|&&n| n > 0) {
+            let mut keys = 0;
+            for (key, n) in counts.iter_mut().enumerate().filter(|(_, n)| **n == copies) {
+                keys |= 1 << key;
+                *n = 0;
+            }
+            chords.push(Chord { slot, vel, len: len.wrapping_add(1), copies, keys });
+        }
     }
 }
 

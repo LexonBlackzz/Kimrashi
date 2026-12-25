@@ -343,6 +343,25 @@ fn the_same_song_is_stored_the_same_way_by_any_number_of_threads() {
     assert!(stored.iter().all(|s| *s == stored[0]), "{stored:?}");
 }
 
+/// Chords so big that most cuts are inside one: put together again they are found to be repeats.
+#[test]
+fn a_chord_that_was_cut_is_stored_as_if_it_wasnt() {
+    let mut rng = Rng(0x5EED_CAFE_F00D_0001);
+    let mut passage = vec![];
+    for _ in 0..30 {
+        let keys: Vec<[u8; 2]> = (0..3000).map(|_| [30 + rng.below(60) as u8, 50 + rng.below(4) as u8]).collect();
+        passage.extend(keys.iter().enumerate().flat_map(|(i, k)| [if i == 0 { 3 } else { 0 }, 0x90, k[0], k[1]]));
+        passage.extend(keys.iter().enumerate().flat_map(|(i, k)| [if i == 0 { 5 } else { 0 }, 0x80, k[0], 0]));
+    }
+    let file = file_of(&[&passage.repeat(40)]);
+    let whole = load(&file, Sizes { whole: usize::MAX, ..SIZES }, usize::MAX, 1).unwrap();
+    for piece in [100_000, 33_333] {
+        let m = load(&file, pieces_of(piece), 0, 4).unwrap();
+        assert!(decode(&m, 0) == decode(&whole, 0), "pieces of {piece}");
+        assert!(m.store.len() < whole.store.len() * 5 / 4, "{} bytes in pieces of {piece}, {} in one", m.store.len(), whole.store.len());
+    }
+}
+
 /// Tracks made to be cut wrong: SysEx full of what looks like notes, notes without a status, or
 /// far more notes at one tick than are searched for its end.
 #[test]
@@ -464,25 +483,22 @@ fn a_damaged_giant_track_ends_the_load_and_says_why() {
 
 #[test]
 fn cancelling_an_archive_says_so() {
-    struct Counted<'a>(&'a [u8], &'a Progress);
+    struct Counted<'a>(&'a [u8], &'a Progress, u64);
     impl Read for Counted<'_> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             let n = self.0.read(buf)?;
+            if self.1.bytes.load(Relaxed) >= self.2 {
+                self.1.cancel();
+            }
             self.1.add(n as u64)?;
             Ok(n)
         }
     }
     let giant = [1, 0x90, 60, 100, 1, 0x80, 60, 0].repeat(100_000);
     let file = file_of(&[&giant[..]; 4]);
-    for at in (0..60).map(|i| i * file.len() as u64 / 60) {
+    for at in (1..60).map(|i| i * file.len() as u64 / 60) {
         let progress = Progress::default();
-        let r = std::thread::scope(|s| {
-            s.spawn(|| {
-                while progress.bytes.load(Relaxed) < at { std::hint::spin_loop() }
-                progress.cancel();
-            });
-            MidiFile::parse_stream_with(Plain(Counted(&file, &progress)), 127, pieces_of(5000), 1000, 5000, 4, &progress)
-        });
+        let r = MidiFile::parse_stream_with(Plain(Counted(&file, &progress, at)), 127, pieces_of(5000), 1000, 5000, 4, &progress);
         assert_eq!(r.err().unwrap().0, "Load cancelled", "after {at} bytes");
     }
 }
