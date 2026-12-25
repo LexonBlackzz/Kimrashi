@@ -16,8 +16,6 @@ pub(super) const NOTES_FIRST: usize = 4_096;
 pub(super) const NOTES_MOST: usize = 16_384;
 /// Pages the reader thread may be ahead.
 pub(super) const PAGES_AHEAD: usize = 8;
-/// Tracks that are read each with a reader of its own.
-const READERS_MOST: usize = 4_096;
 /// Pages between two looks at every track (see `Maker::soon`).
 const SOON_PAGES: u64 = 64;
 
@@ -63,8 +61,8 @@ impl Page {
 #[derive(Default)]
 pub(super) struct Maker {
     places: Vec<Place>,
-    /// Track `i` is read with number `i & (len - 1)`: the tracks being played are few or next to each
-    /// other, so mostly each has its own, which goes on where it was.
+    /// Each track's, which goes on where it was: finding its place again would take longer than what a page
+    /// has of most tracks.
     readers: Vec<ChordReader>,
     /// The tick of each track's next record, u64::MAX if it has none.
     next: Vec<u64>,
@@ -87,7 +85,7 @@ impl Maker {
     /// `want` notes in the first page, twice as many in each one after it up to `most`.
     pub(super) fn new(song: &SongData, places: Vec<Place>, want: usize, most: usize) -> Self {
         let next = places.iter().enumerate().map(|(i, r)| r.next_tick(song.midi.track(i)).unwrap_or(u64::MAX)).collect();
-        let readers = vec![ChordReader::default(); places.len().next_power_of_two().min(READERS_MOST)];
+        let readers = vec![ChordReader::default(); places.len()];
         Self { places, readers, next, soon: Vec::new(), soon_end: 0, span: 256, want, most, starts: Vec::new(), counts: Vec::new(), sorted: Vec::new() }
     }
 
@@ -151,8 +149,7 @@ impl Maker {
             }
             let place = &mut self.places[i];
             self.starts.push((i as u32, *place));
-            let own = i & (self.readers.len() - 1);
-            let reader = &mut self.readers[own];
+            let reader = &mut self.readers[i];
             let (first, entries, keys, sysex) = (page.first, &mut page.entries, &mut page.keys, &mut page.sysex);
             reader.read_to(song.midi.track(i), place, end, |tick, moment| {
                 let entry = Entry { tick: (tick - first) as u32, track: i as u32, ..Default::default() };

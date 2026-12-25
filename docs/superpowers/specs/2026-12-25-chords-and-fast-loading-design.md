@@ -298,6 +298,8 @@ Differences from the plan above:
 - The end of a chunk is only settled when the next moment begins, as half a chord must not decide it.
 - Notes that wait for a release in a later piece take about 20 bytes instead of 64 (`Releases`). F3 peaked at 910 MB before,
   at 400 now.
+- Every track has a reader of its own while playing, 64 bytes for most. Sharing 4,096 of them made Septette, with 60,300 tracks,
+  over 3 times slower to play, and Funky Stars 2.4 times.
 - A page entry counts up to 64 copies of its keys, so copies cost next to nothing when notes are skipped.
 
 Goals that are missed:

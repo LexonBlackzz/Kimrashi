@@ -1601,7 +1601,8 @@ mod tests {
             ("song.tar.gz", "gz › tar"),
         ] {
             let m = load(name).unwrap();
-            assert_eq!(m.tracks, plain.tracks, "{name}");
+            assert_eq!(m.tracks.len(), plain.tracks.len(), "{name}");
+            assert!((0..m.tracks.len()).all(|i| m.track(i).records().eq(plain.track(i).records())), "{name}");
             assert_eq!(
                 (m.note_count, m.end_tick, &m.tempos),
                 (plain.note_count, plain.end_tick, &plain.tempos)
@@ -1657,7 +1658,9 @@ mod tests {
         let progress = Progress::default();
         let got = MidiFile::open_and_parse(&path, 127, &progress).unwrap();
         assert_eq!(got.note_count, 3 * 128 * 4096);
-        assert_eq!((&got.tracks, got.note_count, got.end_tick), (&want.tracks, want.note_count, want.end_tick));
+        assert_eq!((got.tracks.len(), got.end_tick), (want.tracks.len(), want.end_tick));
+        // (Which chunk has which number depends on what the threads store first.)
+        assert!((0..3).all(|i| got.track(i).records().eq(want.track(i).records())));
         assert_eq!(got.source, Some(("rar".into(), rar.len() as u64)));
         // The bar runs over the archive's size, however much comes out of it.
         assert_eq!(progress.bytes.load(Ordering::Relaxed), rar.len() as u64);

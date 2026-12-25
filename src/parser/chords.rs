@@ -146,33 +146,36 @@ impl Place {
 
 /// Reads tracks on from any `Place`: from where it read last at once, else from the start of the
 /// chunk the place is in (less than a microsecond).
+///
+/// A song can have 60,000 tracks with a reader each, of which a page takes a few notes. So what most tracks
+/// need, those with single chords on one channel, is in one cache line.
 #[derive(Clone)]
 pub struct ChordReader {
+    /// The last chord in the chunk of the first slot there. (`Chord::NONE` before it: that has no copies.)
+    first: Chord,
     /// Where it stands: the distinct chunk, and the place in it.
     chunk: u32,
-    at: usize,
-    /// Each slot's last chord in the chunk.
-    last: [Chord; 32],
-    /// The last moment's chords, if there were several, and those before (only used while reading).
+    at: u32,
+    /// There were several chords in the last moment: `Rest::now`.
+    several: bool,
+    rest: Option<Box<Rest>>,
+}
+
+#[derive(Clone, Default)]
+struct Rest {
+    /// The last chord of each other slot that has one, and where in `last` that is, plus 1.
+    last: Vec<Chord>,
+    index: [u8; 32],
+    /// The last moment's chords, and those before (only used while reading).
     now: Vec<Chord>,
     before: Vec<Chord>,
 }
 
 impl Default for ChordReader {
     fn default() -> Self {
-        ChordReader { chunk: u32::MAX, at: 0, last: NO_LAST, now: Vec::new(), before: Vec::new() }
+        ChordReader { first: Chord::NONE, chunk: u32::MAX, at: 0, several: false, rest: None }
     }
 }
-
-/// `ChordReader::last` at the start of a chunk.
-const NO_LAST: [Chord; 32] = {
-    let (mut last, mut i) = ([Chord::NONE; 32], 0);
-    while i < 32 {
-        last[i].slot = i as u8;
-        i += 1;
-    }
-    last
-};
 
 /// `n` keys from `first` on.
 #[inline]
@@ -291,7 +294,7 @@ fn other(b: &[u8], mut p: usize, start: usize) -> (Record, usize) {
 enum Got {
     /// One chord: the last of this slot.
     One(u8),
-    /// The chords in `now`.
+    /// The chords in `Rest::now`.
     Several,
     Other(Record),
 }
@@ -313,7 +316,7 @@ impl ChordReader {
             if tick >= end {
                 return;
             }
-            self.stand(id, b, place.at as usize);
+            self.stand(id, b, place.at);
             loop {
                 let (got, at) = self.moment(b, p, start);
                 let go_on = f(tick, self.show(got));
@@ -325,7 +328,7 @@ impl ChordReader {
                         continue;
                     }
                 }
-                self.at = at;
+                self.at = at as u32;
                 (place.at, place.tick) = (at as u32, tick);
                 if at < len {
                     return;
@@ -351,31 +354,63 @@ impl ChordReader {
         if tick >= end {
             return None;
         }
-        self.stand(id, b, place.at as usize);
+        self.stand(id, b, place.at);
         let (got, at) = self.moment(b, p, start);
-        self.at = at;
+        self.at = at as u32;
         *place = if at == len { Place { chunk: place.chunk + 1, at: 0, tick } } else { Place { at: at as u32, tick, ..*place } };
         Some((tick, self.show(got)))
     }
 
     /// Be at place `at` of chunk `id`, whose bytes are `b`.
     #[inline]
-    fn stand(&mut self, id: u32, b: &[u8], at: usize) {
+    fn stand(&mut self, id: u32, b: &[u8], at: u32) {
         if self.chunk != id || self.at != at {
-            (self.chunk, self.at, self.last) = (id, 0, NO_LAST);
-            self.now.clear();
-            while self.at < at {
-                let (_, p) = get_vlv(b, self.at);
-                self.at = self.moment(b, p, 0).1;
+            (self.first, self.chunk, self.at, self.several) = (Chord::NONE, id, 0, false);
+            if let Some(rest) = &mut self.rest {
+                rest.index = [0; 32];
+                rest.last.clear();
             }
+            while self.at < at {
+                let (_, p) = get_vlv(b, self.at as usize);
+                self.at = self.moment(b, p, 0).1 as u32;
+            }
+        }
+    }
+
+    /// The last chord of a slot.
+    #[inline(always)]
+    fn last_of(&self, slot: u8) -> &Chord {
+        if self.first.slot == slot {
+            return &self.first;
+        }
+        match &self.rest {
+            Some(rest) if rest.index[slot as usize & 31] != 0 => &rest.last[rest.index[slot as usize & 31] as usize - 1],
+            _ => &Chord::NONE,
+        }
+    }
+
+    /// `c` is its slot's last chord now.
+    #[inline(always)]
+    fn set_last(&mut self, c: Chord) {
+        if self.first.slot == c.slot || self.first.copies == 0 {
+            self.first = c;
+            return;
+        }
+        let rest = self.rest.get_or_insert_default();
+        let index = &mut rest.index[c.slot as usize & 31];
+        if *index == 0 {
+            rest.last.push(c);
+            *index = rest.last.len() as u8;
+        } else {
+            rest.last[*index as usize - 1] = c;
         }
     }
 
     #[inline(always)]
     fn show(&self, got: Got) -> Moment<'_> {
         match got {
-            Got::One(slot) => Moment::Chords(std::slice::from_ref(&self.last[slot as usize & 31])),
-            Got::Several => Moment::Chords(&self.now),
+            Got::One(slot) => Moment::Chords(std::slice::from_ref(self.last_of(slot))),
+            Got::Several => Moment::Chords(self.rest.as_ref().map_or(&[], |r| &r.now)),
             Got::Other(rec) => Moment::Other(rec),
         }
     }
@@ -391,34 +426,44 @@ impl ChordReader {
         // Most moments of most songs are one chord behind another single one. Then its model is its
         // slot's last, and no list is needed.
         let (head, slot, p) = head_at(b, p);
-        let (last, mut q) = (&self.last[slot as usize & 31], 0);
-        let model = if self.now.is_empty() { last } else { model(&self.now, &mut q, slot).unwrap_or(last) };
-        let (c, more, p) = chord_like(model, slot, head, b, p);
-        self.last[slot as usize & 31] = c;
+        let mut q = 0;
+        let among = match &self.rest {
+            Some(rest) if self.several => model(&rest.now, &mut q, slot),
+            _ => None,
+        };
+        let (c, more, p) = chord_like(among.unwrap_or(self.last_of(slot)), slot, head, b, p);
+        self.set_last(c);
         if !more {
-            self.now.clear();
+            self.several = false;
             return (Got::One(slot), p);
         }
-        (Got::Several, self.rest(c, q, b, p))
+        (Got::Several, self.others(c, q, b, p))
     }
 
     /// The other chords of a moment that began with `first`, into `now`; `q` of those before were models.
     #[inline]
-    fn rest(&mut self, first: Chord, mut q: usize, b: &[u8], mut p: usize) -> usize {
-        std::mem::swap(&mut self.now, &mut self.before);
-        self.now.clear();
-        self.now.push(first);
+    fn others(&mut self, first: Chord, mut q: usize, b: &[u8], mut p: usize) -> usize {
+        // (Taken out of the box meanwhile.)
+        let rest = self.rest.get_or_insert_default();
+        let (mut now, before) = (std::mem::take(&mut rest.before), std::mem::take(&mut rest.now));
+        let models = if self.several { &before[..] } else { &[] };
+        now.clear();
+        now.push(first);
         loop {
             let (head, slot, after) = head_at(b, p);
-            let model = model(&self.before, &mut q, slot).unwrap_or(&self.last[slot as usize & 31]);
+            let model = model(models, &mut q, slot).unwrap_or(self.last_of(slot));
             let (c, more, after) = chord_like(model, slot, head, b, after);
-            self.now.push(c);
-            self.last[slot as usize & 31] = c;
+            now.push(c);
+            self.set_last(c);
             p = after;
             if !more {
-                return p;
+                break;
             }
         }
+        self.several = true;
+        let rest = self.rest.get_or_insert_default();
+        (rest.now, rest.before) = (now, before);
+        p
     }
 }
 
@@ -763,11 +808,12 @@ impl<'a> Writer<'a> {
         for part in parts {
             let b = &[&part[..], &[0; PADDING]].concat()[..];
             let mut reader = ChordReader::default();
-            while reader.at < part.len() {
-                let begins = reader.at == 0;
-                let (wait, p) = get_vlv(b, reader.at);
+            let mut at = 0;
+            while at < part.len() {
+                let begins = at == 0;
+                let (wait, p) = get_vlv(b, at);
                 let got;
-                (got, reader.at) = reader.moment(b, p, 0);
+                (got, at) = reader.moment(b, p, 0);
                 let moment = reader.show(got);
                 if let (true, 0, false, Moment::Chords(chords)) = (begins, wait, last.is_empty(), moment) {
                     together(&mut last, chords);
@@ -1056,7 +1102,7 @@ mod tests {
         let twice: Vec<_> = once.iter().cloned().chain(once.iter().map(|(t, i)| (t + end, i.clone()))).collect();
         let (one, two) = (store(&once), store(&twice));
         assert!(two.store.len() < one.store.len() + 4096, "{} and {}", one.store.len(), two.store.len());
-        assert_eq!(std::mem::size_of::<Place>(), 16);
+        assert_eq!((std::mem::size_of::<Place>(), std::mem::size_of::<ChordReader>()), (16, 64));
     }
 
     #[test]
