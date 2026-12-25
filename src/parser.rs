@@ -167,7 +167,7 @@ impl Progress {
 //             When absent, the note reuses the track's previous velocity / duration
 //             (running velocity / running duration).
 //
-// Each track's bytes are then cut into chunks (~256 bytes, always at a record boundary,
+// Each track's bytes are then cut into chunks (a few hundred bytes, always at a record boundary,
 // at content-defined points so a repeated passage is cut the same way wherever it
 // appears) and every distinct chunk is stored once: a track is a list of chunk ids.
 // Merged black MIDIs repeat themselves a lot, so this shrinks them several times over

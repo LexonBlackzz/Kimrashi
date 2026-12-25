@@ -1,7 +1,8 @@
 # Faster playback engine and faster loading of giant tracks
 
-Status: approved on 2026-12-25. Part 1 (playback) is built, part 2 (loading) is not. Plan for part 1:
-`docs/superpowers/plans/2026-12-25-playback-pages.md`.
+Status: approved on 2026-12-25, and both parts are built. Plans:
+`docs/superpowers/plans/2026-12-25-playback-pages.md` and
+`docs/superpowers/plans/2026-12-25-loading-in-pieces.md`.
 
 ## Intent
 
@@ -192,42 +193,52 @@ play soon: Funky Stars has 64,577 of them.
 
 ### Which tracks
 
-A track is cut if it is over 32 MB and larger than the file's size / (2 x threads). In an archive,
-where the total may not be known, 32 MB alone decides. Tracks of up to 256 MB in an archive are still
-read whole and checked for being a copy of an earlier one first. Only bigger ones are cut straight off
-the stream. **Files that are split by channel today keep
-that** (Hypernova): drawing and seeking share out their work by track, and gain from it.
+- **Files:** a track over 32 MB that is bigger than one thread's share of the file (its size / the
+  number of threads). **Files that are split by channel keep that** (Hypernova): drawing and seeking
+  share out their work by track, and gain from it.
+- **Archives:** a track over 256 MB. Smaller ones are read whole, checked for being a copy of an
+  earlier one, and packed several at a time, as before.
+- Nothing is cut with fewer than 4 threads.
 
 ### How
 
-One thread, the **cutter**, walks the track's events and does nothing else with them. About every 4 MB
-it makes a cut, always between two events. With each piece goes what a worker needs to start there:
-the tick, the running status, and how many notes are held per channel and key.
+One thread, the **cutter**, walks the track's events and does nothing else with them. About every 1 MB
+(262,144 events) it makes a cut, always between two events. With each piece goes what a worker needs to
+start there: the tick, the running status, the tick of the last event that is kept, and how many notes
+are held per channel and key.
 
-Workers pair and pack the pieces as tracks are packed now:
+Workers pair and pack the pieces as tracks are packed otherwise:
 
 - **Notes held across a cut.** Note-offs go to the oldest open note of their key. So in each piece the
-  first note-offs of a key, as many as were held at the cut, belong to earlier pieces and are left
-  alone. The cutter has walked past them and passes on the tick of each to the piece its note is in.
-- **A piece whose last notes are still held** hands back what waits behind the first of them, and is
-  finished once their ends are known.
-- **Joining.** Each piece keeps its first record aside. When the piece before it is done, that record
-  is written with the right delay, as a small chunk of its own that spells out status, velocity and
-  length. So does the record after it. The pieces' chunk lists are then joined into one track.
+  first note-offs of a key, as many as were held at the cut, belong to earlier pieces. The worker only
+  lists them.
+- **A piece whose last notes are still held** keeps what waits behind the first of them.
+- **Joining.** In order, each piece's list of note-offs gives the notes held in earlier pieces their
+  ends. That looks at nothing but those notes, and takes 3 ms for all of F3. Once all notes of a piece
+  have ended, any worker writes what waited in it.
+- **The first record of a piece** spells out status, velocity and length. The pieces' chunk lists, one
+  after another, are the track.
 
-The result is one track with the same records as today. Playback, seeking and drawing don't notice.
+The result is one track with the same records as before. Playback, seeking and drawing don't notice.
 
-Two rules keep it from locking up or filling the memory:
+Workers never wait for anything but work, so the piece that others wait for always gets done. Only
+cutters wait, when they are too far ahead.
 
-- **No worker waits for another piece.** It hands back what it can't finish and takes the next one.
-- **A cutter that has run too far ahead packs a piece itself** instead of waiting.
+### Chunk borders
+
+Not planned, and it changes how every song is stored: a passage that repeats often has no natural
+chunk border and was cut at a fixed length. So the same passage was stored many times over, and pieces
+never got back in step with each other. Now, past 512 bytes, more and more places will do as a border.
+Songs take 11 to 68% less memory for it (gold2: 9% more, 3 MB), and play as fast.
 
 ### Memory while loading
 
-- Files on disk: a worker reads its piece from the file itself, so nothing is held for it.
-- Archives: pieces wait in 4 MB buffers within the limit there is today (`ByteBudget`, 256 MB).
-- Notes held for very long: at most 16 M events wait behind an open note, as today (`MAX_PENDING`),
-  then it ends. That limit counts for a whole track, not per piece.
+- Files on disk: a worker reads its piece from the file itself. (Handing on what the cutter had read
+  was tried: no faster, and more memory.)
+- Archives: pieces wait within the limit there was before (`ByteBudget`, 256 MB), and up to 128 MB more
+  between unpacking and cutting: an `.xz` is unpacked in bursts.
+- Notes held for very long: at most 16-17 M events wait behind an open note (`MAX_PENDING`), then it
+  ends. That limit counts for a whole track, not per piece.
 
 ### Not copied after all
 
@@ -250,6 +261,31 @@ of four files, so it is left out.
   new. Every message of Nuker 2 and F3 has to hash the same as today.
 - **Packed size** at most 1% larger. Peak memory while loading at most 10% higher, except archives
   with giant tracks, which may use up to 256 MB more.
+
+### Result
+
+Best of three on an i5-13600KF, files cached; peak memory is while loading. Old is the version with
+part 1 only.
+
+| | Load s, old | new | Peak MB, old | new | Packed MB, old | new |
+|---|---|---|---|---|---|---|
+| gold2 (7z) | 39.7 | 10.0 | 1106 | 1125 | 33 | 36 |
+| The Nuker 4 F2A (xz) | 57.9 | 17.1 | 3065 | 2416 | 470 | 404 |
+| The Nuker 4 (7z) | 8.4 | 5.1 | 895 | 1021 | 72 | 62 |
+| The Nuker 3 F3 | 2.7 | 1.5 | 260 | 271 | 219 | 182 |
+| The Nuker 2 | 1.0 | 0.46 | 138 | 131 | 102 | 91 |
+| Hypernova | 0.31 | 0.24 | 83-137 | 97-122 | 33 | 21 |
+| The Nuker 3 Community Merge | 0.72 | 0.73 | 264 | 232 | 216 | 171 |
+| DYHTM Community Merge (xz) | 5.1 | 5.1 | 816 | 749 | 269 | 220 |
+| Funky Stars (7z) | 10.3 | 10.2 | 572 | 330 | 382 | 121 |
+| Septette (7z, 17.7 B notes) | 43.0 | 43.0 | 400 | 383 | 44 | 26 |
+
+- Every message is the same as before: eight songs at three skipping intervals, with and without the
+  reader thread, and gold2 and the F2A whole.
+- F3 is 1.8x as fast; the plan asked for 2x. All cores are busy: at the speed of a file with over a
+  thousand small tracks (3.2 GB/s), it would take 1.25 s.
+- gold2 is limited by its cutter (1.65 GB/s on one core). Cutting on several cores would be the next
+  step.
 
 ## Risks
 
