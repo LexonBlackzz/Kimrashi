@@ -235,8 +235,8 @@ Songs take 11 to 68% less memory for it (gold2: 9% more, 3 MB), and play as fast
 
 - Files on disk: a worker reads its piece from the file itself. (Handing on what the cutter had read
   was tried: no faster, and more memory.)
-- Archives: pieces wait within the limit there was before (`ByteBudget`, 256 MB), and up to 128 MB more
-  between unpacking and cutting: an `.xz` is unpacked in bursts.
+- Archives: pieces wait within the limit there was before (`ByteBudget`, 256 MB), and up to 96 MB more
+  between unpacking and cutting, for all giant tracks together: an `.xz` is unpacked in bursts.
 - Notes held for very long: at most 16-17 M events wait behind an open note (`MAX_PENDING`), then it
   ends. That limit counts for a whole track, not per piece.
 
@@ -269,9 +269,9 @@ part 1 only.
 
 | | Load s, old | new | Peak MB, old | new | Packed MB, old | new |
 |---|---|---|---|---|---|---|
-| gold2 (7z) | 39.7 | 10.0 | 1106 | 1125 | 33 | 36 |
-| The Nuker 4 F2A (xz) | 57.9 | 17.1 | 3065 | 2416 | 470 | 404 |
-| The Nuker 4 (7z) | 8.4 | 5.1 | 895 | 1021 | 72 | 62 |
+| gold2 (7z) | 39.7 | 10.2 | 1106 | 1112 | 33 | 36 |
+| The Nuker 4 F2A (xz) | 57.9 | 17.5 | 3065 | 2429 | 470 | 404 |
+| The Nuker 4 (7z) | 8.4 | 5.1 | 895 | 987 | 72 | 62 |
 | The Nuker 3 F3 | 2.7 | 1.5 | 260 | 271 | 219 | 182 |
 | The Nuker 2 | 1.0 | 0.46 | 138 | 131 | 102 | 91 |
 | Hypernova | 0.31 | 0.24 | 83-137 | 97-122 | 33 | 21 |
@@ -282,6 +282,10 @@ part 1 only.
 
 - Every message is the same as before: eight songs at three skipping intervals, with and without the
   reader thread, and gold2 and the F2A whole.
+- A reviewer compared 362 real files (4.16 billion notes) and tens of thousands of random and damaged
+  tracks with the old loader: no song differs, nothing hangs.
+- An archive of eight 288 MB tracks, the worst case for memory: 21 MB before, 140 MB now, and 268 MB
+  with only four slow cores.
 - F3 is 1.8x as fast; the plan asked for 2x. All cores are busy: at the speed of a file with over a
   thousand small tracks (3.2 GB/s), it would take 1.25 s.
 - gold2 is limited by its cutter (1.65 GB/s on one core). Cutting on several cores would be the next

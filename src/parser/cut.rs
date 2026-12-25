@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Bytes of a giant track unpacked at a time.
-pub(super) const BLOCK: usize = 1 << 20;
+pub(super) const BLOCK: usize = if cfg!(test) { 1 << 10 } else { 1 << 20 };
 
 /// The error when something else went wrong first, which tells why.
 pub(super) const STOPPED: &str = "Loading stopped";
@@ -339,22 +339,24 @@ impl Drop for Block {
 }
 
 /// A track that comes in blocks from another thread: they are kept until its pieces are packed.
-pub(super) struct Blocks {
+pub(super) struct Blocks<'a> {
     from: Receiver<std::io::Result<Vec<u8>>>,
     free: Sender<Vec<u8>>,
+    /// What waits in `from` counts here.
+    ahead: Option<&'a ByteBudget>,
     kept: VecDeque<Arc<Block>>,
     /// Where the next piece starts in the first block, and what is read of the last one.
     start: usize,
     pos: usize,
 }
 
-impl Blocks {
-    pub(super) fn new(from: Receiver<std::io::Result<Vec<u8>>>, free: Sender<Vec<u8>>) -> Self {
-        Blocks { from, free, kept: VecDeque::new(), start: 0, pos: 0 }
+impl<'a> Blocks<'a> {
+    pub(super) fn new(from: Receiver<std::io::Result<Vec<u8>>>, free: Sender<Vec<u8>>, ahead: Option<&'a ByteBudget>) -> Self {
+        Blocks { from, free, ahead, kept: VecDeque::new(), start: 0, pos: 0 }
     }
 }
 
-impl Read for Blocks {
+impl Read for Blocks<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         loop {
             if let Some(b) = self.kept.back().filter(|b| self.pos < b.bytes.len()) {
@@ -364,13 +366,17 @@ impl Read for Blocks {
                 return Ok(n);
             }
             let Ok(bytes) = self.from.recv() else { return Ok(0) };
-            self.kept.push_back(Arc::new(Block { bytes: bytes?, free: self.free.clone() }));
+            let bytes = bytes?;
+            if let Some(ahead) = self.ahead {
+                ahead.release(bytes.len() as u64);
+            }
+            self.kept.push_back(Arc::new(Block { bytes, free: self.free.clone() }));
             self.pos = 0;
         }
     }
 }
 
-impl Reread for Blocks {
+impl Reread for Blocks<'_> {
     fn piece(&mut self, len: usize) -> Bytes {
         let (start, end) = (self.start, self.start + len);
         let (mut blocks, mut covered) = (Vec::new(), 0);
@@ -872,7 +878,7 @@ mod tests {
     }
 
     /// A track that comes in blocks of `size` bytes, and then `end` if it breaks off.
-    fn blocks(raw: &[u8], size: usize, end: Option<IoError>) -> Blocks {
+    fn blocks(raw: &[u8], size: usize, end: Option<IoError>) -> Blocks<'static> {
         let (tx, rx) = crossbeam_channel::unbounded();
         for b in raw.chunks(size) {
             tx.send(Ok(b.to_vec())).unwrap();
@@ -880,7 +886,7 @@ mod tests {
         if let Some(e) = end {
             tx.send(Err(e)).unwrap();
         }
-        Blocks::new(rx, crossbeam_channel::unbounded().0)
+        Blocks::new(rx, crossbeam_channel::unbounded().0, None)
     }
 
     #[test]
@@ -972,7 +978,7 @@ mod tests {
             let half = raw.len() / 2;
             send(&raw[..half]);
             std::thread::scope(|s| {
-                let pack = s.spawn(|| crew.with(3, || crew.pack(&mut Input::streaming(&mut vec![0; 100], Blocks::new(rx, crossbeam_channel::unbounded().0), raw.len()))));
+                let pack = s.spawn(|| crew.with(3, || crew.pack(&mut Input::streaming(&mut vec![0; 100], Blocks::new(rx, crossbeam_channel::unbounded().0, None), raw.len()))));
                 // All of what it can have so far, but for a piece and a window.
                 while live() < half - 1000 {
                     std::thread::yield_now();
@@ -990,7 +996,7 @@ mod tests {
     #[test]
     fn a_bad_piece_does_not_stop_the_others_for_good() {
         /// Has something long and broken for its tenth piece.
-        struct OneBad(Blocks, u32, Arc<Block>);
+        struct OneBad(Blocks<'static>, u32, Arc<Block>);
         impl Read for OneBad {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
                 self.0.read(buf)

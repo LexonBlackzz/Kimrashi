@@ -660,6 +660,8 @@ impl MidiFile {
         let budget = ByteBudget::new(held_max);
         let threads = rayon::current_num_threads();
         let crew = cut::Crew::new(&budget, &dedup, vel_levels, piece_events, None, progress);
+        // Blocks unpacked that no thread has begun to cut, of all giant tracks together.
+        let ahead = ByteBudget::new((BLOCKS_AHEAD * cut::BLOCK) as u64);
         // Blocks of giant tracks handed back for reuse.
         let (block_tx, block_rx) = crossbeam_channel::bounded::<Vec<u8>>(BLOCKS_AHEAD);
         // (track, its bytes, whether the reading thread already found it is no copy)
@@ -671,7 +673,7 @@ impl MidiFile {
         // 98% copies of 1,390 tracks): a track whose bytes were seen is packed once, then copied.
         let seen = std::sync::Mutex::new(HashMap::<(u64, u64, usize), (usize, u64)>::new());
         let (read_result, packed, cut) = crew.with(if threads >= SPLIT_THREADS { threads } else { 0 }, || std::thread::scope(|s| {
-            let (dedup, budget, seen, crew) = (&dedup, &budget, &seen, &crew);
+            let (dedup, budget, seen, crew, ahead) = (&dedup, &budget, &seen, &crew, &ahead);
             // The threads that cut the giant tracks.
             let mut cutters = Vec::new();
             let packer = s.spawn(move || -> Result<Vec<(usize, Packed)>, ParseError> {
@@ -720,6 +722,9 @@ impl MidiFile {
                 // The header's count is a minimum (see `open_and_parse`): the end of the
                 // stream ends the file, and what isn't a track after the count is ignored.
                 loop {
+                    if budget.is_closed() {
+                        break; // a track failed: whoever had it reports why
+                    }
                     let extra = i >= num_tracks as usize;
                     let mut h = [0u8; 8];
                     let mut first = [0u8; 1];
@@ -741,21 +746,29 @@ impl MidiFile {
                     file_bytes += 8 + len as u64;
                     if len > pooled_max && threads >= SPLIT_THREADS {
                         // This thread only reads (what feeds it should never have to wait).
-                        let (tx, blocks) = crossbeam_channel::bounded(BLOCKS_AHEAD);
+                        let (tx, blocks) = crossbeam_channel::unbounded();
                         let free = block_tx.clone();
                         cutters.push(s.spawn(move || {
-                            let t = crew.pack(&mut Input::streaming(&mut vec![0; WINDOW], cut::Blocks::new(blocks, free), len));
+                            let t = crew.pack(&mut Input::streaming(&mut vec![0; WINDOW], cut::Blocks::new(blocks, free, Some(ahead)), len));
                             match &t {
                                 Ok(t) => progress.track_done(len as u64, 1, t.note_count),
-                                Err(_) => budget.close(), // everyone else can stop
+                                Err(_) => {
+                                    // Everyone else can stop.
+                                    budget.close();
+                                    ahead.close();
+                                }
                             }
                             t.map(|t| (i, t))
                         }));
                         let mut left = len;
                         while left > 0 {
+                            let n = left.min(cut::BLOCK);
+                            if !ahead.acquire(n as u64) {
+                                return Ok((own, copies)); // (the thread that failed reports why)
+                            }
                             let mut block = block_rx.try_recv().unwrap_or_default();
-                            block.resize(left.min(cut::BLOCK), 0);
-                            left -= block.len();
+                            block.resize(n, 0);
+                            left -= n;
                             let read = r.read_exact(&mut block).map(|_| block);
                             let failed = read.is_err();
                             if tx.send(read).is_err() || failed {
@@ -822,17 +835,22 @@ impl MidiFile {
                 Ok((own, copies))
             })();
             drop(tx);
-            if read_result.is_err() { budget.close(); }
+            // (Not when what is read stopped making sense: the reason may be damage further up,
+            // which the giant tracks' threads are about to find.)
+            if progress.cancelled.load(std::sync::atomic::Ordering::Relaxed) { budget.close(); }
             let cut: Vec<_> = cutters.into_iter().map(|c| c.join().unwrap_or_else(|_| Err("Cutting thread panicked".into()))).collect();
             (read_result, packer.join().unwrap_or_else(|_| Err("Packing thread panicked".into())), cut)
         }));
+        progress.add(0)?; // (if it was cancelled, that is why)
         let mut packed = packed?;
-        let (mut read_own, read_copies) = read_result?;
-        // (one failed track stops the others, which then only say that)
-        if let Some(e) = cut.iter().filter_map(|t| t.as_ref().err()).max_by_key(|e| e.0 != cut::STOPPED) {
+        // The first track that failed says why; the others only that they were stopped. (What the
+        // reader found wrong comes after all of them in the file.)
+        let stopped = |t: &&Result<_, ParseError>| t.as_ref().is_err_and(|e| e.0 == cut::STOPPED);
+        if let Some(Err(e)) = cut.iter().find(|t| t.is_err() && !stopped(t)) {
             return Err(e.0.clone().into());
         }
-        read_own.extend(cut.into_iter().flatten());
+        let (mut read_own, read_copies) = read_result?;
+        read_own.extend(cut.into_iter().collect::<Result<Vec<_>, _>>()?);
         packed.extend(read_copies.into_iter().map(|(i, first)| (i, Packed::CopyOf(first))));
         let own: HashMap<usize, usize> = packed.iter().enumerate()
             .filter_map(|(at, (i, p))| matches!(p, Packed::Own(_)).then_some((*i, at))).collect();
@@ -1085,6 +1103,10 @@ impl ByteBudget {
         self.freed.notify_all();
     }
 
+    fn is_closed(&self) -> bool {
+        self.used.lock().unwrap().1
+    }
+
     /// The consumer is done (e.g. stopped on an error): wake and fail any waiter.
     fn close(&self) {
         self.used.lock().unwrap().1 = true;
@@ -1321,9 +1343,9 @@ const POOLED_MAX: usize = 256 << 20;
 /// Most raw bytes held at once while tracks wait to be packed (see `ByteBudget`).
 const LOADING_MAX: u64 = 256 << 20;
 
-/// Most blocks (of `cut::BLOCK`) of a giant track unpacked ahead of the thread that cuts it: an
-/// xz comes in bursts, as its parts are unpacked side by side, and that thread should not run dry.
-const BLOCKS_AHEAD: usize = 128;
+/// Most blocks (of `cut::BLOCK`) of giant tracks unpacked ahead of the threads that cut them: an
+/// xz comes in bursts, as its parts are unpacked side by side, and those threads should not run dry.
+const BLOCKS_AHEAD: usize = 96;
 
 /// Track buffers up to this size are kept for the next track read (see `parse_stream_with`).
 const REUSED_MAX: usize = 16 << 20;
@@ -2658,6 +2680,93 @@ mod tests {
                 assert_eq!(&decode(&m, i), want, "track {i}");
             }
         }
+    }
+
+    /// A file whose tracks are these bytes.
+    fn file_of(tracks: &[&[u8]]) -> Vec<u8> {
+        let mut file = b"MThd\0\0\0\x06\0\x01".to_vec();
+        file.extend((tracks.len() as u16).to_be_bytes());
+        file.extend([0, 96]);
+        for t in tracks {
+            file.extend(b"MTrk");
+            file.extend((t.len() as u32).to_be_bytes());
+            file.extend(*t);
+        }
+        file
+    }
+
+    /// Calls `each` with how many bytes were read before every read.
+    struct Watched<'a, F: FnMut(u64)>(&'a [u8], u64, F);
+
+    impl<F: FnMut(u64)> Read for Watched<'_, F> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            (self.2)(self.1);
+            let n = self.0.read(buf)?;
+            self.1 += n as u64;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_damaged_giant_track_ends_the_load_and_says_why() {
+        let giant = [&[0, 0x90, 60, 100].repeat(20_000)[..], &[0, 0xF5, 1, 2]].concat();
+        let small = [0, 0x90, 60, 100, 9, 60, 0];
+        // Copies follow, which nobody packs: they are not all read first (it would take 4 s).
+        let file = file_of(&[&[&small[..], &giant[..]][..], &vec![&small[..]; 2000][..]].concat());
+        let read = std::cell::Cell::new(0);
+        let slow = Watched(&file, 0, |n| {
+            read.set(n);
+            if n > giant.len() as u64 + 100 { std::thread::sleep(std::time::Duration::from_millis(1)) }
+        });
+        let e = MidiFile::parse_stream_with(Plain(slow), 127, 1000, 1 << 20, 50, &Progress::default()).err().unwrap();
+        assert_eq!(e.0, "Unknown MIDI status byte: 0xF5");
+        assert!(read.get() < file.len() as u64 * 9 / 10, "read {} of {}", read.get(), file.len());
+        // What follows makes no sense either: the first damage is the reason.
+        let mut file = file_of(&[&small, &giant, &small]);
+        let at = file.len() - small.len() - 8;
+        file[at] = b'X';
+        for _ in 0..50 {
+            let e = MidiFile::parse_stream_with(Plain(&file[..]), 127, 1000, 1000, 50, &Progress::default()).err().unwrap();
+            assert_eq!(e.0, "Unknown MIDI status byte: 0xF5");
+        }
+    }
+
+    #[test]
+    fn cancelling_an_archive_says_so() {
+        struct Counted<'a>(&'a [u8], &'a Progress);
+        impl Read for Counted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1.add(n as u64)?;
+                Ok(n)
+            }
+        }
+        let giant = [1, 0x90, 60, 100, 1, 0x80, 60, 0].repeat(100_000); // (more than a window holds)
+        let file = file_of(&[&giant[..]; 4]);
+        for at in (0..60).map(|i| i * file.len() as u64 / 60) {
+            let progress = Progress::default();
+            let r = std::thread::scope(|s| {
+                s.spawn(|| {
+                    while progress.bytes.load(std::sync::atomic::Ordering::Relaxed) < at { std::hint::spin_loop() }
+                    progress.cancel();
+                });
+                MidiFile::parse_stream_with(Plain(Counted(&file, &progress)), 127, 1000, 5000, 50, &progress)
+            });
+            assert_eq!(r.err().unwrap().0, "Load cancelled", "after {at} bytes");
+        }
+    }
+
+    /// Reading ahead of the threads that cut has one limit for all giant tracks together.
+    #[test]
+    fn giant_tracks_are_not_all_unpacked_at_once() {
+        let giant = [1, 0x90, 60, 100, 1, 0x80, 60, 0].repeat(350 << 7);
+        let file = file_of(&[&giant[..]; 8]);
+        let (progress, mut most) = (Progress::default(), 0);
+        let load = |n: &std::sync::atomic::AtomicU64| n.load(std::sync::atomic::Ordering::Relaxed);
+        let watched = Watched(&file, 0, |n| most = most.max(n.saturating_sub(load(&progress.live_bytes) + load(&progress.midi_bytes))));
+        let m = MidiFile::parse_stream_with(Plain(watched), 127, 1000, 1, 50, &progress).unwrap();
+        assert_eq!(m.note_count, 8 * (350 << 7));
+        assert!(most < 1600 << 10, "{} KB of {}", most >> 10, file.len() >> 10);
     }
 
     #[test]
