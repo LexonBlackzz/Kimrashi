@@ -736,6 +736,8 @@ impl Skipper {
     const NEVER: u64 = u64::MAX;
     /// How much of the thread's time to plan on using; the rest absorbs jitter.
     const UTILIZATION: f32 = 0.9;
+    /// The least of that to leave for sending, whatever decoding takes.
+    const SENDING_LEAST: f32 = 0.25;
     /// Seconds between budget updates.
     const STEP: f32 = 0.004;
 
@@ -869,7 +871,10 @@ impl Skipper {
             0..1_000 => (self.gain * (1.0 + 0.002 * self.calm.min(25) as f32)).min(1.3),
             _ => self.gain,
         };
-        let budget_ns = 1e9 * Self::UTILIZATION * self.gain - asked * costs.engine_ns;
+        // Decoding runs on a thread of its own, so however much there is to decode, some of the
+        // time goes to sending: without that a dense enough song falls nearly silent.
+        let plan_ns = 1e9 * Self::UTILIZATION * self.gain;
+        let budget_ns = (plan_ns - asked * costs.engine_ns).max(plan_ns * Self::SENDING_LEAST);
         let mut can_send = (budget_ns / (costs.msgs_per_note.max(1.0) * costs.synth_ns).max(1.0)).max(2_000.0);
         if self.limit_nps != 0 {
             can_send = can_send.min(self.limit_nps as f32);
@@ -3686,6 +3691,28 @@ mod tests {
             step(&mut s, 0);
         }
         assert!(s.gain >= 1.0 && s.interval_us == 0, "{} {}", s.gain, s.interval_us);
+    }
+
+    #[test]
+    fn decoding_leaves_a_quarter_of_the_time_for_sending() {
+        // A million notes/s over 1000 keys. The plan is 0.9 s of each second; at 900 ns a note
+        // decoding would take all of it. A quarter of it sends 112,500 notes/s: one every
+        // 8.9 ms per key.
+        let run = |engine_ns| {
+            let mut s = Skipper::new(0, true);
+            for slot in 0..1000 {
+                for _ in 0..5 {
+                    s.note_on(slot, 0, Some(1), 0);
+                }
+            }
+            let costs = Costs { synth_ns: 1000.0, engine_ns, msgs_per_note: 2.0, speed: 1.0 };
+            s.regulate(0, s.window_start + Duration::from_millis(5), costs);
+            s.interval_us
+        };
+        assert!((8_700..9_100).contains(&run(900.0)), "{}", run(900.0));
+        assert_eq!(run(5_000.0), run(900.0)); // however slow decoding is
+        // Up to three quarters nothing changes: 0.9 - 0.45 s send 225,000 notes/s.
+        assert!((4_350..4_550).contains(&run(450.0)), "{}", run(450.0));
     }
 
     /// Every way the engine can run, over a song with more ticks than 32 bits hold (see
