@@ -1,6 +1,7 @@
 # Songs take less memory: zstd, in the order they are played
 
-Status: waiting for approval. Written 2026-12-25. Builds on the branch `loading-in-pieces`.
+Status: replaced by `2026-12-25-chords-and-fast-loading-design.md`, never built. Storing notes as chords
+makes most songs smaller still, with nothing to unpack. Written 2026-12-25.
 
 ## Intent
 
