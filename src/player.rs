@@ -20,6 +20,8 @@ use offs::NO_RUN_GROUPS;
 use offs::{Off, OffRun, Offs, RUNS_MOST};
 
 mod offs;
+#[cfg(test)]
+mod pages;
 mod par;
 mod pipe;
 
