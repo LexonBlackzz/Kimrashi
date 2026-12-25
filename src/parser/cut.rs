@@ -17,6 +17,12 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 
+/// Bytes of a giant track unpacked at a time.
+pub(super) const BLOCK: usize = 1 << 20;
+
+/// The error when something else went wrong first, which tells why.
+pub(super) const STOPPED: &str = "Loading stopped";
+
 /// Events in a piece: about 1 MB. (Bigger ones are no faster, and take more memory on every thread.)
 pub(super) const PIECE_EVENTS: u32 = 1 << 18;
 
@@ -280,7 +286,7 @@ impl<'a> Joiner<'a> {
 // ------------------------------------------------------------------
 
 /// Where a piece's bytes are.
-enum Bytes {
+pub(super) enum Bytes {
     /// In the crew's file.
     OnDisk { at: u64, len: usize },
     /// In these blocks, from `start` in the first one on.
@@ -320,7 +326,7 @@ impl Reread for OnDisk<'_> {
     }
 }
 
-/// Part of a track, handed back to be filled again once nobody needs it.
+/// Part of a track, handed back to be filled again once nobody needs it (if few others are).
 pub(super) struct Block {
     bytes: Vec<u8>,
     free: Sender<Vec<u8>>,
@@ -328,7 +334,7 @@ pub(super) struct Block {
 
 impl Drop for Block {
     fn drop(&mut self) {
-        let _ = self.free.send(std::mem::take(&mut self.bytes));
+        let _ = self.free.try_send(std::mem::take(&mut self.bytes));
     }
 }
 
@@ -509,7 +515,7 @@ impl<'a> Crew<'a> {
             let takes = (len as u64).max(cut.queued * std::mem::size_of::<Pending>() as u64);
             if !self.budget.acquire(takes) || track.failed.load(Relaxed) {
                 self.budget.release(takes);
-                return Err("Loading stopped".into()); // (whatever stopped it tells why)
+                return Err(STOPPED.into());
             }
             track.state.lock().unwrap().jobs += 1;
             self.jobs.lock().unwrap().0.push_back(Job { track: track.clone(), no, work: Work::Pack(cut, bytes, takes) });
@@ -573,7 +579,7 @@ impl<'a> Crew<'a> {
             match work {
                 Work::Pack(cut, bytes, takes) => {
                     let piece = if track.failed.load(Relaxed) {
-                        Err("Loading stopped".into())
+                        Err(STOPPED.into())
                     } else {
                         window.resize(WINDOW, 0);
                         self.pack_piece(cut, bytes, &mut window, &mut scratch, &mut file)

@@ -635,13 +635,14 @@ impl MidiFile {
 
     /// Parse a MIDI file from a sequential stream (e.g. a decompressor). One thread
     /// reads track chunks while the thread pool packs them; a bounded queue keeps only
-    /// a few raw chunks in memory at a time. A track over `POOLED_MAX` is packed by the
-    /// reading thread itself, straight off the stream, so it never sits in memory whole.
+    /// a few raw chunks in memory at a time. A track over `POOLED_MAX` never sits in memory
+    /// whole: it is packed in pieces as they come (see `cut`), or, with few threads, by the
+    /// reading thread itself.
     pub(crate) fn parse_stream(r: impl Source, vel_levels: u8, progress: &Progress) -> Result<Self, ParseError> {
-        Self::parse_stream_with(r, vel_levels, POOLED_MAX, progress)
+        Self::parse_stream_with(r, vel_levels, POOLED_MAX, LOADING_MAX, cut::PIECE_EVENTS, progress)
     }
 
-    fn parse_stream_with(mut r: impl Source, vel_levels: u8, pooled_max: usize, progress: &Progress) -> Result<Self, ParseError> {
+    fn parse_stream_with(mut r: impl Source, vel_levels: u8, pooled_max: usize, held_max: u64, piece_events: u32, progress: &Progress) -> Result<Self, ParseError> {
         let mut hdr = [0u8; 14];
         if r.read_exact(&mut hdr).is_err() || &hdr[..4] != b"MThd" {
             return Err("Not a MIDI file (invalid MThd header)".into());
@@ -654,7 +655,11 @@ impl MidiFile {
         // (track, how many identical tracks follow it)
         let mut repeats: Vec<(usize, u64)> = Vec::new();
         let dedup = Dedup::new();
-        let budget = ByteBudget::new(LOADING_MAX);
+        let budget = ByteBudget::new(held_max);
+        let threads = rayon::current_num_threads();
+        let crew = cut::Crew::new(&budget, &dedup, vel_levels, piece_events, None, progress);
+        // Blocks of giant tracks handed back for reuse.
+        let (block_tx, block_rx) = crossbeam_channel::bounded::<Vec<u8>>(BLOCKS_AHEAD);
         // (track, its bytes, whether the reading thread already found it is no copy)
         let (tx, rx) = crossbeam_channel::bounded::<(usize, Vec<u8>, bool)>(rayon::current_num_threads() * 2);
         // Track buffers handed back for reuse: allocating each anew page-faulted every byte in.
@@ -663,10 +668,12 @@ impl MidiFile {
         // Merged black MIDIs repeat whole tracks, not always in a row (one 17-billion-note file is
         // 98% copies of 1,390 tracks): a track whose bytes were seen is packed once, then copied.
         let seen = std::sync::Mutex::new(HashMap::<(u64, u64, usize), (usize, u64)>::new());
-        let (read_result, packed) = std::thread::scope(|s| {
-            let (dedup, budget, seen) = (&dedup, &budget, &seen);
+        let (read_result, packed, cut) = crew.with(if threads >= SPLIT_THREADS { threads } else { 0 }, || std::thread::scope(|s| {
+            let (dedup, budget, seen, crew) = (&dedup, &budget, &seen, &crew);
+            // The threads that cut the giant tracks.
+            let mut cutters = Vec::new();
             let packer = s.spawn(move || -> Result<Vec<(usize, Packed)>, ParseError> {
-                let packed = rx
+                let packed: Result<Vec<(usize, Packed)>, ParseError> = rx
                     .into_iter()
                     .par_bridge()
                     .map_init(Scratch::default, |scratch, (i, mut raw, new)| {
@@ -691,7 +698,8 @@ impl MidiFile {
                         packed
                     })
                     .collect();
-                budget.close();
+                // (only then: giant tracks may still need it)
+                if packed.is_err() { budget.close(); }
                 packed
             });
             // Returns the tracks it packed itself (the big ones) and the copies it found.
@@ -729,7 +737,30 @@ impl MidiFile {
                     let len = u32::from_be_bytes([h[4], h[5], h[6], h[7]]) as usize;
                     let start = file_bytes;
                     file_bytes += 8 + len as u64;
-                    if len > pooled_max {
+                    if len > pooled_max && threads >= SPLIT_THREADS {
+                        // This thread only reads (what feeds it should never have to wait).
+                        let (tx, blocks) = crossbeam_channel::bounded(BLOCKS_AHEAD);
+                        let free = block_tx.clone();
+                        cutters.push(s.spawn(move || {
+                            let t = crew.pack(&mut Input::streaming(&mut vec![0; WINDOW], cut::Blocks::new(blocks, free), len));
+                            match &t {
+                                Ok(t) => progress.track_done(len as u64, 1, t.note_count),
+                                Err(_) => budget.close(), // everyone else can stop
+                            }
+                            t.map(|t| (i, t))
+                        }));
+                        let mut left = len;
+                        while left > 0 {
+                            let mut block = block_rx.try_recv().unwrap_or_default();
+                            block.resize(left.min(cut::BLOCK), 0);
+                            left -= block.len();
+                            let read = r.read_exact(&mut block).map(|_| block);
+                            let failed = read.is_err();
+                            if tx.send(read).is_err() || failed {
+                                return Ok((own, copies)); // (that thread reports why)
+                            }
+                        }
+                    } else if len > pooled_max {
                         window.resize(WINDOW, 0);
                         let mut input = Input::streaming(&mut window, r.by_ref().take(len as u64), len);
                         let t = pack_track(&mut input, vel_levels, &mut scratch, dedup, Some(&progress.live_notes))?;
@@ -789,10 +820,17 @@ impl MidiFile {
                 Ok((own, copies))
             })();
             drop(tx);
-            (read_result, packer.join().unwrap_or_else(|_| Err("Packing thread panicked".into())))
-        });
+            if read_result.is_err() { budget.close(); }
+            let cut: Vec<_> = cutters.into_iter().map(|c| c.join().unwrap_or_else(|_| Err("Cutting thread panicked".into()))).collect();
+            (read_result, packer.join().unwrap_or_else(|_| Err("Packing thread panicked".into())), cut)
+        }));
         let mut packed = packed?;
-        let (read_own, read_copies) = read_result?;
+        let (mut read_own, read_copies) = read_result?;
+        // (one failed track stops the others, which then only say that)
+        if let Some(e) = cut.iter().filter_map(|t| t.as_ref().err()).max_by_key(|e| e.0 != cut::STOPPED) {
+            return Err(e.0.clone().into());
+        }
+        read_own.extend(cut.into_iter().flatten());
         packed.extend(read_copies.into_iter().map(|(i, first)| (i, Packed::CopyOf(first))));
         let own: HashMap<usize, usize> = packed.iter().enumerate()
             .filter_map(|(at, (i, p))| matches!(p, Packed::Own(_)).then_some((*i, at))).collect();
@@ -1280,6 +1318,10 @@ const POOLED_MAX: usize = 256 << 20;
 
 /// Most raw bytes held at once while tracks wait to be packed (see `ByteBudget`).
 const LOADING_MAX: u64 = 256 << 20;
+
+/// Most blocks (of `cut::BLOCK`) of a giant track unpacked ahead of the thread that cuts it: an
+/// xz comes in bursts, as its parts are unpacked side by side, and that thread should not run dry.
+const BLOCKS_AHEAD: usize = 128;
 
 /// Track buffers up to this size are kept for the next track read (see `parse_stream_with`).
 const REUSED_MAX: usize = 16 << 20;
@@ -2573,18 +2615,48 @@ mod tests {
             assert_eq!((progress.bytes.load(std::sync::atomic::Ordering::Relaxed), m.tracks.len()), (read, 3));
         }
         let _ = std::fs::remove_file(&path);
-        // all tracks pooled; only the biggest packed on the reading thread; all of them
+        // all tracks pooled; only the biggest cut into pieces; all of them
         for pooled_max in [usize::MAX, 1000, 0] {
-            let m = MidiFile::parse_stream_with(Plain(&file[..]), 127, pooled_max, &Progress::default()).unwrap();
-            for (i, want) in wants.iter().enumerate() {
-                assert_eq!(&decode(&m, i), want, "pooled_max {pooled_max}, track {i}");
+            for (piece_events, held_max) in [(1, 100), (50, 100), (50, 1 << 20), (1000, 100)] {
+                let what = format!("pooled_max {pooled_max}, pieces of {piece_events}, {held_max} bytes held");
+                let progress = Progress::default();
+                let m = MidiFile::parse_stream_with(Plain(&file[..]), 127, pooled_max, held_max, piece_events, &progress).expect(&what);
+                for (i, want) in wants.iter().enumerate() {
+                    assert_eq!(&decode(&m, i), want, "{what}, track {i}");
+                }
+                assert_eq!((m.note_count, m.end_tick, m.file_bytes), (from_file.note_count, from_file.end_tick, file.len() as u64));
+                assert_eq!(progress.notes.load(std::sync::atomic::Ordering::Relaxed), m.note_count);
             }
-            assert_eq!((m.note_count, m.end_tick, m.file_bytes), (from_file.note_count, from_file.end_tick, file.len() as u64));
+            // Broken off in the middle of any track: an error, and it does end.
+            for len in (20..file.len()).step_by(997) {
+                assert!(MidiFile::parse_stream_with(Plain(&file[..len]), 127, pooled_max, 100, 50, &Progress::default()).is_err());
+            }
         }
         for (i, want) in wants.iter().enumerate() {
             assert_eq!(&decode(&from_file, i), want, "file, track {i}");
         }
     }
+    /// The last track is cut long after all others are packed, and longer than it takes to read.
+    #[test]
+    fn a_giant_track_between_small_ones_loads_in_order() {
+        let mut rng = Rng(0x3141_5926_5358_9793);
+        let mut file = b"MThd\0\0\0\x06\0\x01\0\x05\0\x60".to_vec();
+        let mut wants = vec![];
+        for events in [100, 4000, 100, 100, 4000] {
+            let (raw, want) = random_track(&mut rng, events);
+            file.extend_from_slice(b"MTrk");
+            file.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+            file.extend_from_slice(&raw);
+            wants.push(want.records);
+        }
+        for _ in 0..20 {
+            let m = MidiFile::parse_stream_with(Plain(&file[..]), 127, 10_000, 1000, 50, &Progress::default()).unwrap();
+            for (i, want) in wants.iter().enumerate() {
+                assert_eq!(&decode(&m, i), want, "track {i}");
+            }
+        }
+    }
+
     #[test]
     fn copies_of_earlier_tracks_are_packed_once_and_share_their_list() {
         // Tracks A B A C B A: copies apart from their originals, as in merged black MIDIs.
@@ -2645,7 +2717,7 @@ mod tests {
         }
         let tracks_end = file.len() as u64;
         file.extend_from_slice(b"junk"); // ignored
-        let m = MidiFile::parse_stream_with(Plain(&file[..]), 127, usize::MAX, &Progress::default()).unwrap();
+        let m = MidiFile::parse_stream_with(Plain(&file[..]), 127, usize::MAX, LOADING_MAX, 50, &Progress::default()).unwrap();
         assert_eq!((m.source_tracks, m.file_bytes), (3, tracks_end));
         assert_eq!(m.tracks.len(), 3);
         let path = std::env::temp_dir().join(format!("fmp_sat_test_{}.mid", std::process::id()));
