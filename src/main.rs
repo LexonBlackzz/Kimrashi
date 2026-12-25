@@ -17,6 +17,7 @@ mod parser;
 mod player;
 mod settings;
 mod song;
+mod tempo;
 mod theme;
 mod ui;
 mod parallax;
@@ -1147,17 +1148,18 @@ fn decode_parts(song: &SongData, readers: &mut [TrackReader], now_us: u64, reach
     let decode = |track: usize, r: &mut TrackReader, acc: &mut Decoded| {
         if enabled.is_some_and(|mask| !mask[track]) { return; }
         let data = song.midi.track(track);
-        let mut tempo_cache = 0;
+        // (a note's start and end are looked up one after the other)
+        let (mut at_start, mut at_end) = (tempo::TempoHint::default(), tempo::TempoHint::default());
         let mut run = [0u8; 16];
         let base = acc.notes.len();
         let mut keep = |acc: &mut Decoded, tick: u64, ch: u8, key: u8, dur: Option<u32>| {
             let end_us = match dur {
-                Some(d) => tempo.tick_to_time_with_cache(tick + d as u64, &mut tempo_cache),
+                Some(d) => tempo.tick_to_time_with_cache(tick + d as u64, &mut at_end),
                 None => tempo.duration_us(),
             };
             if end_us + NOTE_HOLD_MICROS > now_us {
                 let note = NoteSegment { source: track as u32,
-                    start_us: tempo.tick_to_time_with_cache(tick, &mut tempo_cache),
+                    start_us: tempo.tick_to_time_with_cache(tick, &mut at_start),
                     end_us,
                     track: song.midi.track_origin[track] as u16,
                     channel: ch,
@@ -1707,7 +1709,7 @@ impl VisibleNotes {
                 .join().expect("note decode"));
             if let Some(g) = snap { decoded.notes = decoded.notes.iter().filter_map(|n| g.snap(n)).collect(); }
             if let Some(keys) = &mut flatten { decoded = flatten_chunk(keys, decoded, reach, now_us); }
-            let cutoff = song.tempo.tick_to_time_with_cache(song.tempo.time_to_tick(window_end), &mut 0);
+            let cutoff = song.tempo.tick_to_time_with_cache(song.tempo.time_to_tick(window_end), &mut Default::default());
             let first_future = decoded.notes.partition_point(|n| n.start_us < cutoff);
             let prepared = decoded.notes.split_off(first_future);
             let mut sizes = [0usize; crate::KEYS];
@@ -1758,7 +1760,7 @@ impl VisibleNotes {
                 worker.pending = Some(batch);
                 break;
             }
-            let cutoff = song.tempo.tick_to_time_with_cache(song.tempo.time_to_tick(window_end), &mut 0);
+            let cutoff = song.tempo.tick_to_time_with_cache(song.tempo.time_to_tick(window_end), &mut Default::default());
             let entered = batch.notes.partition_point(|n| n.start_us < cutoff);
             if entered < batch.notes.len() {
                 let tail = batch.notes.split_off(entered);
@@ -2660,7 +2662,7 @@ impl AppState {
         let early = l.progress.early.lock().ok().and_then(|mut e| e.take());
         if let Some((midi, cut)) = early {
             let song = SongData::from_midi(l.path.clone(), midi, l.started.elapsed());
-            let wait_us = song.tempo.tick_to_time_with_cache(cut, &mut 0);
+            let wait_us = song.tempo.tick_to_time_with_cache(cut, &mut Default::default());
             self.start_song(song);
             self.quick = Some((wait_us, false));
             return;
@@ -3558,7 +3560,7 @@ mod tests {
             let end = now + (speed as f64 * 1e6) as u64;
             visible.advance(&song.data, now, end, 5000);
             // Covered once the frontier passed the window, or the next waiting batch starts beyond it.
-            let cutoff = song.data.tempo.tick_to_time_with_cache(song.data.tempo.time_to_tick(end), &mut 0); // as `advance` rounds it
+            let cutoff = song.data.tempo.tick_to_time_with_cache(song.data.tempo.time_to_tick(end), &mut Default::default()); // as `advance` rounds it
             let covered = |v: &VisibleNotes| v.through >= end || v.worker.as_ref().is_some_and(|w|
                 w.pending.as_ref().is_some_and(|b| b.notes.first().is_some_and(|n| n.start_us >= cutoff)));
             for _ in 0..2000 {

@@ -40,7 +40,7 @@ impl Matrix {
     /// Every cell to draw at `now_us`: (key, velocity, cell, strength). Sounding cells are at 1;
     /// with a fade, cells whose notes ended fall to 0 over `fade_us`.
     pub fn shown<'a>(&'a self, song: &'a SongData, now_us: u64, fade_us: u64) -> impl Iterator<Item = (u8, u8, Cell, f32)> + 'a {
-        let mut cache = 0;
+        let mut cache = Default::default();
         self.cells.iter().enumerate().filter_map(move |(i, &c)| {
             let strength = if c.count > 0 { 1.0 } else if fade_us == 0 || c.ended == 0 { return None } else {
                 let since = now_us.saturating_sub(song.tempo.tick_to_time_with_cache(c.ended, &mut cache));

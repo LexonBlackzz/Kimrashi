@@ -224,7 +224,9 @@ impl<'a> Joiner<'a> {
             self.end(w as usize & (SLOTS - 1), low as u64 | (w as u64 >> 24) << 32, ready);
         }
         let t = &mut self.track;
-        t.tempos.append(&mut piece.tempos);
+        for (tick, us) in std::mem::take(&mut piece.tempos) {
+            t.tempos.push(tick, us);
+        }
         t.end_tick = piece.end_tick;
         t.note_count += piece.note_count;
         t.channels |= piece.channels;
@@ -691,7 +693,7 @@ mod tests {
     fn facts(t: PackedTrack, dedup: Dedup) -> (Vec<(u64, Record)>, Vec<(u64, u32)>, u64, u64, Option<(u8, u8)>, u16, u64) {
         let other = (t.pitch_range, t.channels, t.stats.notes);
         let m = MidiFile::assemble(96, [vec![t]], dedup, 0, Default::default());
-        (decode(&m, 0), m.tempos.clone(), m.end_tick, m.note_count, other.0, other.1, other.2)
+        (decode(&m, 0), m.tempos.iter().collect(), m.end_tick, m.note_count, other.0, other.1, other.2)
     }
 
     fn check(raw: &[u8], piece_events: u32, window: usize, levels: u8, what: &str) {

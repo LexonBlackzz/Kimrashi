@@ -5,6 +5,8 @@ use std::path::Path;
 
 use rayon::prelude::*;
 
+use crate::tempo::Tempos;
+
 mod cut;
 
 // ------------------------------------------------------------------
@@ -426,7 +428,7 @@ impl TrackReader {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct MidiFile {
     pub division: u16,
     /// Each track's chunk ids, in order (see format above and `track`). Identical tracks share
@@ -450,8 +452,8 @@ pub struct MidiFile {
     pub store: Vec<u8>,
     /// Size of the packed tracks before deduplication.
     pub logical_bytes: u64,
-    /// (tick, microseconds per quarter) for every Set Tempo meta event, in track order.
-    pub tempos: Vec<(u64, u32)>,
+    /// Every Set Tempo meta event.
+    pub tempos: std::sync::Arc<Tempos>,
     /// Tick of the last event of any kind, across all tracks.
     pub end_tick: u64,
     pub note_count: u64,
@@ -501,11 +503,11 @@ impl PackStats {
 }
 
 impl MidiFile {
-    /// Memory used by the packed song: chunk bytes, chunk table and track chunk lists.
+    /// Memory used by the packed song: chunk bytes, chunk table, track chunk lists and tempo changes.
     pub fn packed_bytes(&self) -> u64 {
         let mut lists = std::collections::HashSet::new();
         let refs: usize = self.tracks.iter().filter(|t| lists.insert(t.as_ptr())).map(|t| t.len()).sum();
-        (self.store.len() + self.chunks.len() * std::mem::size_of::<Chunk>() + refs * 4) as u64
+        (self.store.len() + self.chunks.len() * std::mem::size_of::<Chunk>() + refs * 4 + self.tempos.bytes()) as u64
     }
 
     /// A SysEx record's payload.
@@ -914,7 +916,7 @@ impl MidiFile {
     /// With an SMPTE division the speed is fixed: the tempo events are ignored.
     fn with_smpte_tempo(mut self, hdr: &[u8; 14]) -> Self {
         if let Some(tempo) = smpte_tempo(hdr) {
-            self.tempos = vec![(0, tempo)];
+            self.tempos = std::sync::Arc::new([(0, tempo)].into_iter().collect());
         }
         self
     }
@@ -972,7 +974,7 @@ impl MidiFile {
             chunks,
             store,
             logical_bytes: 0,
-            tempos: Vec::new(),
+            tempos: Default::default(),
             end_tick: 0,
             note_count: 0,
             pitch_range: None,
@@ -981,7 +983,7 @@ impl MidiFile {
             source: None,
             pack_stats: PackStats::default(),
         };
-        let mut last_with_notes = None;
+        let (mut last_with_notes, mut tempos) = (None, Vec::new());
         for ((origin, copies, t), list) in packed.into_iter().zip(shared) {
             // (a track split by channel is several packed tracks in a row)
             if t.note_count > 0 && last_with_notes != Some(origin) {
@@ -998,10 +1000,11 @@ impl MidiFile {
             };
             file.channels_used |= t.channels;
             file.pack_stats.add(&t.stats);
-            file.tempos.extend(t.tempos);
+            tempos.push(t.tempos);
             file.logical_bytes += t.logical_bytes * copies;
             file.tracks.push(list.expect("every track has its list"));
         }
+        file.tempos = std::sync::Arc::new(Tempos::merged(tempos));
         file
     }
 }
@@ -1050,7 +1053,7 @@ struct PackedTrack {
     /// Chunk ids from `Dedup::insert` (remapped by `assemble`).
     refs: Vec<u32>,
     logical_bytes: u64,
-    tempos: Vec<(u64, u32)>,
+    tempos: Tempos,
     end_tick: u64,
     note_count: u64,
     pitch_range: Option<(u8, u8)>,
@@ -1532,7 +1535,7 @@ impl<'a> Packer<'a> {
         (self.last_tick, self.running, self.running_vel, self.running_dur) = (last_tick, 0, 0xFF, u32::MAX);
     }
 
-    fn into_track(self, seq: &Sequencer, tempos: Vec<(u64, u32)>, end_tick: u64) -> PackedTrack {
+    fn into_track(self, seq: &Sequencer, tempos: Tempos, end_tick: u64) -> PackedTrack {
         PackedTrack {
             same_as: None,
             stats: self.stats,
@@ -1666,7 +1669,7 @@ fn pack_track<R: Read>(
 ) -> Result<PackedTrack, ParseError> {
     let mut out = Packer::new(dedup, vel_levels);
     let mut seq = Sequencer::new(&mut scratch.queue);
-    let mut tempos = Vec::new();
+    let mut tempos = Tempos::default();
     // The notes found so far are published every so many events, not every note.
     let mut since = 0u32;
     let mut at = WalkState::default();
@@ -1682,7 +1685,7 @@ fn pack_track<R: Read>(
                     }
                 }
             }
-            RawEvent::Tempo(t) => tempos.push((tick, t)),
+            RawEvent::Tempo(t) => tempos.push(tick, t),
             RawEvent::SysEx(status, bytes) => seq.sysex(tick, status, bytes, &mut |p, x| out.emit(p, x)),
             RawEvent::Skipped(_) => {}
         }
@@ -1729,7 +1732,7 @@ fn pack_track_split<R: Read>(
                 }
                 seq.finish(&mut |p, x| out.emit(p, x));
                 out.flush();
-                out.into_track(&seq, Vec::new(), 0)
+                out.into_track(&seq, Tempos::default(), 0)
             });
             (tx, handle)
         };
@@ -1741,7 +1744,7 @@ fn pack_track_split<R: Read>(
             let (tx, _) = workers[ch].get_or_insert_with(spawn);
             let _ = tx.send(events); // if the thread died, joining it reports why
         };
-        let mut tempos = Vec::new();
+        let mut tempos = Tempos::default();
         let mut at = WalkState::default();
         let walked = walk_raw_track(input, &mut at, |tick, ev| {
             match ev {
@@ -1753,7 +1756,7 @@ fn pack_track_split<R: Read>(
                         deal(ch, std::mem::replace(&mut pending[ch], fresh));
                     }
                 }
-                RawEvent::Tempo(t) => tempos.push((tick, t)),
+                RawEvent::Tempo(t) => tempos.push(tick, t),
                 RawEvent::SysEx(..) | RawEvent::Skipped(_) => {} // no channel to deal it to
             }
             true
@@ -2148,7 +2151,7 @@ fn quantize_velocity(vel: u8, levels: u8) -> u8 {
 }
 
 /// Write a MIDI-style VLV (big-endian 7-bit groups, up to 10 bytes for a u64).
-fn put_vlv(out: &mut Vec<u8>, v: u64) {
+pub(crate) fn put_vlv(out: &mut Vec<u8>, v: u64) {
     if v < 0x80 {
         return out.push(v as u8);
     }
@@ -2165,7 +2168,7 @@ fn put_vlv(out: &mut Vec<u8>, v: u64) {
 
 /// Read a VLV written by `put_vlv`. Returns (value, position after it).
 #[inline]
-fn get_vlv(data: &[u8], mut pos: usize) -> (u64, usize) {
+pub(crate) fn get_vlv(data: &[u8], mut pos: usize) -> (u64, usize) {
     let mut v = 0u64;
     loop {
         let b = data[pos];
@@ -2196,7 +2199,7 @@ mod tests {
             0x00, 0xFF, 0x2F, 0x00, // end of track @158
         ];
         let m = pack_one(raw);
-        assert_eq!(m.tempos, [(10, 500_000)]);
+        assert_eq!(m.tempos.iter().collect::<Vec<_>>(), [(10, 500_000)]);
         assert_eq!((m.end_tick, m.note_count, m.pitch_range), (158, 3, Some((60, 67))));
 
         let mut r = TrackReader::default();
@@ -2368,7 +2371,7 @@ mod tests {
     /// What a raw track should pack to.
     pub(super) struct Expected {
         pub records: Vec<(u64, Record)>,
-        tempos: Vec<(u64, u32)>,
+        tempos: Tempos,
         end_tick: u64,
         /// Bit per channel that has any event.
         channels: u16,
@@ -2379,7 +2382,7 @@ mod tests {
     /// note-offs paired to note-ons the slow, obvious way.
     pub(super) fn random_track(rng: &mut Rng, events: usize) -> (Vec<u8>, Expected) {
         let mut raw = vec![];
-        let mut want = Expected { records: vec![], tempos: vec![], end_tick: 0, channels: 0 };
+        let mut want = Expected { records: vec![], tempos: Tempos::default(), end_tick: 0, channels: 0 };
         let mut open: std::collections::HashMap<(u8, u8), std::collections::VecDeque<usize>> = Default::default();
         let (mut tick, mut prev_status) = (0u64, 0u8);
         for _ in 0..events {
@@ -2440,7 +2443,7 @@ mod tests {
                 12 => {
                     let t = 1 + rng.below(0xFF_FFFF) as u32;
                     raw.extend_from_slice(&[0xFF, 0x51, 3, (t >> 16) as u8, (t >> 8) as u8, t as u8]);
-                    want.tempos.push((tick, t));
+                    want.tempos.push(tick, t);
                     prev_status = 0;
                 }
                 _ => {
@@ -2550,7 +2553,7 @@ mod tests {
                 let t = pack_raw(&raw, window, &mut Scratch::default(), &dedup);
                 let m = MidiFile::assemble(96, [vec![t]], dedup, 0, Default::default());
                 assert_eq!(decode(&m, 0), want.records, "seed {seed}, window {window}");
-                assert_eq!((&m.tempos, m.end_tick), (&want.tempos, want.end_tick));
+                assert_eq!((&*m.tempos, m.end_tick), (&want.tempos, want.end_tick));
                 let notes = want.records.iter().filter(|r| matches!(r.1, Record::Note { .. })).count();
                 assert_eq!(m.note_count, notes as u64);
             }
@@ -2866,7 +2869,7 @@ mod tests {
                         .collect();
                     assert_eq!(decode(&m, i), of_channel, "seed {seed}, batch {batch}, channel {c}");
                 }
-                assert_eq!((&m.tempos, m.end_tick), (&want.tempos, want.end_tick));
+                assert_eq!((&*m.tempos, m.end_tick), (&want.tempos, want.end_tick));
                 let notes = want.records.iter().filter(|r| matches!(r.1, Record::Note { .. })).count();
                 assert_eq!(m.note_count, notes as u64);
                 // however many channels it was split into, it's one track with notes

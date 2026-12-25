@@ -164,7 +164,7 @@ fn load_timeline(path: &str) {
         let distinct_refs: usize = distinct.iter().map(|t| t.len()).sum();
         println!("store={:.0}MB chunks={} ({:.0}MB) refs={} ({:.0}MB), distinct track lists={} ({:.0}MB of refs), tempos={}",
             m.store.len() as f64 / 1e6, m.chunks.len(), (m.chunks.len() * 16) as f64 / 1e6, refs, (refs * 4) as f64 / 1e6,
-            distinct.len(), (distinct_refs * 4) as f64 / 1e6, m.tempos.len());
+            distinct.len(), (distinct_refs * 4) as f64 / 1e6, m.tempos.events());
         (m.tracks.len(), m.note_count, m.packed_bytes())
     }));
     let mb = |n: u64| n as f64 / 1e6;

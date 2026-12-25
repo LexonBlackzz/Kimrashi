@@ -1280,7 +1280,7 @@ pub fn walk_song(song: &Arc<SongData>, from_us: u64, to_us: u64, mut sink: impl 
     sink(from_us, &shorts);
     sink(from_us, &chase);
 
-    let (mut batch, mut seg) = (Vec::new(), 0usize);
+    let (mut batch, mut seg) = (Vec::new(), Default::default());
     while let Some(tick) = eng.next_tick() {
         let us = tempo.tick_to_time_with_cache(tick, &mut seg);
         if us >= to_us {
@@ -1430,7 +1430,7 @@ struct Decoder {
     feedback: Arc<Feedback>,
     epoch: u32,
     costs: Costs,
-    seg_idx: usize,
+    seg_idx: crate::tempo::TempoHint,
     /// The end of the song was reported (until the next seek).
     ended: bool,
     /// The tracks are read on a thread of their own (see `pages`).
@@ -1477,7 +1477,7 @@ impl Decoder {
         let (cmd_tx, cmds) = crossbeam_channel::unbounded();
         let (out, slices) = crossbeam_channel::bounded(SLICES_IN_FLIGHT);
         let (spare_tx, spare) = crossbeam_channel::bounded(SLICES_IN_FLIGHT * 2);
-        let d = Decoder { song, eng, cmds, out, spare, clock, feedback, epoch: 0, costs: Costs::default(), seg_idx: 0, ended: false, reader: engine_reader(), since: Default::default(), render_ns: 0.0, render_calm: 0, synth_seq: 0, learn_render: std::env::var("KIM_SYNTH_FEEDBACK").map_or(true, |v| v != "0") };
+        let d = Decoder { song, eng, cmds, out, spare, clock, feedback, epoch: 0, costs: Costs::default(), seg_idx: Default::default(), ended: false, reader: engine_reader(), since: Default::default(), render_ns: 0.0, render_calm: 0, synth_seq: 0, learn_render: std::env::var("KIM_SYNTH_FEEDBACK").map_or(true, |v| v != "0") };
         thread::Builder::new().name("player-decode".into()).spawn(move || {
             raise_thread_priority();
             d.run()
@@ -1670,7 +1670,7 @@ impl Decoder {
             let seg = &mut self.seg_idx;
             let time = |t: u64| {
                 let us = tempo.tick_to_time_with_cache(t, seg);
-                (us, tempo.us_per_tick(*seg))
+                (us, tempo.us_per_tick(seg))
             };
             self.eng.play(until, time, &mut slice.msgs, |us, end, whole| {
                 slice.ticks += whole as u32;
@@ -1890,7 +1890,7 @@ impl Player {
             ..PlayerTelemetry::default()
         };
         let mut abs_time_us: u64 = 0;
-        let mut seg_idx: usize = 0;
+        let mut seg_idx = crate::tempo::TempoHint::default();
         // Notes decoded and not played, since the last second was reported.
         let (mut notes_this_second, mut skipped_this_second) = (0u64, 0u64);
 
@@ -3003,7 +3003,7 @@ mod tests {
         let spare = crossbeam_channel::bounded(1).1;
         let d = Decoder {
             song: song.clone(), eng: new_eng(), cmds, out, spare, clock, feedback: feedback.clone(), epoch: 0, costs: Costs::default(),
-            seg_idx: 0, ended: false, reader: true,
+            seg_idx: Default::default(), ended: false, reader: true,
             since: Default::default(), render_ns: 0.0, render_calm: 0, synth_seq: 0, learn_render: false,
         };
         let decoder = thread::spawn(move || d.run());
@@ -3075,7 +3075,7 @@ mod tests {
                 got.push((us, (first, rest)));
             }
         });
-        let want: Vec<_> = want.into_iter().map(|(tick, msgs)| (song.tempo.tick_to_time_with_cache(tick, &mut 0), msgs)).collect();
+        let want: Vec<_> = want.into_iter().map(|(tick, msgs)| (song.tempo.tick_to_time_with_cache(tick, &mut Default::default()), msgs)).collect();
         assert!(got == want && left_out == 0);
     }
 
@@ -3379,7 +3379,7 @@ mod tests {
             while let Some(tick) = eng.next_tick() {
                 msgs.clear();
                 eng.process_tick(tick, 0, 0.0, &mut msgs);
-                ons(tempo.tick_to_time_with_cache(tick, &mut 0), &msgs, &mut got);
+                ons(tempo.tick_to_time_with_cache(tick, &mut Default::default()), &msgs, &mut got);
                 assert!(got.len() <= want.len(), "{mode}: notes are played again");
             }
             assert_eq!(got, want, "{mode}");

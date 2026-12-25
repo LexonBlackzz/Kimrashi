@@ -303,7 +303,7 @@ fn paint(song: &VisualSong, grid: RowGrid, start: u64, view: u64, ahead: u64, sh
         let reach = read.max(us(now)) + if first { us(view + BORDER_ROWS + 1).max(step) } else { step };
         let end_tick = tempo.time_to_tick(reach);
         // Notes still to come begin at `end_tick` or later.
-        let seen = if reach >= tempo.duration_us() { reach } else { tempo.tick_to_time_with_cache(end_tick, &mut 0) };
+        let seen = if reach >= tempo.duration_us() { reach } else { tempo.tick_to_time_with_cache(end_tick, &mut Default::default()) };
         let horizon = grid.first_row(seen.saturating_sub(2));
         crate::decode_pool().install(|| {
             let (notes, _) = crate::decode_keys(data, &mut readers, us(now), reach, Some(&enabled), resume.take().as_ref());

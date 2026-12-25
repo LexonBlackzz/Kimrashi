@@ -131,7 +131,7 @@ fn analyze(a: &Args) -> Result<(), String> {
     for i in 0..song.midi.tracks.len() {
         let t = song.midi.track(i);
         let mut r = TrackReader::default();
-        let mut cache = 0;
+        let (mut cache, mut at_end) = (Default::default(), Default::default());
         while let Some((tick, rec)) = r.next(t) {
             if tick >= t1 { break; }
             if tick < t0 { continue; }
@@ -143,7 +143,7 @@ fn analyze(a: &Args) -> Result<(), String> {
                     s.keys[key as usize] += 1;
                     s.chans |= 1 << ch;
                     if let Some(d) = dur {
-                        s.len_us += (tempo.tick_to_time_with_cache(tick + d as u64, &mut cache) - us) as f64;
+                        s.len_us += (tempo.tick_to_time_with_cache(tick + d as u64, &mut at_end) - us) as f64;
                     }
                 }
                 Record::Sysex { .. } => *s.other.entry("sysex".into()).or_default() += 1,

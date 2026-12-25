@@ -231,7 +231,7 @@ mod tests {
             let plain = Cursor::seek_from(&data, tick, None);
             assert!(Cursor::seek_from(&data, tick, Some(&resume)).same_as(&plain), "audio seek to tick {tick}");
             // What the screen needs: the notes alive in a window from there.
-            let now_us = data.tempo.tick_to_time_with_cache(tick, &mut 0);
+            let now_us = data.tempo.tick_to_time_with_cache(tick, &mut Default::default());
             for reach in [now_us + 250_000, now_us + 2_000_000] {
                 let mut readers = vec![parser::TrackReader::default(); data.midi.tracks.len()];
                 let exact = crate::decode_tracks(&data, &mut readers, now_us, reach, Some(&enabled));

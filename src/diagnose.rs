@@ -38,7 +38,7 @@ pub fn run(song: &SongData) -> Report {
 
     for i in 0..midi.tracks.len() {
         let (t, copies) = (midi.track(i), midi.track_copies[i]);
-        let (mut r, mut on_idx, mut off_idx) = (crate::parser::TrackReader::default(), 0, 0);
+        let (mut r, mut on_idx, mut off_idx) = (crate::parser::TrackReader::default(), Default::default(), Default::default());
         while let Some((tick, rec)) = r.next(t) {
             if let Record::Note { dur, .. } = rec {
                 starts[at(tempo.tick_to_time_with_cache(tick, &mut on_idx))] += copies;
@@ -64,8 +64,8 @@ pub fn run(song: &SongData) -> Report {
         sounding -= ends[i].min(sounding);
     }
 
-    let bpms = || midi.tempos.iter().map(|&(_, t)| bpm(t));
-    let first_bpm = midi.tempos.iter().find(|t| t.0 == 0).map_or(120.0, |&(_, t)| bpm(t));
+    let bpms = || midi.tempos.iter().map(|(_, t)| bpm(t));
+    let first_bpm = midi.tempos.iter().next().filter(|t| t.0 == 0).map_or(120.0, |(_, t)| bpm(t));
     Report {
         notes: midi.note_count,
         tracks: midi.source_tracks,
@@ -77,7 +77,7 @@ pub fn run(song: &SongData) -> Report {
         first_bpm,
         min_bpm: bpms().fold(first_bpm, f64::min),
         max_bpm: bpms().fold(first_bpm, f64::max),
-        tempo_changes: midi.tempos.len(),
+        tempo_changes: midi.tempos.events() as usize,
         max_nps,
         max_polyphony,
     }
