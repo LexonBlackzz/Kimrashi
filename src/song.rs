@@ -125,7 +125,7 @@ pub(crate) mod tests {
     #[test]
     fn notes_past_32_bits_of_ticks_are_drawn_in_time() {
         let (song, want) = song_past_32_bits();
-        let mut readers = vec![crate::parser::TrackReader::default(); song.midi.tracks.len()];
+        let mut readers = vec![crate::parser::Place::default(); song.midi.tracks.len()];
         let mut got: Vec<_> = crate::decode_notes(&song, &mut readers, 0, song.tempo.duration_us()).notes
             .iter().map(|n| (n.start_us, n.pitch)).collect();
         got.sort();

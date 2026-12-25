@@ -1434,13 +1434,13 @@ impl<'a> Ctx<'a> {
 mod tests {
     #[test]
     fn an_flp_cut_short_plays_the_same_notes_up_to_the_cut() {
-        use crate::parser::{Record, TrackReader};
+        use crate::parser::Record;
         // (tick, channel, key, velocity) of every note starting before `cut`, by track
         let starts = |m: &MidiFile, cut: u64| -> Vec<Vec<(u64, u8, u8, u8)>> {
             (0..m.tracks.len())
                 .map(|i| {
-                    let (t, mut r, mut out) = (m.track(i), TrackReader::default(), Vec::new());
-                    while let Some((tick, e)) = r.next(t) {
+                    let mut out = Vec::new();
+                    for (tick, e) in m.track(i).records() {
                         if let (Record::Note { ch, key, vel, .. }, true) = (e, tick < cut) {
                             out.push((tick, ch, key, vel));
                         }
@@ -1483,13 +1483,13 @@ mod tests {
 
     #[test]
     fn flp_plays_the_notes_of_fls_own_export() {
-        use crate::parser::{Record, TrackReader};
+        use crate::parser::Record;
         // (FL8's exporter ends every note a tick early; flparser keeps the full length.)
         let notes = |m: &MidiFile, cut: u32| -> Vec<Vec<(u64, u8, u8, u8, Option<u32>)>> {
             (0..m.tracks.len())
                 .map(|i| {
-                    let (t, mut r, mut out) = (m.track(i), TrackReader::default(), Vec::new());
-                    while let Some((tick, e)) = r.next(t) {
+                    let mut out = Vec::new();
+                    for (tick, e) in m.track(i).records() {
                         if let Record::Note { ch, key, vel, dur } = e {
                             out.push((tick, ch, key, vel, dur.map(|d| d - cut)));
                         }
@@ -1917,13 +1917,7 @@ mod tests {
             assert_eq!((m.file_bytes, m.end_tick, m.note_tracks), (want.file_bytes, want.end_tick, want.note_tracks), "{name}");
             assert_eq!(m.channels_used, want.channels_used);
             // the stored track plays the same as every copy of it in the plain file
-            let notes = |m: &MidiFile, i: usize| {
-                let (mut r, mut out) = (crate::parser::TrackReader::default(), vec![]);
-                while let Some(x) = r.next(m.track(i)) {
-                    out.push(x);
-                }
-                out
-            };
+            let notes = |m: &MidiFile, i: usize| m.track(i).records().collect::<Vec<_>>();
             assert_eq!(notes(&m, 1), notes(&want, 1), "{name}");
             assert_eq!(notes(&want, 1), notes(&want, 40));
         }

@@ -38,7 +38,7 @@ use eframe::{
 use omnimidi::OmniMIDI;
 use player::{Player, PlayerCommand, PlayerTelemetry};
 use rayon::prelude::*;
-use parser::{Record, TrackReader};
+use parser::{ChordReader, Moment, Place};
 use settings::{Settings, StatsMode};
 use song::SongData;
 use ui::{draw_piano_roll, format_timestamp, si, secs, wrap_for_slider, load_info, loading_details, key_columns, is_black_key};
@@ -1131,69 +1131,67 @@ fn render_tracks_in(song: &SongData, members: &[bool]) -> Vec<bool> {
     enabled
 }
 
-fn decode_notes(song: &SongData, readers: &mut [TrackReader], now_us: u64, reach: u64) -> Decoded {
+fn decode_notes(song: &SongData, readers: &mut [Place], now_us: u64, reach: u64) -> Decoded {
     decode_tracks(song, readers, now_us, reach, None)
 }
 
-fn decode_tracks(song: &SongData, readers: &mut [TrackReader], now_us: u64, reach: u64, enabled: Option<&[bool]>) -> Decoded {
+fn decode_tracks(song: &SongData, readers: &mut [Place], now_us: u64, reach: u64, enabled: Option<&[bool]>) -> Decoded {
     decode_tracks_from(song, readers, now_us, reach, enabled, None)
 }
 
 /// Each enabled track's notes in `[now_us, reach)`, in track order. With `resume`, `readers` start at
 /// a seek index snapshot and the long notes from before it are taken from the index.
-fn decode_parts(song: &SongData, readers: &mut [TrackReader], now_us: u64, reach: u64, enabled: Option<&[bool]>, resume: Option<&seek::Resume>) -> Vec<Decoded> {
+fn decode_parts(song: &SongData, readers: &mut [Place], now_us: u64, reach: u64, enabled: Option<&[bool]>, resume: Option<&seek::Resume>) -> Vec<Decoded> {
     let tempo = &song.tempo;
     let now_tick = tempo.time_to_tick(now_us);
     let end_tick = tempo.time_to_tick(reach);
-    let decode = |track: usize, r: &mut TrackReader, acc: &mut Decoded| {
+    let decode = |reader: &mut ChordReader, track: usize, place: &mut Place, acc: &mut Decoded| {
         if enabled.is_some_and(|mask| !mask[track]) { return; }
         let data = song.midi.track(track);
         // (a note's start and end are looked up one after the other)
         let (mut at_start, mut at_end) = (tempo::TempoHint::default(), tempo::TempoHint::default());
-        let mut run = [0u8; 16];
         let base = acc.notes.len();
-        let mut keep = |acc: &mut Decoded, tick: u64, ch: u8, key: u8, dur: Option<u32>| {
+        // A note as it is drawn (its key comes later), if it isn't over yet.
+        let mut segment = |tick: u64, ch: u8, dur: Option<u32>| {
             let end_us = match dur {
                 Some(d) => tempo.tick_to_time_with_cache(tick + d as u64, &mut at_end),
                 None => tempo.duration_us(),
             };
-            if end_us + NOTE_HOLD_MICROS > now_us {
-                let note = NoteSegment { source: track as u32,
-                    start_us: tempo.tick_to_time_with_cache(tick, &mut at_start),
-                    end_us,
-                    track: song.midi.track_origin[track] as u16,
-                    channel: ch,
-                    pitch: key,
-                };
-                push_culled(&mut acc.notes, &mut acc.last, base, note);
-            }
+            (end_us + NOTE_HOLD_MICROS > now_us).then(|| NoteSegment { source: track as u32,
+                start_us: tempo.tick_to_time_with_cache(tick, &mut at_start),
+                end_us,
+                track: song.midi.track_origin[track] as u16,
+                channel: ch,
+                pitch: 0,
+            })
         };
         if let Some(resume) = resume {
             for long in resume.long[track].iter().take_while(|n| n.tick < resume.before) {
                 if long.dur().is_some_and(|d| long.tick + (d as u64) < now_tick) { continue; }
-                keep(acc, long.tick, long.ch, long.key, long.dur());
+                if let Some(note) = segment(long.tick, long.ch, long.dur()) {
+                    push_culled(&mut acc.notes, &mut acc.last, base, NoteSegment { pitch: long.key, ..note });
+                }
             }
         }
-        if r.peek_tick(data).map_or(true, |t| t >= end_tick) {
+        if place.next_tick(data).is_none_or(|t| t >= end_tick) {
             return; // nothing new in this track (most of the 60,000 in some files)
         }
-        while let Some((tick, rec)) = r.next_before(data, end_tick) {
-            acc.scanned += 1;
-            let Record::Note { ch, key, dur, .. } = rec else { continue };
-            // Cheap tick check first so fast-forwarding skips finished notes.
-            if dur.is_some_and(|d| tick + (d as u64) < now_tick) {
-                // The plain notes right behind it share its tick and length (most of a dense
-                // black MIDI), so they are finished too: skip them together.
-                if let Some((.., n)) = r.same_tick_run(data, &mut run) { acc.scanned += n; }
-                continue;
+        reader.read_to(data, place, end_tick, |tick, moment| {
+            let Moment::Chords(chords) = moment else { return true };
+            for c in chords {
+                acc.scanned += c.notes() as usize;
+                // Cheap tick check first so fast-forwarding skips finished notes.
+                if c.dur().is_some_and(|d| tick + (d as u64) < now_tick) { continue; }
+                let Some(note) = segment(tick, c.ch(), c.dur()) else { continue };
+                for key in c.keys() { push_culled(&mut acc.notes, &mut acc.last, base, NoteSegment { pitch: key, ..note }); }
             }
-            keep(acc, tick, ch, key, dur);
-        }
+            true
+        });
     };
     // Indexed collection preserves track order.
-    readers.par_iter_mut().enumerate().map(|(i, r)| {
+    readers.par_iter_mut().enumerate().map_init(ChordReader::default, |reader, (i, place)| {
         let mut acc = Decoded::new(Vec::new());
-        decode(i, r, &mut acc);
+        decode(reader, i, place, &mut acc);
         acc
     }).collect()
 }
@@ -1201,7 +1199,7 @@ fn decode_parts(song: &SongData, readers: &mut [TrackReader], now_us: u64, reach
 /// Notes per key (ascending start, covered ones absorbed) and records scanned. Groups of
 /// tracks are bucketed by key in parallel, then each key is joined in group order, so a
 /// key sees tracks in order.
-fn decode_keys(song: &SongData, readers: &mut [TrackReader], now_us: u64, reach: u64, enabled: Option<&[bool]>, resume: Option<&seek::Resume>) -> (Vec<Vec<NoteSegment>>, usize) {
+fn decode_keys(song: &SongData, readers: &mut [Place], now_us: u64, reach: u64, enabled: Option<&[bool]>, resume: Option<&seek::Resume>) -> (Vec<Vec<NoteSegment>>, usize) {
     let parts = decode_parts(song, readers, now_us, reach, enabled, resume);
     let scanned = parts.iter().map(|p| p.scanned).sum();
     let group = parts.len().div_ceil(64).max(1);
@@ -1231,7 +1229,7 @@ fn decode_keys(song: &SongData, readers: &mut [TrackReader], now_us: u64, reach:
 }
 
 /// Every enabled track's notes in `[now_us, reach)`, sorted by start.
-fn decode_tracks_from(song: &SongData, readers: &mut [TrackReader], now_us: u64, reach: u64, enabled: Option<&[bool]>, resume: Option<&seek::Resume>) -> Decoded {
+fn decode_tracks_from(song: &SongData, readers: &mut [Place], now_us: u64, reach: u64, enabled: Option<&[bool]>, resume: Option<&seek::Resume>) -> Decoded {
     let parts = decode_parts(song, readers, now_us, reach, enabled, resume);
     let mut out = Decoded::new(Vec::new());
     out.scanned = parts.iter().map(|p| p.scanned).sum();
@@ -1426,7 +1424,7 @@ impl Drop for DecodeWorker {
 
 impl DecodeWorker {
     /// `flatten`: hide covered notes, after rounding them to rows (see `RowGrid::snap`).
-    fn new(song: Arc<SongData>, mut readers: Vec<TrackReader>, through: u64, generation: u64, mut flatten: Option<(Vec<FlattenKey>, Option<RowGrid>)>, prepared: Vec<NoteSegment>, enabled: Vec<bool>) -> Self {
+    fn new(song: Arc<SongData>, mut readers: Vec<Place>, through: u64, generation: u64, mut flatten: Option<(Vec<FlattenKey>, Option<RowGrid>)>, prepared: Vec<NoteSegment>, enabled: Vec<bool>) -> Self {
         let now = Arc::new(AtomicU64::new(0));
         let target = Arc::new(AtomicU64::new(through));
         let stop = Arc::new(AtomicBool::new(false));
@@ -1698,7 +1696,7 @@ impl VisibleNotes {
         self.last_batch = 0;
         if self.worker.is_none() {
             let resume = song.seek.get().and_then(|index| index.resume(song.tempo.time_to_tick(now_us)));
-            let mut readers = resume.as_ref().map_or_else(|| vec![TrackReader::default(); song.midi.tracks.len()], |r| r.readers.to_vec());
+            let mut readers = resume.as_ref().map_or_else(|| vec![Place::default(); song.midi.tracks.len()], |r| r.readers.to_vec());
             let enabled = self.tracks.as_deref().map_or_else(|| render_tracks(song), <[bool]>::to_vec);
             let mut flatten = self.collapse_overlaps.then(|| (0..crate::KEYS).map(|_| FlattenKey::default()).collect::<Vec<_>>());
             let snap = self.snap.filter(|_| flatten.is_some());
@@ -3026,7 +3024,7 @@ mod tests {
         let tempo = Arc::new(song::TempoMap::from_midi(&midi));
         let song = VisualSong::new(Arc::new(SongData { path: String::new(), midi, tempo, load_time: Duration::ZERO, seek: Default::default() }));
         assert_eq!((song.pitch_min, song.pitch_max), (21, 255));
-        let mut readers = vec![TrackReader::default(); song.data.midi.tracks.len()];
+        let mut readers = vec![Place::default(); song.data.midi.tracks.len()];
         let (by_key, _) = decode_keys(&song.data, &mut readers, 0, 100_000_000, None, None);
         for &k in &keys { assert_eq!(by_key[k as usize].len(), 1, "key {k}"); assert!(by_key[k as usize].iter().all(|n| n.pitch == k)); }
         assert_eq!(by_key.iter().map(|v| v.len()).sum::<usize>(), keys.len());
@@ -3364,7 +3362,7 @@ mod tests {
         let data = SongData { path: String::new(), midi, tempo, load_time: Duration::ZERO, seek: Default::default() };
         let enabled = render_tracks(&data);
         assert_eq!(enabled, [false, true, true]);
-        let readers = vec![TrackReader::default(); data.midi.tracks.len()];
+        let readers = vec![Place::default(); data.midi.tracks.len()];
         let exact = decode_notes(&data, &mut readers.clone(), 0, 20_000_000);
         let culled = decode_tracks(&data, &mut readers.clone(), 0, 20_000_000, Some(&enabled));
         assert_eq!(exact.notes, culled.notes);
@@ -3548,7 +3546,7 @@ mod tests {
     #[test]
     fn flatten_pipeline_matches_the_exact_painter_frame_after_frame() {
         let song = overlapping_song(3, 250, 5);
-        let mut readers = vec![TrackReader::default(); song.data.midi.tracks.len()];
+        let mut readers = vec![Place::default(); song.data.midi.tracks.len()];
         let mut exact = decode_notes(&song.data, &mut readers, 0, 30_000_000).notes;
         exact.sort_by_key(|n| (n.start_us, n.source));
         let mut visible = VisibleNotes::default();
@@ -3595,7 +3593,7 @@ mod tests {
     #[test]
     fn no_overlap_flatten_matches_exact_notes_and_pixels() {
         let song = test_song();
-        let mut readers = vec![TrackReader::default(); song.data.midi.tracks.len()];
+        let mut readers = vec![Place::default(); song.data.midi.tracks.len()];
         let enabled = render_tracks(&song.data);
         let exact = decode_tracks(&song.data, &mut readers, 0, 20_000_000, Some(&enabled)).notes;
         let fields = |notes: &[NoteSegment]| notes.iter().map(|n| (n.start_us, n.end_us, n.track, n.channel, n.pitch)).collect::<Vec<_>>();
@@ -3607,7 +3605,7 @@ mod tests {
     #[test]
     fn equal_start_batches_preserve_track_order() {
         let song = test_song();
-        let mut readers = vec![TrackReader::default(); song.data.midi.tracks.len()];
+        let mut readers = vec![Place::default(); song.data.midi.tracks.len()];
         let decoded = decode_notes(&song.data, &mut readers, 0, 1_000_000);
         // Identical spans on all three tracks: highest track must win.
         assert_eq!(decoded.notes.len(), 1);
@@ -3671,7 +3669,7 @@ mod tests {
         let mut visible = indexed(notes, false);
         let mut instances = Arc::new(gpu::InstanceRing::default());
         build_note_instances(&song, &mut visible, 260_000, 760_000, 0.5, 100, true, crate::Perspective::OFF, &mut instances);
-        let mut readers = vec![TrackReader::default(); song.data.midi.tracks.len()];
+        let mut readers = vec![Place::default(); song.data.midi.tracks.len()];
         decode_notes(&song.data, &mut readers, 0, 20_000_000);
         visible.worker = Some(DecodeWorker::new(song.data.clone(), readers, 20_000_000, visible.generation, None, Vec::new(), render_tracks(&song.data)));
         visible.through = 20_000_000;

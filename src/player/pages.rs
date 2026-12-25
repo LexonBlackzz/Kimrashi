@@ -16,10 +16,12 @@ pub(super) const NOTES_FIRST: usize = 4_096;
 pub(super) const NOTES_MOST: usize = 16_384;
 /// Pages the reader thread may be ahead.
 pub(super) const PAGES_AHEAD: usize = 8;
+/// Tracks that are read each with a reader of its own.
+const READERS_MOST: usize = 4_096;
 /// Pages between two looks at every track (see `Maker::soon`).
 const SOON_PAGES: u64 = 64;
 
-/// A run of 1 to 16 notes of a track that share all but their key, or one other record.
+/// 1 to 16 keys of a track that are struck alike, each as often as `copies` says, or one other record.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Entry {
     /// After `Page::first`.
@@ -35,6 +37,8 @@ pub(super) struct Entry {
     pub vel: u8,
     /// Other records: the second data byte.
     pub n: u8,
+    /// Notes: how many each key is.
+    pub copies: u8,
 }
 
 #[derive(Default)]
@@ -58,7 +62,10 @@ impl Page {
 /// Makes a song's pages one after another.
 #[derive(Default)]
 pub(super) struct Maker {
-    readers: Vec<TrackReader>,
+    places: Vec<Place>,
+    /// Track `i` is read with number `i & (len - 1)`: the tracks being played are few or next to each
+    /// other, so mostly each has its own, which goes on where it was.
+    readers: Vec<ChordReader>,
     /// The tick of each track's next record, u64::MAX if it has none.
     next: Vec<u64>,
     /// The tracks whose next record is before `soon_end`, in order. A song can have tens of
@@ -70,7 +77,7 @@ pub(super) struct Maker {
     want: usize,
     most: usize,
     /// The tracks read for the page, and where each one's reader stood before it.
-    starts: Vec<(u32, TrackReader)>,
+    starts: Vec<(u32, Place)>,
     /// Scratch for putting the entries in order.
     counts: Vec<u32>,
     sorted: Vec<Entry>,
@@ -78,9 +85,10 @@ pub(super) struct Maker {
 
 impl Maker {
     /// `want` notes in the first page, twice as many in each one after it up to `most`.
-    pub(super) fn new(song: &SongData, readers: Vec<TrackReader>, want: usize, most: usize) -> Self {
-        let next = readers.iter().enumerate().map(|(i, r)| r.peek_tick(song.midi.track(i)).unwrap_or(u64::MAX)).collect();
-        Self { readers, next, soon: Vec::new(), soon_end: 0, span: 256, want, most, starts: Vec::new(), counts: Vec::new(), sorted: Vec::new() }
+    pub(super) fn new(song: &SongData, places: Vec<Place>, want: usize, most: usize) -> Self {
+        let next = places.iter().enumerate().map(|(i, r)| r.next_tick(song.midi.track(i)).unwrap_or(u64::MAX)).collect();
+        let readers = vec![ChordReader::default(); places.len().next_power_of_two().min(READERS_MOST)];
+        Self { places, readers, next, soon: Vec::new(), soon_end: 0, span: 256, want, most, starts: Vec::new(), counts: Vec::new(), sorted: Vec::new() }
     }
 
     /// Put the next page in `page`, whose buffers are reused. False at the end of the song.
@@ -109,7 +117,7 @@ impl Maker {
             }
         };
         for &(i, _) in &self.starts {
-            self.next[i as usize] = self.readers[i as usize].peek_tick(song.midi.track(i as usize)).unwrap_or(u64::MAX);
+            self.next[i as usize] = self.places[i as usize].next_tick(song.midi.track(i as usize)).unwrap_or(u64::MAX);
         }
         if self.starts.len() > 1 {
             self.sort(page);
@@ -123,7 +131,8 @@ impl Maker {
 
     /// Read `span` ticks into `page`, track by track, and return how many records that is. If
     /// it is too many everything stays as it was (None), unless it is a single tick: then the
-    /// page ends inside it, and the next one goes on from there.
+    /// page ends inside it, and the next one goes on from there. (But what a track strikes at once
+    /// stays together, however much that is.)
     fn read(&mut self, song: &SongData, page: &mut Page) -> Option<usize> {
         page.entries.clear();
         page.keys.clear();
@@ -140,22 +149,47 @@ impl Maker {
             if self.next[i] >= end {
                 continue;
             }
-            let r = &mut self.readers[i];
-            self.starts.push((i as u32, *r));
-            let (first, entries, sysex) = (page.first, &mut page.entries, &mut page.sysex);
-            r.read_to(song.midi.track(i), end, &mut page.keys, &mut at, |tick, rec| {
+            let place = &mut self.places[i];
+            self.starts.push((i as u32, *place));
+            let own = i & (self.readers.len() - 1);
+            let reader = &mut self.readers[own];
+            let (first, entries, keys, sysex) = (page.first, &mut page.entries, &mut page.keys, &mut page.sysex);
+            reader.read_to(song.midi.track(i), place, end, |tick, moment| {
                 let entry = Entry { tick: (tick - first) as u32, track: i as u32, ..Default::default() };
-                let (entry, n) = match rec {
-                    Bulk::Notes { ch, vel, dur, at, n } => (Entry { at: at as u32, dur, status: 0x90 | ch, vel, n: n as u8, ..entry }, n),
-                    Bulk::Other(Record::Sysex { status, at, len }) => {
+                match moment {
+                    Moment::Chords(chords) => for c in chords {
+                        // Its keys once, and for up to `RUNS_MOST` copies an entry for every 16 of them.
+                        if keys.len() < at + 128 + 16 {
+                            keys.resize(2 * at + 256, 0);
+                        }
+                        let n = c.write_keys((&mut keys[at..][..128]).try_into().unwrap());
+                        // (Every field at once: an entry put together elsewhere and copied is slower.)
+                        let (from, tick) = (at, (tick - first) as u32);
+                        let entry = |at: usize, n: usize, copies: u8| Entry { tick, track: i as u32, at: at as u32, dur: c.len, status: 0x90 | c.ch(), vel: c.vel, n: n as u8, copies };
+                        at += n;
+                        records += n * c.copies as usize;
+                        if n <= 16 && c.copies == 1 {
+                            entries.push(entry(from, n, 1)); // (most are like this)
+                            continue;
+                        }
+                        let mut left = c.copies;
+                        while left > 0 {
+                            let copies = left.min(RUNS_MOST as u32) as u8;
+                            left -= copies as u32;
+                            entries.extend((0..n).step_by(16).map(|k| entry(from + k, (n - k).min(16), copies)));
+                        }
+                    },
+                    Moment::Other(Record::Sysex { status, at, len }) => {
                         sysex.push(SysexRef { status, at, len });
-                        (Entry { status, at: sysex.len() as u32 - 1, ..entry }, 1)
+                        entries.push(Entry { status, at: sysex.len() as u32 - 1, ..entry });
+                        records += 1;
                     }
-                    Bulk::Other(Record::Other { status, d1, d2 }) => (Entry { status, vel: d1, n: d2, ..entry }, 1),
-                    Bulk::Other(Record::Note { .. }) => unreachable!("notes come as `Notes`"),
-                };
-                entries.push(entry);
-                records += n;
+                    Moment::Other(Record::Other { status, d1, d2 }) => {
+                        entries.push(Entry { status, vel: d1, n: d2, ..entry });
+                        records += 1;
+                    }
+                    Moment::Other(Record::Note { .. }) => unreachable!("notes come as chords"),
+                }
                 records <= limit
             });
             if records > limit {
@@ -163,12 +197,12 @@ impl Maker {
                     break;
                 }
                 for &(i, start) in &self.starts {
-                    self.readers[i as usize] = start;
+                    self.places[i as usize] = start;
                 }
                 return None;
             }
         }
-        page.keys.truncate(at + 16); // see `keys16`
+        page.keys.resize(at + 16, 0); // see `keys16`
         Some(records)
     }
 
@@ -226,10 +260,10 @@ impl Drop for Reader {
 }
 
 impl Pages {
-    /// Pages from where `readers` stand, made on this thread. They are small: it is
+    /// Pages from where `places` stand, made on this thread. They are small: it is
     /// kept waiting for them.
-    pub(super) fn here(song: &SongData, readers: Vec<TrackReader>) -> Self {
-        Self { page: Page::default(), at: 0, from: From::Here(Maker::new(song, readers, NOTES_FIRST, NOTES_FIRST)) }
+    pub(super) fn here(song: &SongData, places: Vec<Place>) -> Self {
+        Self { page: Page::default(), at: 0, from: From::Here(Maker::new(song, places, NOTES_FIRST, NOTES_FIRST)) }
     }
 
     /// Let a thread of its own make them from now on. (Nothing happens if one does.)
@@ -296,7 +330,7 @@ mod tests {
 
     /// All pages of a song.
     fn pages(song: &SongData, want: usize, most: usize) -> Vec<Page> {
-        let mut maker = Maker::new(song, vec![TrackReader::default(); song.midi.tracks.len()], want, most);
+        let mut maker = Maker::new(song, vec![Place::default(); song.midi.tracks.len()], want, most);
         let mut pages = vec![];
         loop {
             let mut page = Page::default();
@@ -309,7 +343,7 @@ mod tests {
 
     /// Notes and other records of a page.
     fn records(page: &Page) -> usize {
-        page.entries.iter().map(|e| if e.status & 0xF0 == 0x90 { e.n as usize } else { 1 }).sum()
+        page.entries.iter().map(|e| if e.status & 0xF0 == 0x90 { e.n as usize * e.copies as usize } else { 1 }).sum()
     }
 
     /// The last tick of a page.
@@ -323,9 +357,11 @@ mod tests {
         for e in &page.entries {
             let tick = page.first + e.tick as u64;
             match e.status {
-                0x90..=0x9F => out.extend(page.keys[e.at as usize..][..e.n as usize].iter().map(|&key| {
-                    (tick, e.track, Record::Note { ch: e.status & 15, key, vel: e.vel, dur: e.dur.checked_sub(1) })
-                })),
+                0x90..=0x9F => for _ in 0..e.copies {
+                    out.extend(page.keys[e.at as usize..][..e.n as usize].iter().map(|&key| {
+                        (tick, e.track, Record::Note { ch: e.status & 15, key, vel: e.vel, dur: e.dur.checked_sub(1) })
+                    }));
+                },
                 0xF0.. => {
                     let x = page.sysex[e.at as usize];
                     out.push((tick, e.track, Record::Sysex { status: x.status, at: x.at, len: x.len }));
@@ -342,29 +378,37 @@ mod tests {
         for (name, song) in [("dense", dense_song("pages", 5)), ("chords", chord_song()), ("runs", runs_song()), ("long", long)] {
             let mut want_list = vec![];
             for i in 0..song.midi.tracks.len() {
-                let mut r = TrackReader::default();
-                while let Some((tick, rec)) = r.next(song.midi.track(i)) {
-                    want_list.push((tick, i as u32, rec));
-                }
+                want_list.extend(song.midi.track(i).records().map(|(tick, rec)| (tick, i as u32, rec)));
             }
             want_list.sort_by_key(|x| x.0); // stable: tracks in order, and each one's records too
+            // (what a track strikes at once is never split)
+            let most_at_once = want_list.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).map(|c| c.len()).max().unwrap();
             for (want, most) in [(1, 1), (7, 100), (4_096, 65_536)] {
                 let pages = pages(&song, want, most);
                 let got: Vec<_> = pages.iter().flat_map(taken_apart).collect();
-                assert!(got == want_list, "{name}, {want}..{most}");
+                // (the copies of keys struck more than once come key by key, or all keys again and again)
+                let in_order = |list: &[(u64, u32, Record)]| {
+                    let mut list = list.to_vec();
+                    let note = |x: &(u64, u32, Record)| matches!(x.2, Record::Note { .. }).then_some((x.0, x.1));
+                    for c in list.chunk_by_mut(|a, b| note(a).is_some() && note(a) == note(b)) {
+                        c.sort_by_key(|x| if let Record::Note { ch, key, vel, dur } = x.2 { (ch, key, vel, dur) } else { unreachable!() });
+                    }
+                    list
+                };
+                assert!(in_order(&got) == in_order(&want_list), "{name}, {want}..{most}");
                 for page in &pages {
                     assert!(page.entries.iter().all(|e| (e.tick as u64) < SPAN_MOST));
-                    assert!(records(page) <= 2 * most.max(16), "{} records in a page", records(page));
+                    assert!(records(page) <= 2 * most.max(16) + most_at_once, "{} records in a page", records(page));
                 }
             }
         }
     }
 
     #[test]
-    fn a_chord_bigger_than_a_page_takes_several() {
+    fn a_tick_bigger_than_a_page_takes_several() {
         let pages = pages(&chord_song(), 1_000, 1_000);
         let carried_on = pages.windows(2).filter(|w| last(&w[0]) == w[1].first).count();
-        assert!(carried_on >= 100, "{carried_on}");
+        assert!(carried_on >= 50, "{carried_on}");
         // A page is only as full as it can be when there is no way to make it shorter.
         assert!(pages.iter().all(|p| records(p) <= 1_984 || last(p) == p.first));
     }
@@ -409,13 +453,10 @@ mod tests {
             let n = song.midi.tracks.len();
             let mut want = vec![];
             for i in 0..n {
-                let mut r = TrackReader::default();
-                while let Some((tick, rec)) = r.next(song.midi.track(i)) {
-                    want.push((tick, i as u32, rec));
-                }
+                want.extend(song.midi.track(i).records().map(|(tick, rec)| (tick, i as u32, rec)));
             }
             want.sort_by_key(|x| x.0);
-            let mut maker = Maker::new(&song, vec![TrackReader::default(); n], 16, 16);
+            let mut maker = Maker::new(&song, vec![Place::default(); n], 16, 16);
             let (mut got, mut looked, mut pages, mut page) = (vec![], 0, 0, Page::default());
             while maker.fill(&song, &mut page) {
                 got.extend(taken_apart(&page));

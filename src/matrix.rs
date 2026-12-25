@@ -2,7 +2,7 @@
 //! straight from the packed tracks (the on-screen notes carry no velocity, and merge notes that
 //! sound together on one key). See docs/superpowers/specs/2026-11-22-velocity-matrix-design.md.
 
-use crate::parser::{Record, TrackReader};
+use crate::parser::{ChordReader, Moment, Place};
 use crate::song::SongData;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -21,7 +21,7 @@ pub struct Cell {
 pub struct Matrix {
     /// The song read. Weak, but it pins the address, so a later song can't be mistaken for it.
     song: Weak<SongData>,
-    readers: Vec<TrackReader>,
+    readers: Vec<Place>,
     /// Records are read through this tick (None: nothing read yet).
     done: Option<u64>,
     /// Sounding notes by end tick: end << 14 | cell index.
@@ -72,13 +72,20 @@ impl Matrix {
                 }
             }
         }
+        let mut reader = ChordReader::default();
         for track in 0..tracks {
             let data = song.midi.track(track);
-            let mut r = self.readers[track];
-            while let Some((at, rec)) = r.next_before(data, tick.saturating_add(1)) {
-                if let Record::Note { ch, key, vel, dur } = rec { self.start(song, track, tick, at, ch, key, vel, dur); }
-            }
-            self.readers[track] = r;
+            let mut place = self.readers[track];
+            reader.read_to(data, &mut place, tick.saturating_add(1), |at, moment| {
+                let Moment::Chords(chords) = moment else { return true };
+                for c in chords.iter().filter(|c| c.dur().is_none_or(|d| at + d as u64 > tick)) {
+                    for _ in 0..c.copies {
+                        for key in c.keys() { self.start(song, track, tick, at, c.ch(), key, c.vel, c.dur()); }
+                    }
+                }
+                true
+            });
+            self.readers[track] = place;
         }
         while let Some(&Reverse(note)) = self.ending.peek() {
             let (end, i) = (note >> 14, note as usize & 0x3FFF);
@@ -103,7 +110,7 @@ impl Matrix {
     }
 
     fn reset(&mut self, tracks: usize) {
-        self.readers = vec![TrackReader::default(); tracks];
+        self.readers = vec![Place::default(); tracks];
         self.done = None;
         self.ending.clear();
         self.cells.fill(Cell::default());

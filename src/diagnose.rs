@@ -1,6 +1,6 @@
 //! "Diagnose MIDI": the numbers that say how hard a song is to load and play.
 
-use crate::parser::Record;
+use crate::parser::{ChordReader, Moment, Place};
 use crate::song::SongData;
 
 pub struct Report {
@@ -38,15 +38,18 @@ pub fn run(song: &SongData) -> Report {
 
     for i in 0..midi.tracks.len() {
         let (t, copies) = (midi.track(i), midi.track_copies[i]);
-        let (mut r, mut on_idx, mut off_idx) = (crate::parser::TrackReader::default(), Default::default(), Default::default());
-        while let Some((tick, rec)) = r.next(t) {
-            if let Record::Note { dur, .. } = rec {
-                starts[at(tempo.tick_to_time_with_cache(tick, &mut on_idx))] += copies;
-                if let Some(d) = dur {
-                    ends[at(tempo.tick_to_time_with_cache(tick.saturating_add(d as u64), &mut off_idx))] += copies;
+        let (mut on_idx, mut off_idx) = (Default::default(), Default::default());
+        ChordReader::default().read_to(t, &mut Place::default(), u64::MAX, |tick, moment| {
+            let Moment::Chords(chords) = moment else { return true };
+            let start = at(tempo.tick_to_time_with_cache(tick, &mut on_idx));
+            for c in chords {
+                starts[start] += c.notes() * copies;
+                if let Some(d) = c.dur() {
+                    ends[at(tempo.tick_to_time_with_cache(tick.saturating_add(d as u64), &mut off_idx))] += c.notes() * copies;
                 }
             }
-        }
+            true
+        });
     }
 
     let (mut window, mut max_nps) = (0u64, 0u64);

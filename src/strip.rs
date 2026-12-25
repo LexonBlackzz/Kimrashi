@@ -15,7 +15,7 @@ use std::time::Duration;
 use eframe::egui::Color32;
 use rayon::prelude::*;
 
-use crate::{gpu, parser::TrackReader, NoteSegment, RowGrid, VisualSong, KEYS};
+use crate::{gpu, parser::Place, NoteSegment, RowGrid, VisualSong, KEYS};
 
 /// How far ahead rows are painted, if the ring has room (song µs).
 const AHEAD_US: f64 = 10e6;
@@ -286,7 +286,7 @@ fn paint(song: &VisualSong, grid: RowGrid, start: u64, view: u64, ahead: u64, sh
     let tempo = &data.tempo;
     let us = |row: u64| (row as f64 * grid.px) as u64;
     let mut resume = data.seek.get().and_then(|index| index.resume(tempo.time_to_tick(us(start))));
-    let mut readers = resume.as_ref().map_or_else(|| vec![TrackReader::default(); data.midi.tracks.len()], |r| r.readers.to_vec());
+    let mut readers = resume.as_ref().map_or_else(|| vec![Place::default(); data.midi.tracks.len()], |r| r.readers.to_vec());
     let enabled = crate::render_tracks(data);
     let mut keys: Vec<KeyPainter> = (0..KEYS).map(|_| KeyPainter::default()).collect();
     let step = STEP_US.min(MAX_STEP_ROWS * grid.px).max(grid.px).ceil() as u64;

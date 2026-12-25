@@ -1,12 +1,12 @@
 //! A seek index for big files. Finding the notes at a position means reading every record
 //! before it (a second or more in a black MIDI with billions of notes). The index keeps a
-//! reader per track every `step` ticks, plus the notes that last longer than `step`, so a
+//! place per track every `step` ticks, plus the notes that last longer than `step`, so a
 //! seek starts at the last snapshot at least `step` before the target: every shorter note
 //! that began earlier has finished by then, and the long ones are listed here.
 
 use rayon::prelude::*;
 
-use crate::parser::{Record, TrackReader};
+use crate::parser::{Chord, ChordReader, Moment, Place, Record};
 use crate::song::SongData;
 
 /// Files with fewer notes seek fast enough without it.
@@ -40,7 +40,7 @@ pub struct SeekIndex {
     step: u64,
     /// `snapshots[k - 1]` has each track read up to (not including) the records at or after
     /// tick `k * step`.
-    snapshots: Vec<Vec<TrackReader>>,
+    snapshots: Vec<Vec<Place>>,
     /// Notes that began before each snapshot, counting a repeated track as many times as it
     /// stands for.
     started: Vec<u64>,
@@ -54,7 +54,7 @@ pub struct SeekIndex {
 pub struct Resume<'a> {
     /// Tick of the snapshot: records from here on are read, earlier ones are not.
     pub before: u64,
-    pub readers: &'a [TrackReader],
+    pub readers: &'a [Place],
     pub started: u64,
     /// Per track, the long notes (those that began before `before` matter).
     pub long: &'a [Vec<LongNote>],
@@ -74,7 +74,7 @@ impl SeekIndex {
         let tracks = midi.tracks.len();
         // Snapshots cost one reader per track each; space them out if that would be too much.
         let snapshots = |step: u64| (midi.end_tick / step) as usize;
-        while snapshots(step) * tracks * std::mem::size_of::<TrackReader>() > MAX_SNAPSHOT_BYTES && step < u64::MAX / 2 {
+        while snapshots(step) * tracks * std::mem::size_of::<Place>() > MAX_SNAPSHOT_BYTES && step < u64::MAX / 2 {
             step *= 2;
         }
         let count = snapshots(step);
@@ -84,7 +84,7 @@ impl SeekIndex {
             .num_threads(std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 8)))
             .thread_name(|i| format!("seek-index-{i}"))
             .build().ok()?;
-        let per_track: Vec<(Vec<TrackReader>, Vec<u32>, Vec<LongNote>, Others)> = pool.install(|| {
+        let per_track: Vec<(Vec<Place>, Vec<u32>, Vec<LongNote>, Others)> = pool.install(|| {
             (0..tracks).into_par_iter().map(|i| scan_track(song, i, step, count)).collect()
         });
         if per_track.iter().map(|t| t.2.len()).sum::<usize>() > MAX_LONG { return None; }
@@ -123,7 +123,7 @@ impl SeekIndex {
     pub fn summary(&self) -> String {
         let long: usize = self.long.iter().map(Vec::len).sum();
         let other: usize = self.other.as_ref().map_or(0, |o| o.iter().map(Vec::len).sum());
-        let bytes = self.snapshots.iter().map(|s| s.len()).sum::<usize>() * std::mem::size_of::<TrackReader>()
+        let bytes = self.snapshots.iter().map(|s| s.len()).sum::<usize>() * std::mem::size_of::<Place>()
             + long * std::mem::size_of::<LongNote>() + other * std::mem::size_of::<(u64, Record)>();
         format!("{} snapshots every {} ticks, {long} long notes, {} other records, {:.1} MB",
             self.snapshots.len(), self.step, if self.other.is_some() { other.to_string() } else { "too many".into() }, bytes as f64 / 1e6)
@@ -132,33 +132,37 @@ impl SeekIndex {
 
 /// One track read once: its reader at every snapshot, the notes started before each, its long
 /// notes and its records that are not notes.
-fn scan_track(song: &SongData, track: usize, step: u64, count: usize) -> (Vec<TrackReader>, Vec<u32>, Vec<LongNote>, Others) {
+fn scan_track(song: &SongData, track: usize, step: u64, count: usize) -> (Vec<Place>, Vec<u32>, Vec<LongNote>, Others) {
     let data = song.midi.track(track);
-    let (mut r, mut started, mut run) = (TrackReader::default(), 0u32, [0u8; 16]);
+    let (mut reader, mut place, mut started) = (ChordReader::default(), Place::default(), 0u32);
+    // (those that last longer than `step`, or for good)
+    let long_notes = |tick: u64, c: &Chord, long: &mut Vec<LongNote>| {
+        if c.dur().is_some_and(|d| d as u64 <= step) { return; }
+        for _ in 0..c.copies {
+            long.extend(c.keys().map(|key| LongNote { tick, ch: c.ch(), key, vel: c.vel, len: c.len }));
+        }
+    };
     let (mut readers, mut counts, mut long, mut other) = (Vec::with_capacity(count), Vec::with_capacity(count), Vec::new(), Vec::new());
     for k in 1..=count {
         let limit = (k as u64).saturating_mul(step);
-        while let Some((tick, rec)) = r.next_before(data, limit) {
-            let Record::Note { ch, key, vel, dur } = rec else {
-                if other.len() <= MAX_OTHER { other.push((tick, rec)); }
-                continue;
-            };
-            started += 1;
-            if dur.map_or(true, |d| d as u64 > step) {
-                long.push(LongNote { tick, ch, key, vel, len: dur.map_or(0, |d| d + 1) });
-            } else if let Some((.., n)) = r.same_tick_run(data, &mut run) {
-                started += n as u32; // plain notes behind a short one share its tick and length
+        reader.read_to(data, &mut place, limit, |tick, moment| {
+            match moment {
+                Moment::Chords(chords) => for c in chords {
+                    started += c.notes() as u32;
+                    long_notes(tick, c, &mut long);
+                }
+                Moment::Other(rec) => if other.len() <= MAX_OTHER { other.push((tick, rec)); }
             }
-        }
-        readers.push(r);
+            true
+        });
+        readers.push(place);
         counts.push(started);
     }
     // Past the last snapshot: only long notes still matter (no seek replays later records).
-    while let Some((tick, rec)) = r.next(data) {
-        if let Record::Note { ch, key, vel, dur } = rec {
-            if dur.map_or(true, |d| d as u64 > step) { long.push(LongNote { tick, ch, key, vel, len: dur.map_or(0, |d| d + 1) }); }
-        }
-    }
+    reader.read_to(data, &mut place, u64::MAX, |tick, moment| {
+        if let Moment::Chords(chords) = moment { for c in chords { long_notes(tick, c, &mut long); } }
+        true
+    });
     (readers, counts, long, other)
 }
 
@@ -233,7 +237,7 @@ mod tests {
             // What the screen needs: the notes alive in a window from there.
             let now_us = data.tempo.tick_to_time_with_cache(tick, &mut Default::default());
             for reach in [now_us + 250_000, now_us + 2_000_000] {
-                let mut readers = vec![parser::TrackReader::default(); data.midi.tracks.len()];
+                let mut readers = vec![parser::Place::default(); data.midi.tracks.len()];
                 let exact = crate::decode_tracks(&data, &mut readers, now_us, reach, Some(&enabled));
                 let mut readers = resume.readers.to_vec();
                 let fast = crate::decode_tracks_from(&data, &mut readers, now_us, reach, Some(&enabled), Some(&resume));

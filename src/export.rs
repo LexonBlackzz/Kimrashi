@@ -184,7 +184,7 @@ fn first_note_us(song: &Arc<SongData>) -> u64 {
     let end = song.tempo.duration_us();
     let mut window = 1_000_000u64;
     loop {
-        let mut readers = vec![crate::TrackReader::default(); song.midi.tracks.len()];
+        let mut readers = vec![crate::Place::default(); song.midi.tracks.len()];
         let found = crate::decode_notes(song, &mut readers, 0, window.min(end)).notes.iter().map(|n| n.start_us).min();
         if let Some(t) = found { return t; }
         if window >= end { return 0; }

@@ -3,7 +3,7 @@
 //! culling shortcuts stay correct, and is drawn as one layer with its own speed.
 
 use std::sync::Arc;
-use crate::{build_note_instances, gpu, parser::{Record, TrackReader}, render_tracks_in, song::SongData, VisibleNotes, VisualSong};
+use crate::{build_note_instances, gpu, parser::Record, render_tracks_in, song::SongData, VisibleNotes, VisualSong};
 
 /// Speed steps: tracks on the same step move together and are culled together.
 pub const STEPS: usize = 64;
@@ -17,8 +17,7 @@ pub fn track_steps(song: &SongData) -> (Vec<u8>, usize) {
     let midi = &song.midi;
     // A note track stops at its first note, and a track without notes is short.
     let has_notes: Vec<bool> = (0..midi.tracks.len()).map(|i| {
-        let mut reader = TrackReader::default();
-        std::iter::from_fn(|| reader.next(midi.track(i))).any(|(_, r)| matches!(r, Record::Note { .. }))
+        midi.track(i).records().any(|(_, r)| matches!(r, Record::Note { .. }))
     }).collect();
     let mut distinct: Vec<u32> = midi.track_origin.iter().zip(&has_notes).filter(|(_, &n)| n).map(|(&o, _)| o).collect();
     distinct.sort_unstable();

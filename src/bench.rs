@@ -119,7 +119,7 @@ pub fn run_from_args() -> bool {
 /// Per second of the range: note-ons, key range, note lengths, channels in use,
 /// and the non-note events by kind.
 fn analyze(a: &Args) -> Result<(), String> {
-    use crate::parser::{Record, TrackReader};
+    use crate::parser::Record;
     let song = SongData::load(&a.file, 127, &crate::parser::Progress::default()).map_err(|e| e.to_string())?;
     let tempo = &song.tempo;
     let end_us = a.to_us.unwrap_or(tempo.duration_us());
@@ -130,9 +130,8 @@ fn analyze(a: &Args) -> Result<(), String> {
     let mut per = vec![Sec { keys: vec![0; crate::KEYS], ..Default::default() }; secs];
     for i in 0..song.midi.tracks.len() {
         let t = song.midi.track(i);
-        let mut r = TrackReader::default();
         let (mut cache, mut at_end) = (Default::default(), Default::default());
-        while let Some((tick, rec)) = r.next(t) {
+        for (tick, rec) in t.records() {
             if tick >= t1 { break; }
             if tick < t0 { continue; }
             let us = tempo.tick_to_time_with_cache(tick, &mut cache);

@@ -322,8 +322,7 @@ pub fn run(scale: Scale, mut step: impl FnMut(usize, &str)) -> Report {
     step(3, REFERENCE[3].0);
     let body = track_body(7, scale.parse_notes);
     rates.push(rate(scale.reps, || {
-        let mut raw = body.clone();
-        crate::parser::bench_pack(&mut raw) as f64
+        crate::parser::bench_pack(body.clone()) as f64
     }));
     drop(body);
 

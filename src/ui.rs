@@ -1581,21 +1581,17 @@ pub(crate) fn load_info(song: &SongData) -> (String, String) {
         None => bytes(m.file_bytes as f64),
     };
     let parse_label = if m.source.is_some() { "Decompress, parse & pack" } else { "Parse & pack" };
-    let st = &m.pack_stats;
-    let pct = |n: u64| 100.0 * n as f64 / st.notes.max(1) as f64;
     let details = format!(
         "Tracks: {}{}\nFile: {file}\n\nTotal load: {}\n  {parse_label}: {} ({} notes/s, {}/s)\n  \
          Open, index & tempo map: {}\n\nPacked: {} ({:.2} B/note, {:.2}:1 vs file)\n  \
          repeats stored once: {} before, {:.1}x smaller ({} distinct chunks)\n\n\
-         Note encoding (a note is 2 bytes unless it needs extras):\n  \
-         2-byte notes: {:.1}%\n  new velocity: {:.1}% (+1 byte)\n  \
-         new duration: {:.1}% (+{:.2} bytes avg)\n  long delta: {:.1}% (+1 byte or more)\n  \
-         status byte: {:.1}% (+1 byte)\n  other events: {}",
+         Stored as chords (notes of a track struck at once, alike but for their keys):\n  \
+         {} chords at {} moments, {:.2} bytes each before repeats",
         m.source_tracks,
         if m.tracks.len() == m.source_tracks {
             String::new()
         } else {
-            format!(" (packed as {}: big ones are split by channel)", m.tracks.len())
+            format!(" (packed as {}: some only repeat the one before)", m.tracks.len())
         },
         secs(total),
         secs(parse),
@@ -1608,13 +1604,9 @@ pub(crate) fn load_info(song: &SongData) -> (String, String) {
         bytes(m.logical_bytes as f64),
         m.logical_bytes as f64 / packed.max(1.0),
         si(m.chunks.len() as f64),
-        pct(st.two_byte),
-        pct(st.new_velocity),
-        pct(st.new_duration),
-        st.duration_bytes as f64 / st.new_duration.max(1) as f64,
-        pct(st.long_delta),
-        pct(st.status_byte),
-        bytes(st.other_bytes as f64),
+        si(m.chords as f64),
+        si(m.moments as f64),
+        m.logical_bytes as f64 / m.chords.max(1) as f64,
     );
     (summary, details)
 }

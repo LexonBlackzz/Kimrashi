@@ -321,7 +321,7 @@ pub fn run_from_args() -> bool {
     let row_mode = if args.iter().any(|a| a == "--pfa-exact") { 2 } else { 1 };
     visible.row_mode = row_mode;
     renderer.row_mode = row_mode;
-    let mut reference_readers = vec![crate::TrackReader::default(); visual.data.midi.tracks.len()];
+    let mut reference_readers = vec![crate::Place::default(); visual.data.midi.tracks.len()];
     let mut reference_window = Vec::new();
     let mut instances = Arc::new(gpu::InstanceRing::default());
     let mut keys = [gpu::KeyPosition::zeroed(); 256];
