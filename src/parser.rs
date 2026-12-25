@@ -634,7 +634,7 @@ impl MidiFile {
         // (track, how many identical tracks follow it)
         let mut repeats: Vec<(usize, u64)> = Vec::new();
         let dedup = Dedup::new();
-        let budget = ByteBudget::new();
+        let budget = ByteBudget::new(LOADING_MAX);
         // (track, its bytes, whether the reading thread already found it is no copy)
         let (tx, rx) = crossbeam_channel::bounded::<(usize, Vec<u8>, bool)>(rayon::current_num_threads() * 2);
         // Track buffers handed back for reuse: allocating each anew page-faulted every byte in.
@@ -999,22 +999,21 @@ struct WalkState {
 /// Caps raw track bytes held in memory at once while loading (a single larger track
 /// is still let through on its own).
 struct ByteBudget {
+    limit: u64,
     /// Bytes in use, and whether the consumer has stopped (then nobody waits).
     used: std::sync::Mutex<(u64, bool)>,
     freed: std::sync::Condvar,
 }
 
 impl ByteBudget {
-    const LIMIT: u64 = 256 << 20;
-
-    fn new() -> Self {
-        Self { used: Default::default(), freed: Default::default() }
+    fn new(limit: u64) -> Self {
+        Self { limit, used: Default::default(), freed: Default::default() }
     }
 
     /// Wait until `n` more bytes fit; false if the budget was closed meanwhile.
     fn acquire(&self, n: u64) -> bool {
         let mut used = self.used.lock().unwrap();
-        while !used.1 && used.0 > 0 && used.0 + n > Self::LIMIT {
+        while !used.1 && used.0 > 0 && used.0 + n > self.limit {
             used = self.freed.wait(used).unwrap();
         }
         used.0 += n;
@@ -1255,6 +1254,9 @@ const SPLIT_BATCH: usize = 16384;
 /// stream, instead of reading it into memory whole and handing it to the pool. (Packing there
 /// stalls the decompressor feeding every other track, so only giant tracks do.)
 const POOLED_MAX: usize = 256 << 20;
+
+/// Most raw bytes held at once while tracks wait to be packed (see `ByteBudget`).
+const LOADING_MAX: u64 = 256 << 20;
 
 /// Track buffers up to this size are kept for the next track read (see `parse_stream_with`).
 const REUSED_MAX: usize = 16 << 20;

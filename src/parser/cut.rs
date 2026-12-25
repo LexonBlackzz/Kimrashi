@@ -12,7 +12,13 @@
 //! `pack_track`, the first of each piece with everything spelled out.
 
 use super::*;
+use crossbeam_channel::{Receiver, Sender};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex};
+
+/// Events in a piece: about 4 MB.
+pub(super) const PIECE_EVENTS: u32 = 1 << 20;
 
 const SLOTS: usize = 16 * 256;
 
@@ -266,6 +272,361 @@ impl<'a> Joiner<'a> {
     }
 }
 
+// ------------------------------------------------------------------
+// The threads
+// ------------------------------------------------------------------
+
+/// Where a piece's bytes are.
+enum Bytes {
+    /// In the crew's file.
+    OnDisk { at: u64, len: usize },
+    /// In these blocks, from `start` in the first one on.
+    Held { blocks: Vec<Arc<Block>>, start: usize, len: usize },
+}
+
+/// What a giant track is read from to find its cuts. A piece's bytes are needed once more, by
+/// the thread that packs it.
+pub(super) trait Reread: Read {
+    /// Where the next `len` bytes are, going on from the last call.
+    fn piece(&mut self, len: usize) -> Bytes;
+}
+
+/// A track of a file: its pieces are read from there again (only that counts as progress).
+pub(super) struct OnDisk<'a> {
+    file: FileAt<'a>,
+    next: u64,
+}
+
+impl<'a> OnDisk<'a> {
+    pub(super) fn new(file: &'a File, offset: u64, unseen: &'a Progress) -> Self {
+        OnDisk { file: FileAt { file, offset, progress: unseen }, next: offset }
+    }
+}
+
+impl Read for OnDisk<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+impl Reread for OnDisk<'_> {
+    fn piece(&mut self, len: usize) -> Bytes {
+        let at = self.next;
+        self.next += len as u64;
+        Bytes::OnDisk { at, len }
+    }
+}
+
+/// Part of a track, handed back to be filled again once nobody needs it.
+pub(super) struct Block {
+    bytes: Vec<u8>,
+    free: Sender<Vec<u8>>,
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        let _ = self.free.send(std::mem::take(&mut self.bytes));
+    }
+}
+
+/// A track that comes in blocks from another thread: they are kept until its pieces are packed.
+pub(super) struct Blocks {
+    from: Receiver<std::io::Result<Vec<u8>>>,
+    free: Sender<Vec<u8>>,
+    kept: VecDeque<Arc<Block>>,
+    /// Where the next piece starts in the first block, and what is read of the last one.
+    start: usize,
+    pos: usize,
+}
+
+impl Blocks {
+    pub(super) fn new(from: Receiver<std::io::Result<Vec<u8>>>, free: Sender<Vec<u8>>) -> Self {
+        Blocks { from, free, kept: VecDeque::new(), start: 0, pos: 0 }
+    }
+}
+
+impl Read for Blocks {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if let Some(b) = self.kept.back().filter(|b| self.pos < b.bytes.len()) {
+                let n = buf.len().min(b.bytes.len() - self.pos);
+                buf[..n].copy_from_slice(&b.bytes[self.pos..][..n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            let Ok(bytes) = self.from.recv() else { return Ok(0) };
+            self.kept.push_back(Arc::new(Block { bytes: bytes?, free: self.free.clone() }));
+            self.pos = 0;
+        }
+    }
+}
+
+impl Reread for Blocks {
+    fn piece(&mut self, len: usize) -> Bytes {
+        let (start, end) = (self.start, self.start + len);
+        let (mut blocks, mut covered) = (Vec::new(), 0);
+        for b in &self.kept {
+            if covered >= end {
+                break;
+            }
+            covered += b.bytes.len();
+            blocks.push(b.clone());
+        }
+        self.start = end;
+        while self.kept.front().is_some_and(|b| b.bytes.len() <= self.start) && self.kept.len() > 1 {
+            self.start -= self.kept.pop_front().unwrap().bytes.len();
+        }
+        Bytes::Held { blocks, start, len }
+    }
+}
+
+/// Reads held blocks one after another.
+struct Held<'a> {
+    blocks: &'a [Arc<Block>],
+    pos: usize,
+}
+
+impl Read for Held<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while let Some((b, rest)) = self.blocks.split_first() {
+            if self.pos < b.bytes.len() {
+                let n = buf.len().min(b.bytes.len() - self.pos);
+                buf[..n].copy_from_slice(&b.bytes[self.pos..][..n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            (self.blocks, self.pos) = (rest, self.pos - b.bytes.len());
+        }
+        Ok(0)
+    }
+}
+
+/// A giant track being packed: what its pieces have in common.
+struct Joining<'a> {
+    state: Mutex<State<'a>>,
+    /// All of its jobs are done.
+    done: Condvar,
+    /// `State::error` is set.
+    failed: AtomicBool,
+}
+
+struct State<'a> {
+    joiner: Joiner<'a>,
+    /// Packed pieces that wait for one before them, and what they take of the budget.
+    early: HashMap<u32, (Piece<'a>, u64)>,
+    /// How many pieces the track has, once known.
+    pieces: Option<u32>,
+    /// Jobs not done yet.
+    jobs: usize,
+    /// Its share of `Progress::live_notes`.
+    live: u64,
+    error: Option<ParseError>,
+}
+
+enum Work<'a> {
+    /// Pack a piece, which takes so much of the budget.
+    Pack(Cut, Bytes, u64),
+    /// Write what waited in a piece.
+    Write(Piece<'a>),
+}
+
+struct Job<'a> {
+    track: Arc<Joining<'a>>,
+    no: u32,
+    work: Work<'a>,
+}
+
+/// Packs the pieces of giant tracks. Threads that call `work` do that until `close`.
+///
+/// They never wait for anything but work, so the piece that others wait for always gets done.
+/// Only the cutters wait, for `budget`: a piece counts there until its track's `Joiner` has it.
+/// (No longer: a piece kept there for a note that is still held would block it for good. What
+/// waits there is bounded by `MAX_PENDING` for each track.)
+pub(super) struct Crew<'a> {
+    /// What to do next, and whether it is over.
+    jobs: Mutex<(VecDeque<Job<'a>>, bool)>,
+    more: Condvar,
+    budget: &'a ByteBudget,
+    dedup: &'a Dedup,
+    vel_levels: u8,
+    piece_events: u32,
+    /// Where `Bytes::OnDisk` are.
+    path: Option<&'a Path>,
+    progress: &'a Progress,
+}
+
+impl<'a> Crew<'a> {
+    pub(super) fn new(budget: &'a ByteBudget, dedup: &'a Dedup, vel_levels: u8, piece_events: u32, path: Option<&'a Path>, progress: &'a Progress) -> Self {
+        Crew { jobs: Default::default(), more: Condvar::new(), budget, dedup, vel_levels, piece_events, path, progress }
+    }
+
+    /// Run `f` while `threads` threads pack the pieces of the tracks it hands to `pack`.
+    pub(super) fn with<T>(&self, threads: usize, f: impl FnOnce() -> T) -> T {
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| self.work());
+            }
+            let out = f();
+            self.jobs.lock().unwrap().1 = true;
+            self.more.notify_all();
+            out
+        })
+    }
+
+    /// Pack a track: this thread finds its cuts.
+    pub(super) fn pack<S: Reread>(&self, input: &mut Input<S>) -> Result<PackedTrack, ParseError> {
+        let state = State { joiner: Joiner::new(), early: HashMap::new(), pieces: None, jobs: 0, live: 0, error: None };
+        let track = Arc::new(Joining { state: Mutex::new(state), done: Condvar::new(), failed: AtomicBool::new(false) });
+        let cut = self.cut(&track, input);
+        let mut state = track.state.lock().unwrap();
+        match cut {
+            Ok(pieces) => state.pieces = Some(pieces),
+            Err(e) => self.fail(&track, &mut state, e),
+        }
+        self.join(&track, &mut state); // (they may all be packed already)
+        while state.jobs > 0 {
+            state = track.done.wait(state).unwrap();
+        }
+        self.progress.live_notes.fetch_sub(state.live, Relaxed);
+        match state.error.take() {
+            Some(e) => Err(e),
+            None => Ok(std::mem::replace(&mut state.joiner, Joiner::new()).into_track()),
+        }
+    }
+
+    /// Cut the track and hand out its pieces; how many there are.
+    fn cut<S: Reread>(&self, track: &Arc<Joining<'a>>, input: &mut Input<S>) -> Result<u32, ParseError> {
+        let mut cutter = Cutter::new(self.piece_events, MAX_PENDING as u64);
+        for no in 0.. {
+            let before = input.remaining();
+            let (cut, over) = cutter.next(input)?;
+            let len = before - input.remaining();
+            let bytes = input.src.piece(len);
+            // Its bytes first, then its events, for as long as they wait.
+            let takes = (len as u64).max(cut.queued * std::mem::size_of::<Pending>() as u64);
+            if !self.budget.acquire(takes) || track.failed.load(Relaxed) {
+                self.budget.release(takes);
+                return Err("Loading stopped".into()); // (whatever stopped it tells why)
+            }
+            track.state.lock().unwrap().jobs += 1;
+            self.jobs.lock().unwrap().0.push_back(Job { track: track.clone(), no, work: Work::Pack(cut, bytes, takes) });
+            self.more.notify_one();
+            if over {
+                return Ok(no + 1);
+            }
+        }
+        unreachable!("a track has fewer than 2^32 bytes")
+    }
+
+    /// Join the pieces that are next in order; what can be written now is, before anything else.
+    fn join(&self, track: &Arc<Joining<'a>>, state: &mut State<'a>) {
+        let (mut ready, mut joined, before) = (Vec::new(), 0, state.live);
+        while let Some((piece, takes)) = state.early.remove(&state.joiner.added) {
+            state.live += piece.note_count;
+            state.joiner.add(piece, &mut ready);
+            joined += takes;
+        }
+        self.progress.live_notes.fetch_add(state.live - before, Relaxed);
+        if state.pieces == Some(state.joiner.added) {
+            state.joiner.finish(&mut ready);
+        }
+        self.budget.release(joined);
+        for (no, piece) in ready {
+            if piece.waiting.is_empty() {
+                state.joiner.written(no, piece);
+                continue;
+            }
+            state.jobs += 1;
+            self.jobs.lock().unwrap().0.push_front(Job { track: track.clone(), no, work: Work::Write(piece) });
+            self.more.notify_one();
+        }
+    }
+
+    /// Give up on a track; the first reason counts. Its cutter may be waiting for what the
+    /// packed pieces take of the budget.
+    fn fail(&self, track: &Joining<'a>, state: &mut State<'a>, e: ParseError) {
+        state.error.get_or_insert(e);
+        track.failed.store(true, Relaxed);
+        self.budget.release(state.early.drain().map(|(_, (_, takes))| takes).sum());
+    }
+
+    /// Pack pieces until there are no more tracks.
+    fn work(&self) {
+        let (mut window, mut scratch, mut file) = (Vec::new(), Scratch::default(), None);
+        loop {
+            let job = {
+                let mut jobs = self.jobs.lock().unwrap();
+                loop {
+                    if let Some(job) = jobs.0.pop_front() {
+                        break job;
+                    }
+                    if jobs.1 {
+                        return;
+                    }
+                    jobs = self.more.wait(jobs).unwrap();
+                }
+            };
+            let Job { track, no, work } = job;
+            match work {
+                Work::Pack(cut, bytes, takes) => {
+                    let piece = if track.failed.load(Relaxed) {
+                        Err("Loading stopped".into())
+                    } else {
+                        window.resize(WINDOW, 0);
+                        self.pack_piece(cut, bytes, &mut window, &mut scratch, &mut file)
+                    };
+                    let mut state = track.state.lock().unwrap();
+                    let failed = state.error.is_some();
+                    match piece {
+                        Ok(piece) if !failed => {
+                            state.early.insert(no, (piece, takes));
+                            self.join(&track, &mut state);
+                        }
+                        Ok(_) => self.budget.release(takes),
+                        Err(e) => {
+                            self.budget.release(takes);
+                            self.fail(&track, &mut state, e);
+                        }
+                    }
+                    track.job_done(&mut state);
+                }
+                Work::Write(mut piece) => {
+                    piece.write();
+                    let mut state = track.state.lock().unwrap();
+                    state.joiner.written(no, piece);
+                    track.job_done(&mut state);
+                }
+            }
+        }
+    }
+
+    fn pack_piece(&self, cut: Cut, bytes: Bytes, window: &mut [u8], scratch: &mut Scratch, file: &mut Option<File>) -> Result<Piece<'a>, ParseError> {
+        match bytes {
+            Bytes::OnDisk { at, len } => {
+                let file = match file {
+                    Some(f) => f,
+                    None => file.insert(File::open(self.path.expect("a file"))?),
+                };
+                let src = FileAt { file, offset: at, progress: self.progress };
+                pack_piece(&mut Input::streaming(window, src, len), cut, self.vel_levels, scratch, self.dedup)
+            }
+            Bytes::Held { blocks, start, len } => {
+                let src = Held { blocks: &blocks, pos: start };
+                pack_piece(&mut Input::streaming(window, src, len), cut, self.vel_levels, scratch, self.dedup)
+            }
+        }
+    }
+}
+
+impl Joining<'_> {
+    fn job_done(&self, state: &mut State) {
+        state.jobs -= 1;
+        if state.jobs == 0 {
+            self.done.notify_all();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{decode, random_track, Rng};
@@ -468,5 +829,191 @@ mod tests {
         let dedup = Dedup::new();
         let lists = [64, 1 << 20].map(|window| in_pieces(&raw, 100, window, u64::MAX, 127, &dedup).unwrap().0.refs);
         assert_eq!(lists[0], lists[1]);
+    }
+
+    /// Fails instead of hanging.
+    fn within<T: Send + 'static>(seconds: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || tx.send(f()));
+        rx.recv_timeout(std::time::Duration::from_secs(seconds)).expect("it panicked or hangs")
+    }
+
+    struct TempFile(std::path::PathBuf);
+
+    impl TempFile {
+        fn new(name: &str, bytes: &[u8]) -> Self {
+            let path = std::env::temp_dir().join(format!("fmp_cut_test_{name}_{}", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            TempFile(path)
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// A track that comes in blocks of `size` bytes, and then `end` if it breaks off.
+    fn blocks(raw: &[u8], size: usize, end: Option<IoError>) -> Blocks {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for b in raw.chunks(size) {
+            tx.send(Ok(b.to_vec())).unwrap();
+        }
+        if let Some(e) = end {
+            tx.send(Err(e)).unwrap();
+        }
+        Blocks::new(rx, crossbeam_channel::unbounded().0)
+    }
+
+    #[test]
+    fn pieces_packed_by_a_crew_give_the_same_tracks() {
+        within(20, || {
+            let mut rng = Rng(0x0F0F_1E1E_2D2D_3C3C);
+            // Each starts with a note that is held to the end.
+            let mut raws: Vec<Vec<u8>> = (0..40).map(|_| {
+                let events = 1 + rng.below(3000) as usize;
+                [&[0, 0x9F, 100, 77][..], &random_track(&mut rng, events).0, &[1, 0x8F, 100, 0]].concat()
+            }).collect();
+            raws[21] = raws[20].clone();
+            let file = TempFile::new("crew", &raws.concat());
+            for budget in [1, 100_000] {
+                let (dedup, progress, unseen, budget) = (Dedup::new(), Progress::default(), Progress::default(), ByteBudget::new(budget));
+                let crew = Crew::new(&budget, &dedup, 127, 20, Some(&file.0), &progress);
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let tracks = Mutex::new(Vec::new());
+                crew.with(3, || std::thread::scope(|s| {
+                    for _ in 0..4 {
+                        s.spawn(|| {
+                            let f = File::open(&file.0).unwrap();
+                            loop {
+                                let i = next.fetch_add(1, Relaxed);
+                                let Some(raw) = raws.get(i) else { return };
+                                let mut window = vec![0; 100];
+                                let t = if i % 3 == 0 {
+                                    let at = raws[..i].iter().map(|r| r.len() as u64).sum();
+                                    crew.pack(&mut Input::streaming(&mut window, OnDisk::new(&f, at, &unseen), raw.len()))
+                                } else {
+                                    crew.pack(&mut Input::streaming(&mut window, blocks(raw, 1 + i * 7, None), raw.len()))
+                                };
+                                tracks.lock().unwrap().push((i, t.unwrap()));
+                            }
+                        });
+                    }
+                }));
+                let mut tracks = tracks.into_inner().unwrap();
+                tracks.sort_by_key(|t| t.0);
+                let notes = tracks.iter().map(|t| t.1.note_count).sum::<u64>();
+                let m = MidiFile::assemble(96, tracks.into_iter().map(|(_, t)| vec![t]), dedup, 0, Default::default());
+                for (i, raw) in raws.iter().enumerate() {
+                    let one = Dedup::new();
+                    let want = MidiFile::assemble(96, [vec![whole(raw, 127, &one).unwrap()]], one, 0, Default::default());
+                    assert_eq!(decode(&m, i), decode(&want, 0), "track {i}");
+                }
+                assert!(Arc::ptr_eq(&m.tracks[20], &m.tracks[21]));
+                assert_eq!((m.note_count, budget.used.lock().unwrap().0, progress.live_notes.load(Relaxed)), (notes, 0, 0));
+                // What was read of the file counts, but not the cutters' reading.
+                assert_eq!(progress.bytes.load(Relaxed), raws.iter().step_by(3).map(|r| r.len() as u64).sum::<u64>());
+            }
+        });
+    }
+
+    #[test]
+    fn a_failed_track_leaves_the_crew_working() {
+        within(20, || {
+            let mut rng = Rng(0x7777_1111_5555_3333);
+            let raw = random_track(&mut rng, 3000).0;
+            // What the threads read of the file ends early, unlike what the cutter reads.
+            let (file, short) = (TempFile::new("fail", &raw), TempFile::new("short", &raw[..raw.len() / 2]));
+            // Room for one piece, for a few, for all.
+            for room in [1, 5_000, 1 << 30] {
+                let (dedup, progress, unseen, budget) = (Dedup::new(), Progress::default(), Progress::default(), ByteBudget::new(room));
+                let crew = Crew::new(&budget, &dedup, 127, 20, Some(&short.0), &progress);
+                crew.with(3, || for _ in 0..20 {
+                    let mut window = vec![0; 100];
+                    let e = crew.pack(&mut Input::streaming(&mut window, blocks(&raw[..raw.len() / 2], 100, Some(IoError::other("it broke"))), raw.len())).err().unwrap();
+                    assert_eq!(e.0, "it broke");
+                    let e = crew.pack(&mut Input::streaming(&mut window, OnDisk::new(&File::open(&file.0).unwrap(), 0, &unseen), raw.len())).err().unwrap();
+                    assert_eq!(e.0, "failed to fill whole buffer");
+                    assert_eq!((budget.used.lock().unwrap().0, progress.live_notes.load(Relaxed)), (0, 0));
+                    let t = crew.pack(&mut Input::streaming(&mut window, blocks(&raw, 100, None), raw.len())).unwrap();
+                    assert_eq!(t.note_count, whole(&raw, 127, &dedup).unwrap().note_count);
+                });
+            }
+        });
+    }
+
+    /// The pieces after a bad one are packed long before it fails, and hold all of the budget,
+    /// which the cutter waits for.
+    #[test]
+    fn a_bad_piece_does_not_stop_the_others_for_good() {
+        /// Has something long and broken for its tenth piece.
+        struct OneBad(Blocks, u32, Arc<Block>);
+        impl Read for OneBad {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Reread for OneBad {
+            fn piece(&mut self, len: usize) -> Bytes {
+                self.1 += 1;
+                let good = self.0.piece(len);
+                if self.1 != 10 {
+                    return good;
+                }
+                Bytes::Held { blocks: vec![self.2.clone()], start: 0, len: self.2.bytes.len() + 1 }
+            }
+        }
+        within(20, || {
+            let raw = random_track(&mut Rng(0x5A5A_A5A5_0101_1010), 3000).0;
+            let long = Arc::new(Block { bytes: [0, 0xB0, 7, 7].repeat(2 << 20), free: crossbeam_channel::unbounded().0 });
+            let (dedup, progress, budget) = (Dedup::new(), Progress::default(), ByteBudget::new(5_000));
+            let crew = Crew::new(&budget, &dedup, 127, 20, None, &progress);
+            crew.with(3, || {
+                let mut window = vec![0; 100];
+                let bad = OneBad(blocks(&raw, 100, None), 0, long);
+                let e = crew.pack(&mut Input::streaming(&mut window, bad, raw.len())).err().unwrap();
+                assert_eq!((e.0.as_str(), budget.used.lock().unwrap().0), ("failed to fill whole buffer", 0));
+                assert!(crew.pack(&mut Input::streaming(&mut window, blocks(&raw, 100, None), raw.len())).is_ok());
+            });
+        });
+    }
+
+    #[test]
+    fn cancelling_ends_a_cut_track() {
+        /// Takes its time.
+        struct Slow<'a>(OnDisk<'a>);
+        impl Read for Slow<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                self.0.read(buf)
+            }
+        }
+        impl Reread for Slow<'_> {
+            fn piece(&mut self, len: usize) -> Bytes {
+                self.0.piece(len)
+            }
+        }
+        within(20, || {
+            // (read 100 bytes at a time, it would take a minute)
+            let raw = random_track(&mut Rng(0x4242_4242_2424_2424), 5000).0.repeat(100);
+            let file = TempFile::new("cancel", &raw);
+            let (dedup, progress, unseen, budget) = (Dedup::new(), Progress::default(), Progress::default(), ByteBudget::new(10_000));
+            let crew = Crew::new(&budget, &dedup, 127, 20, Some(&file.0), &progress);
+            let (e, late) = std::thread::scope(|s| {
+                let pack = s.spawn(|| crew.with(3, || {
+                    let f = File::open(&file.0).unwrap();
+                    let e = crew.pack(&mut Input::streaming(&mut vec![0; 100], Slow(OnDisk::new(&f, 0, &unseen)), raw.len())).err().unwrap();
+                    (e, std::time::Instant::now())
+                }));
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let at = std::time::Instant::now();
+                progress.cancel();
+                let (e, done) = pack.join().unwrap();
+                (e, done - at)
+            });
+            assert_eq!(e.0, "Load cancelled");
+            assert!(late.as_millis() < 500, "{late:?}");
+        });
     }
 }
