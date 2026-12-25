@@ -178,6 +178,36 @@ impl Default for Start {
     }
 }
 
+/// Releases: a channel and key each, and its tick. Millions can wait for their notes, or the notes
+/// for them, and mostly many have the same tick: it is there once.
+#[derive(Default)]
+pub(super) struct Releases {
+    slots: Vec<u16>,
+    /// A tick, and how many have it.
+    ticks: Vec<(u64, u32)>,
+}
+
+impl Releases {
+    #[inline]
+    pub fn push(&mut self, slot: u16, tick: u64) {
+        self.slots.push(slot);
+        match self.ticks.last_mut() {
+            Some(last) if last.0 == tick => last.1 += 1,
+            _ => self.ticks.push((tick, 1)),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.slots.clear();
+        self.ticks.clear();
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u16, u64)> + '_ {
+        let ticks = self.ticks.iter().flat_map(|&(tick, n)| std::iter::repeat_n(tick, n as usize));
+        self.slots.iter().copied().zip(ticks)
+    }
+}
+
 /// Does the work, one piece or track at a time. Its buffers stay for the next.
 pub(super) struct Pairer<'a> {
     pub out: Writer<'a>,
@@ -199,7 +229,9 @@ pub(super) struct Pairer<'a> {
     /// their releases are only listed.
     held: Box<[u32; SLOTS]>,
     held_all: u64,
-    releases: Vec<(u16, u64)>,
+    releases: Releases,
+    /// Scratch for `finish`: the next open note of the same channel and key.
+    next_open: Vec<u32>,
     tempos: Vec<(u64, u32)>,
     payloads: Payloads,
     /// What each velocity becomes, if they are to change.
@@ -234,7 +266,8 @@ impl<'a> Pairer<'a> {
             running: 0,
             held: vec![0; SLOTS].into_boxed_slice().try_into().unwrap(),
             held_all: 0,
-            releases: Vec::new(),
+            releases: Releases::default(),
+            next_open: Vec::new(),
             tempos: Vec::new(),
             payloads: Payloads::default(),
             levels,
@@ -335,7 +368,7 @@ impl<'a> Pairer<'a> {
                 if HELD && self.held[slot] != 0 {
                     self.held[slot] -= 1;
                     self.held_all -= 1;
-                    self.releases.push((slot as u16, tick));
+                    self.releases.push(slot as u16, tick);
                 } else {
                     unsafe {
                         let first = open.add(2 * slot);
@@ -783,6 +816,14 @@ impl Look {
 
 const OPEN: u64 = u64::MAX;
 
+/// A note that waits: `Note::what`, and its end (or `OPEN`) in two halves.
+type Held = [u32; 3];
+
+/// The channel and key of such a note.
+fn slot_of(note: &Held) -> u16 {
+    ((note[0] & 15) << 8 | note[0] >> 8 & 0xFF) as u16
+}
+
 /// A place of a piece that can't be written yet: another event (`what`), so many chords, or so many notes
 /// of which some are still open.
 #[derive(Clone, Copy)]
@@ -797,15 +838,14 @@ struct Waiting {
 pub(super) struct Parked<'a> {
     waiting: Vec<Waiting>,
     chords: Vec<Chord>,
-    /// (`Note::what`, its end or `OPEN`), and the open ones among them: channel and key, and which.
-    notes: Vec<(u32, u64)>,
-    pub open: Vec<(u16, u32)>,
-    next_open: Vec<u32>,
+    notes: Vec<Held>,
+    /// Which of them are open.
+    open: Vec<u32>,
     payloads: Payloads,
     /// Releases of notes from before the piece.
-    pub releases: Vec<(u16, u64)>,
+    pub releases: Releases,
     /// Releases found for its open notes since, in order.
-    pub ends: Vec<(u16, u64)>,
+    pub ends: Releases,
     pub tempos: Vec<(u64, u32)>,
     /// Its notes, and the tick it ends at.
     pub count: u64,
@@ -820,15 +860,19 @@ impl<'a> Parked<'a> {
             chords: Vec::new(),
             notes: Vec::new(),
             open: Vec::new(),
-            next_open: Vec::new(),
             payloads: Payloads::default(),
-            releases: Vec::new(),
-            ends: Vec::new(),
+            releases: Releases::default(),
+            ends: Releases::default(),
             tempos: Vec::new(),
             count: 0,
             tick: 0,
             out: Writer::new(dedup),
         }
+    }
+
+    /// The channel and key of each open note, in order.
+    pub fn open(&self) -> impl ExactSizeIterator<Item = u16> + '_ {
+        self.open.iter().map(|&i| slot_of(&self.notes[i as usize]))
     }
 }
 
@@ -870,9 +914,10 @@ impl<'a> Pairer<'a> {
             }
             for n in (spot.first..to).map(note) {
                 if n.next != CLOSED {
-                    k.open.push((((n.what & 15) << 8 | n.what >> 8 & 0xFF) as u16, k.notes.len() as u32));
+                    k.open.push(k.notes.len() as u32);
                 }
-                k.notes.push((n.what, if n.next == CLOSED { n.end } else { OPEN }));
+                let end = if n.next == CLOSED { n.end } else { OPEN };
+                k.notes.push([n.what, end as u32, (end >> 32) as u32]);
             }
             k.waiting.push(Waiting { notes: to - spot.first, ..item });
         }
@@ -886,20 +931,21 @@ impl<'a> Pairer<'a> {
         std::mem::swap(&mut self.out, &mut k.out);
         std::mem::swap(&mut self.payloads, &mut k.payloads);
         // The oldest open note of a channel and key ends first.
-        for &(slot, _) in &k.open {
+        for slot in k.open() {
             self.open[slot as usize] = [NONE; 2];
         }
-        k.next_open.clear();
-        for (i, &(slot, _)) in k.open.iter().enumerate() {
+        self.next_open.clear();
+        for (i, slot) in k.open().enumerate() {
             let [first, last] = &mut self.open[slot as usize];
-            if *first == NONE { *first = i as u32 } else { k.next_open[*last as usize] = i as u32 }
+            if *first == NONE { *first = i as u32 } else { self.next_open[*last as usize] = i as u32 }
             *last = i as u32;
-            k.next_open.push(NONE);
+            self.next_open.push(NONE);
         }
-        for &(slot, tick) in &k.ends {
+        for (slot, tick) in k.ends.iter() {
             let first = &mut self.open[slot as usize][0];
-            k.notes[k.open[*first as usize].1 as usize].1 = tick;
-            *first = k.next_open[*first as usize];
+            let note = &mut k.notes[k.open[*first as usize] as usize];
+            (note[1], note[2]) = (tick as u32, (tick >> 32) as u32);
+            *first = self.next_open[*first as usize];
         }
         let (mut chords, mut notes) = (&k.chords[..], &k.notes[..]);
         (self.n, self.done) = (0, 0);
@@ -915,7 +961,8 @@ impl<'a> Pairer<'a> {
                 while self.mask < i.notes {
                     self.grow();
                 }
-                for (to, &(what, end)) in self.notes.iter_mut().zip(notes.split_off(..i.notes as usize).unwrap()) {
+                for (to, &[what, low, high]) in self.notes.iter_mut().zip(notes.split_off(..i.notes as usize).unwrap()) {
+                    let end = low as u64 | (high as u64) << 32;
                     *to = Note { what, next: if end == OPEN { NONE } else { CLOSED }, end };
                 }
                 self.group(i.tick, 0, i.notes);

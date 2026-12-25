@@ -16,7 +16,7 @@
 //! What comes out only depends on the track, not on how many threads there are or how fast.
 
 use super::chords::{Dedup, Writer};
-use super::pair::{find_cut, Cut, Look, Pairer, Parked, Start, BEHIND, LOOKAHEAD, SLOTS};
+use super::pair::{find_cut, Cut, Look, Pairer, Parked, Releases, Start, BEHIND, LOOKAHEAD, SLOTS};
 use super::{read_at, PackedTrack, ParseError, Progress, MAX_SYSEX};
 use crossbeam_channel::{Receiver, Sender};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -104,9 +104,10 @@ struct State<'a> {
     start: Box<Start>,
     /// Threads asleep until their piece has its start.
     asleep: usize,
-    /// The first piece that wasn't joined, and for each channel and key the pieces its held notes are in.
+    /// The first piece that wasn't joined, and for each channel and key the pieces its held notes are in,
+    /// and how many.
     joined: usize,
-    held: Vec<VecDeque<u32>>,
+    held: Vec<VecDeque<(u32, u32)>>,
     /// The first piece that may still have open notes.
     oldest: usize,
     pieces: Vec<Piece<'a>>,
@@ -152,6 +153,7 @@ pub(super) struct Crew<'a> {
     spare_parked: Mutex<Vec<Box<Parked<'a>>>>,
     spare_looks: Mutex<Vec<Box<Look>>>,
     spare_starts: Mutex<Vec<Box<Start>>>,
+    spare_releases: Mutex<Vec<Releases>>,
 }
 
 /// What a thread of the crew works with.
@@ -213,6 +215,7 @@ impl<'a> Crew<'a> {
             spare_parked: Mutex::default(),
             spare_looks: Mutex::default(),
             spare_starts: Mutex::default(),
+            spare_releases: Mutex::default(),
         }
     }
 
@@ -464,13 +467,14 @@ impl<'a> Crew<'a> {
         }
         let after = len - boundary - to;
         let mut parked = self.spare_parked.lock().unwrap().pop().unwrap_or_else(|| Box::new(Parked::new(self.dedup)));
+        parked.releases = self.spare_releases.lock().unwrap().pop().unwrap_or_default();
         me.pairer.piece(&me.bytes, from.min(to), to, after, &start, &mut parked)?;
         self.spare_starts.lock().unwrap().push(start);
         self.progress.live_notes.fetch_add(parked.count, Relaxed);
         self.progress.live_bytes.fetch_add(own as u64, Relaxed);
 
         let mut ready = Vec::new();
-        track.state.lock().unwrap().join(k, parked, self.sizes.held, &mut ready);
+        track.state.lock().unwrap().join(k, parked, self, &mut ready);
         for (k, parked) in ready {
             self.write(me, track, k, parked);
         }
@@ -568,39 +572,46 @@ impl<'a> State<'a> {
 
     /// Piece `k` is packed but for what is open. In order, the releases in each piece end the oldest notes held:
     /// `ready` gets the pieces that have all ends then.
-    fn join(&mut self, k: usize, parked: Box<Parked<'a>>, most: usize, ready: &mut Vec<(usize, Box<Parked<'a>>)>) {
+    fn join(&mut self, k: usize, parked: Box<Parked<'a>>, crew: &Crew<'a>, ready: &mut Vec<(usize, Box<Parked<'a>>)>) {
         self.piece(k).parked = Some(parked);
-        while let Some(now) = self.pieces.get_mut(self.joined).and_then(|p| p.parked.take()) {
+        while let Some(mut now) = self.pieces.get_mut(self.joined).and_then(|p| p.parked.take()) {
             let n = self.joined;
             self.joined += 1;
-            for &(slot, tick) in &now.releases {
+            for (slot, tick) in now.releases.iter() {
                 self.end(slot, tick, ready);
             }
+            // (The piece may wait for long: another one has use for these.)
+            let mut releases = std::mem::take(&mut now.releases);
+            releases.clear();
+            crew.spare_releases.lock().unwrap().push(releases);
             for &(tick, us) in &now.tempos {
                 self.track.tempos.push(tick, us);
             }
             self.track.note_count += now.count;
             self.track.end_tick = now.tick;
             let tick = now.tick;
-            for &(slot, _) in &now.open {
-                self.held[slot as usize].push_back(n as u32);
+            for slot in now.open() {
+                match self.held[slot as usize].back_mut() {
+                    Some(last) if last.0 == n as u32 => last.1 += 1,
+                    _ => self.held[slot as usize].push_back((n as u32, 1)),
+                }
             }
-            self.pieces[n].open = now.open.len();
-            if now.open.is_empty() {
+            self.pieces[n].open = now.open().len();
+            if self.pieces[n].open == 0 {
                 ready.push((n, now));
             } else {
                 self.pieces[n].parked = Some(now);
             }
             // Too much waits behind the oldest ones' notes: they end here.
-            while self.oldest + most < n {
+            while self.oldest + crew.sizes.held < n {
                 let old = self.oldest;
                 self.oldest += 1;
                 if let Some(parked) = &self.pieces[old].parked {
-                    let mut slots: Vec<u16> = parked.open.iter().map(|o| o.0).collect();
+                    let mut slots: Vec<u16> = parked.open().collect();
                     slots.sort_unstable();
                     slots.dedup();
                     for slot in slots {
-                        while self.held[slot as usize].front() == Some(&(old as u32)) {
+                        while self.held[slot as usize].front().is_some_and(|f| f.0 == old as u32) {
                             self.end(slot, tick, ready);
                         }
                     }
@@ -617,9 +628,15 @@ impl<'a> State<'a> {
 
     /// The oldest note held on a channel and key ends. (There may be none: it was ended before its release.)
     fn end(&mut self, slot: u16, tick: u64, ready: &mut Vec<(usize, Box<Parked<'a>>)>) {
-        let Some(k) = self.held[slot as usize].pop_front() else { return };
+        let held = &mut self.held[slot as usize];
+        let Some((k, notes)) = held.front_mut() else { return };
+        let k = *k;
+        *notes -= 1;
+        if *notes == 0 {
+            held.pop_front();
+        }
         let piece = &mut self.pieces[k as usize];
-        piece.parked.as_mut().expect("a piece with open notes").ends.push((slot, tick));
+        piece.parked.as_mut().expect("a piece with open notes").ends.push(slot, tick);
         piece.open -= 1;
         if piece.open == 0 {
             ready.extend(piece.parked.take().map(|parked| (k as usize, parked)));
