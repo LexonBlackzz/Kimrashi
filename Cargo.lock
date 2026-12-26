@@ -2035,6 +2035,9 @@ dependencies = [
 [[package]]
 name = "midz"
 version = "0.1.0"
+dependencies = [
+ "liblzma",
+]
 
 [[package]]
 name = "miniz_oxide"

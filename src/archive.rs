@@ -51,7 +51,7 @@ impl Kind {
             [b'P', b'K', 3, 4, ..] => Kind::Zip,
             [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C, ..] => Kind::SevenZ,
             [b'R', b'a', b'r', b'!', 0x1A, 0x07, ..] => Kind::Rar,
-            [b'M', b'I', b'D', b'Z', b'1', ..] => Kind::Midz,
+            [b'M', b'I', b'D', b'Z', b'1' | b'2', ..] => Kind::Midz,
             h if h.get(257..262) == Some(b"ustar") => Kind::Tar,
             _ => return None,
         })
@@ -1626,7 +1626,7 @@ mod tests {
         let mut packed = Vec::new();
         let files: Vec<(String, Box<dyn Read>)> =
             vec![("a_small.mid".into(), Box::new(&midi[..14])), ("b_song.mid".into(), Box::new(&midi[..]))];
-        midz::pack(files, &mut packed, 1 << 20, 2).unwrap();
+        midz::pack(files, &mut packed, 1 << 20, 2, false, &|_| ()).unwrap();
         std::fs::write(dir.join("song.midz"), &packed).unwrap();
 
         // tar.gz: a tar holding the song, gzipped
@@ -1738,7 +1738,7 @@ mod tests {
 
         // A midz inside another layer does go through one. (Here, as the count above must not see it.)
         let mut packed = Vec::new();
-        midz::pack(vec![("song.mid".into(), Box::new(&song[..]) as Box<dyn Read>)], &mut packed, 1 << 20, 2).unwrap();
+        midz::pack(vec![("song.mid".into(), Box::new(&song[..]) as Box<dyn Read>)], &mut packed, 1 << 20, 2, true, &|_| ()).unwrap();
         let path = dir.join("song.midz.gz");
         std::fs::write(&path, gz(&packed)).unwrap();
         let got = MidiFile::open_and_parse(&path, 127, &Progress::default()).unwrap();
