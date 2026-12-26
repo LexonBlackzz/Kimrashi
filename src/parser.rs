@@ -52,6 +52,12 @@ pub trait Source: Read {
         0
     }
 
+    /// Track `track` of the file is next. If the source knows it to be identical to an earlier one,
+    /// it leaves out its bytes and says which, and how long the track is (with its 8-byte header).
+    fn copy_of(&mut self, _track: usize) -> Option<(usize, u64)> {
+        None
+    }
+
     /// A source not yet read that is xz streams, each stream repeated a number of times
     /// in a row, can hand over one copy of each stream and its count, so that the
     /// repeats need not be produced and read. (Nothing is consumed: `None` leaves the
@@ -81,6 +87,10 @@ impl<R: Read> Source for Plain<R> {}
 impl<S: Source + ?Sized> Source for Box<S> {
     fn extra_copies(&mut self, start: u64, end: u64) -> u64 {
         (**self).extra_copies(start, end)
+    }
+
+    fn copy_of(&mut self, track: usize) -> Option<(usize, u64)> {
+        (**self).copy_of(track)
     }
 
     fn xz_runs(&mut self) -> Option<Vec<(Vec<u8>, u64)>> {
@@ -353,6 +363,16 @@ impl MidiFile {
             // The header's count is a minimum (see `open_and_parse`): the end of the
             // stream ends the file, and what isn't a track after the count is ignored.
             while !crew.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some((first, len)) = r.copy_of(i) {
+                    progress.add(0)?; // (nothing is read that would see a cancel)
+                    // (the one it is like may be a copy itself, found below)
+                    let first = copies.binary_search_by_key(&first, |c: &(usize, usize)| c.0).map_or(first, |at| copies[at].1);
+                    file_bytes += len;
+                    progress.track_done(len.saturating_sub(8), 1, crew.notes_of(first));
+                    copies.push((i, first));
+                    i += 1;
+                    continue;
+                }
                 let extra = i >= num_tracks as usize;
                 let mut h = [0u8; 8];
                 let mut first = [0u8; 1];

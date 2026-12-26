@@ -51,7 +51,7 @@ impl Kind {
             [b'P', b'K', 3, 4, ..] => Kind::Zip,
             [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C, ..] => Kind::SevenZ,
             [b'R', b'a', b'r', b'!', 0x1A, 0x07, ..] => Kind::Rar,
-            [b'M', b'I', b'D', b'Z', b'1' | b'2', ..] => Kind::Midz,
+            [b'M', b'I', b'D', b'Z', b'1'..=b'4', ..] => Kind::Midz,
             h if h.get(257..262) == Some(b"ustar") => Kind::Tar,
             _ => return None,
         })
@@ -151,9 +151,11 @@ impl Read for RarEntry<'_> {
 /// only so many busy.
 const MIDZ_THREADS: usize = 4;
 
-/// A file of a midz archive, unpacked on other threads (see `midz::Reader`).
+/// A file of a midz archive, unpacked on other threads (see `midz::Reader`), without the tracks
+/// its index says are repeats.
 struct MidzEntry<'a> {
     inner: midz::Reader,
+    tracks: Vec<midz::Track>,
     done: u64,
     /// The archive's size, which `progress` counts up to.
     packed: u64,
@@ -167,6 +169,12 @@ impl Read for MidzEntry<'_> {
         self.progress.add(at(self.done + n as u64) - at(self.done))?;
         self.done += n as u64;
         Ok(n)
+    }
+}
+
+impl Source for MidzEntry<'_> {
+    fn copy_of(&mut self, track: usize) -> Option<(usize, u64)> {
+        self.tracks.get(track).filter(|t| t.same_as != track).map(|t| (t.same_as, t.len))
     }
 }
 
@@ -311,6 +319,10 @@ impl Source for Prefixed<'_> {
     // `rest` counts bytes from the start of the whole stream, head included.
     fn extra_copies(&mut self, start: u64, end: u64) -> u64 {
         self.rest.extra_copies(start, end)
+    }
+
+    fn copy_of(&mut self, track: usize) -> Option<(usize, u64)> {
+        self.rest.copy_of(track)
     }
 
     fn late_copies(&mut self) -> Vec<(u64, u64)> {
@@ -1309,9 +1321,9 @@ impl<'a> Ctx<'a> {
                 self.layer("midz");
                 let file = pick(midz_files(path)?, self.wanted(depth).as_deref())?;
                 let threads = std::thread::available_parallelism().map_or(MIDZ_THREADS, |n| n.get().min(MIDZ_THREADS));
-                let inner = midz::Reader::new(BufReader::new(File::open(path)?), file, threads).map_err(err)?;
+                let (inner, tracks) = midz::Reader::unique(BufReader::new(File::open(path)?), file, threads).map_err(err)?;
                 let packed = std::fs::metadata(path)?.len();
-                self.stream(plain(MidzEntry { inner, done: 0, packed, progress: self.progress }), depth + 1)
+                self.stream(Box::new(MidzEntry { inner, tracks, done: 0, packed, progress: self.progress }), depth + 1)
             }
             Kind::Rar => {
                 self.layer("rar");
@@ -1772,6 +1784,37 @@ mod tests {
         h.extend_from_slice(&tracks.to_be_bytes());
         h.extend_from_slice(&[0, 96]);
         h
+    }
+
+    #[test]
+    fn repeats_in_a_midz_are_not_read_again() {
+        // a and b, then both again and again, never next to themselves; huge is cut into several units
+        let dir = std::env::temp_dir().join(format!("fmp_midz_repeat_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (first, a, b, huge) = (track(20, 50), track(30, 300), track(60, 200), track(10, 200_000));
+        let mut plain = [header(14), first.clone()].concat();
+        for _ in 0..4 {
+            plain.extend_from_slice(&[&a[..], &b, &huge].concat());
+        }
+        plain.extend_from_slice(&first);
+        std::fs::write(dir.join("plain.mid"), &plain).unwrap();
+        let want = MidiFile::open_and_parse(dir.join("plain.mid"), 127, &Progress::default()).unwrap();
+        for fast in [true, false] {
+            let mut packed = Vec::new();
+            midz::pack(vec![("song.mid".into(), Box::new(&plain[..]) as Box<dyn Read>)], &mut packed, 1 << 20, 2, fast, &|_| ()).unwrap();
+            let path = dir.join("song.midz");
+            std::fs::write(&path, &packed).unwrap();
+            let (inner, _) = midz::Reader::unique(Cursor::new(packed.clone()), 0, 2).unwrap();
+            assert_eq!(inner.len as usize, 14 + first.len() + a.len() + b.len() + huge.len());
+            let progress = Progress::default();
+            let got = MidiFile::open_and_parse(&path, 127, &progress).unwrap();
+            assert!((0..14).all(|i| got.track(i).records().eq(want.track(i).records())));
+            assert_eq!((&got.track_origin, &got.track_copies), (&want.track_origin, &want.track_copies));
+            assert_eq!((got.note_count, got.file_bytes, got.end_tick), (want.note_count, want.file_bytes, want.end_tick));
+            assert_eq!((got.source_tracks, got.note_tracks, got.logical_bytes), (want.source_tracks, want.note_tracks, want.logical_bytes));
+            assert_eq!(progress.bytes.load(Ordering::Relaxed), packed.len() as u64);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
