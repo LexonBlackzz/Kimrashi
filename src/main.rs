@@ -120,7 +120,7 @@ fn main() {
     static LOG: StderrLog = StderrLog;
     if log::set_logger(&LOG).is_ok() { log::set_max_level(log::LevelFilter::Warn); }
     let _timer = create_timer_guard();
-    if bench::run_from_args() || export::run_from_args() || render::run_from_args() || render_bench::run_from_args() || render_bench::run_seek_from_args() || benchmark::run_from_args() || update::run_from_args() {
+    if bench::run_from_args() || export::run_from_args() || render::run_from_args() || render_bench::run_from_args() || render_bench::run_seek_from_args() || strip::run_from_args() || benchmark::run_from_args() || update::run_from_args() {
         return;
     }
     update::cleanup_old();

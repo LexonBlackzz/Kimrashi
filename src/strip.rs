@@ -10,12 +10,13 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::Color32;
 use rayon::prelude::*;
 
-use crate::{gpu, parser::Place, NoteSegment, RowGrid, VisualSong, KEYS};
+use crate::parser::{ChordReader, Moment, Place};
+use crate::{gpu, song::SongData, NoteSegment, RowGrid, VisualSong, KEYS};
 
 /// How far ahead rows are painted, if the ring has room (song µs).
 const AHEAD_US: f64 = 10e6;
@@ -24,6 +25,8 @@ const BEHIND_US: f64 = 250e3;
 /// The painter's step: small, so that rows keep coming while it gets little CPU.
 const STEP_US: f64 = 50e3;
 const MAX_STEP_ROWS: f64 = 512.0;
+/// Parts the tracks are read in: some more than there are threads, as they are never even.
+const GROUPS: usize = 16;
 /// The clock moving this far between two frames is a seek (song µs).
 const JUMP_US: u64 = 250_000;
 /// A border is at most this many rows deep: how near its end a row must be to show it.
@@ -113,6 +116,174 @@ impl KeyPainter {
         if let Some(&span) = self.sounding.last() { fill(span, self.from, u64::MAX); }
         self.pieces.retain(|p| p.to > end);
     }
+}
+
+/// Time the painter has spent, by stage, and the notes it went through (`--benchmark-strip`).
+#[derive(Clone, Copy)]
+enum Stage { Read, Stack, Paint }
+
+struct Profile { ns: [AtomicU64; 3], read: AtomicU64, kept: AtomicU64 }
+
+static PROFILE: Profile = Profile { ns: [const { AtomicU64::new(0) }; 3], read: AtomicU64::new(0), kept: AtomicU64::new(0) };
+
+impl Profile {
+    fn add(&self, stage: Stage, since: Instant) {
+        self.ns[stage as usize].fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// Stage times (ns), then notes read and those of them that may show, since the last call.
+    fn take(&self) -> ([u64; 3], [u64; 2]) {
+        let take = |n: &AtomicU64| n.swap(0, Ordering::Relaxed);
+        (std::array::from_fn(|i| take(&self.ns[i])), [take(&self.read), take(&self.kept)])
+    }
+}
+
+/// A note among those that begin at the same row of a key.
+#[derive(Clone, Copy, Default)]
+struct Cell {
+    /// When it begins, in µs from `Cells::base` on, plus 1. 0: there is no note.
+    start: u32,
+    /// The row it ends before, from `Cells::first` on.
+    last: u32,
+    /// The track, and the channel in the low 4 bits.
+    track: u32,
+    /// Where in `Cells::more` the note behind it is, plus 1.
+    behind: u32,
+}
+
+/// The notes a group of tracks begins in one step, by row and key. Of notes that begin at the same row the
+/// later one is in front, so one that ends no later than a note in front of it never shows, and is not kept:
+/// dense songs begin many times more notes than there are cells, and all but a few leave here at once.
+#[derive(Default)]
+struct Cells {
+    first: u64,
+    base: u64,
+    rows: usize,
+    keys: usize,
+    /// The front note of each cell, row after row.
+    front: Vec<Cell>,
+    more: Vec<Cell>,
+    /// The keys that have notes.
+    used: Vec<bool>,
+    /// Notes from before `first` that still sound (after a seek, or when the painter fell behind).
+    early: Vec<NoteSegment>,
+}
+
+impl Cells {
+    fn begin(&mut self, grid: RowGrid, first: u64, rows: usize, keys: usize) {
+        if self.used.contains(&true) || (self.rows, self.keys) != (rows, keys) {
+            self.front.clear();
+            self.front.resize(rows * keys, Cell::default());
+            self.used.clear();
+            self.used.resize(keys, false);
+            self.more.clear();
+        }
+        self.early.clear();
+        (self.first, self.rows, self.keys) = (first, rows, keys);
+        self.base = (first.saturating_sub(1) as f64 * grid.px) as u64;
+    }
+
+    /// Adds a note of the same or a later track than all before it, on each of `keys`.
+    #[inline]
+    fn add(&mut self, note: NoteSegment, rows: (u64, u64), keys: impl Iterator<Item = u8>) {
+        if rows.0 < self.first {
+            self.early.extend(keys.map(|pitch| NoteSegment { pitch, ..note }));
+            return;
+        }
+        let row = ((rows.0 - self.first) as usize).min(self.rows - 1);
+        let cell = Cell {
+            start: (note.start_us - self.base) as u32 + 1,
+            last: (rows.1 - self.first).min(u32::MAX as u64) as u32,
+            track: note.source << 4 | note.channel as u32,
+            behind: 0,
+        };
+        for key in keys {
+            self.used[key as usize] = true;
+            let front = &mut self.front[row * self.keys + key as usize];
+            if front.start == 0 || front.behind == 0 && front.start <= cell.start && front.last <= cell.last {
+                *front = cell;
+            } else if front.start <= cell.start || front.last < cell.last {
+                self.add_among(row * self.keys + key as usize, cell);
+            }
+        }
+    }
+
+    /// From front to back the notes of a cell begin earlier and end later.
+    fn add_among(&mut self, at: usize, mut cell: Cell) {
+        // The notes in front of it.
+        let (mut before, mut next) = (None, self.front[at]);
+        let mut here = 0; // where `next` is in `more`, plus 1; 0 in `front`
+        while next.start > cell.start {
+            if next.last >= cell.last { return; }
+            (before, here) = (Some(here), next.behind);
+            if here == 0 { break; }
+            next = self.more[here as usize - 1];
+        }
+        // Those behind it that it hides.
+        let mut left = before.is_none() || here != 0;
+        while left && next.last <= cell.last {
+            here = next.behind;
+            left = here != 0;
+            if left { next = self.more[here as usize - 1]; }
+        }
+        if left && here == 0 {
+            self.more.push(next); // it was in `front`
+            here = self.more.len() as u32;
+        }
+        cell.behind = if left { here } else { 0 };
+        match before {
+            None => self.front[at] = cell,
+            Some(before) => {
+                self.more.push(cell);
+                let new = self.more.len() as u32;
+                if before == 0 { self.front[at].behind = new; } else { self.more[before as usize - 1].behind = new; }
+            }
+        }
+    }
+}
+
+/// Adds a cell of a later group to `all`, a cell's notes from back to front (see `Cells`).
+fn add_cell(all: &mut Vec<Cell>, cell: Cell) {
+    let at = all.iter().rposition(|c| c.start <= cell.start).map_or(0, |i| i + 1);
+    if all.get(at).is_some_and(|c| c.last >= cell.last) { return; }
+    let from = all[..at].iter().rposition(|c| c.last > cell.last).map_or(0, |i| i + 1);
+    all.splice(from..at, [cell]);
+}
+
+/// Reads a group of tracks, `tracks` from number `from` on, up to `reach` into `cells`. How many notes that was.
+#[allow(clippy::too_many_arguments)]
+fn read_tracks(song: &SongData, grid: RowGrid, from: usize, tracks: &mut [(Place, ChordReader)], enabled: &[bool],
+    now_us: u64, reach: u64, resume: Option<&crate::seek::Resume>, cells: &mut Cells) -> u64 {
+    let tempo = &song.tempo;
+    let (now_tick, end_tick) = (tempo.time_to_tick(now_us), tempo.time_to_tick(reach));
+    let mut read = 0;
+    for (track, (place, reader)) in (from..).zip(tracks).filter(|t| enabled[t.0]) {
+        let data = song.midi.track(track);
+        let (mut at_start, mut at_end) = (crate::tempo::TempoHint::default(), crate::tempo::TempoHint::default());
+        // A note (its key comes later) and its rows, if it isn't over yet.
+        let mut note = |tick: u64, ch: u8, dur: Option<u32>| {
+            if dur.is_some_and(|d| tick + (d as u64) < now_tick) { return None; }
+            let end_us = dur.map_or_else(|| tempo.duration_us(), |d| tempo.tick_to_time_with_cache(tick + d as u64, &mut at_end));
+            if end_us + crate::NOTE_HOLD_MICROS <= now_us { return None; }
+            let note = NoteSegment { source: track as u32, start_us: tempo.tick_to_time_with_cache(tick, &mut at_start), end_us,
+                track: song.midi.track_origin[track] as u16, channel: ch, pitch: 0 };
+            Some((note, grid.rows(&note)?))
+        };
+        for long in resume.iter().flat_map(|r| r.long[track].iter().take_while(|n| n.tick < r.before)) {
+            if let Some((n, rows)) = note(long.tick, long.ch, long.dur()) { cells.add(n, rows, std::iter::once(long.key)); }
+        }
+        // (nothing new in most of the 60,000 tracks of some songs)
+        if place.next_tick(data).is_none_or(|t| t >= end_tick) { continue; }
+        reader.read_to(data, place, end_tick, |tick, moment| {
+            let Moment::Chords(chords) = moment else { return true };
+            for c in chords {
+                read += c.notes();
+                if let Some((n, rows)) = note(tick, c.ch(), c.dur()) { cells.add(n, rows, c.keys()); }
+            }
+            true
+        });
+    }
+    read
 }
 
 struct Shared {
@@ -286,12 +457,18 @@ fn paint(song: &VisualSong, grid: RowGrid, start: u64, view: u64, ahead: u64, sh
     let tempo = &data.tempo;
     let us = |row: u64| (row as f64 * grid.px) as u64;
     let mut resume = data.seek.get().and_then(|index| index.resume(tempo.time_to_tick(us(start))));
-    let mut readers = resume.as_ref().map_or_else(|| vec![Place::default(); data.midi.tracks.len()], |r| r.readers.to_vec());
+    // (each track keeps its reader: one that lost its place reads the chunk again up to there)
+    let mut tracks: Vec<_> = (0..data.midi.tracks.len())
+        .map(|i| (resume.as_ref().map_or_else(Place::default, |r| r.readers[i]), ChordReader::default())).collect();
+    let mut groups = Vec::new();
+    let width = if song.pitch_max < 128 { 128 } else { KEYS };
     let enabled = crate::render_tracks(data);
     let mut keys: Vec<KeyPainter> = (0..KEYS).map(|_| KeyPainter::default()).collect();
     let step = STEP_US.min(MAX_STEP_ROWS * grid.px).max(grid.px).ceil() as u64;
     // Rows are painted up to `done`, notes read up to `read` (µs).
     let (mut done, mut read, mut first) = (start, us(start), true);
+    // Notes still to come begin at this row or later.
+    let mut horizon = 0;
     while !shared.stop.load(Ordering::Acquire) {
         let now = shared.now.load(Ordering::Acquire).max(start);
         if done >= now + ahead {
@@ -304,15 +481,53 @@ fn paint(song: &VisualSong, grid: RowGrid, start: u64, view: u64, ahead: u64, sh
         let end_tick = tempo.time_to_tick(reach);
         // Notes still to come begin at `end_tick` or later.
         let seen = if reach >= tempo.duration_us() { reach } else { tempo.tick_to_time_with_cache(end_tick, &mut Default::default()) };
-        let horizon = grid.first_row(seen.saturating_sub(2));
+        let from = horizon.max(grid.first_row(us(now).saturating_sub(2)));
+        horizon = grid.first_row(seen.saturating_sub(2));
+        let rows = (grid.first_row(seen) + 2).saturating_sub(from).max(1) as usize;
         crate::decode_pool().install(|| {
-            let (notes, _) = crate::decode_keys(data, &mut readers, us(now), reach, Some(&enabled), resume.take().as_ref());
-            keys.par_iter_mut().zip(notes).for_each(|(key, notes): (&mut KeyPainter, Vec<NoteSegment>)| {
-                for n in &notes {
+            let began = Instant::now();
+            let resume = resume.take();
+            let size = tracks.len().div_ceil(GROUPS).max(1);
+            groups.resize_with(tracks.len().div_ceil(size), Cells::default);
+            let scanned: u64 = tracks.par_chunks_mut(size).zip(&mut groups).enumerate().map(|(i, (tracks, cells))| {
+                cells.begin(grid, from, rows, width);
+                read_tracks(data, grid, i * size, tracks, &enabled, us(now), reach, resume.as_ref(), cells)
+            }).sum();
+            PROFILE.add(Stage::Read, began);
+            PROFILE.read.fetch_add(scanned, Ordering::Relaxed);
+            let began = Instant::now();
+            let mut early: Vec<NoteSegment> = groups.iter().flat_map(|g| g.early.iter().copied()).collect();
+            early.sort_by_key(|n| (n.pitch, n.start_us)); // stable: ties keep track order
+            keys[..width].par_iter_mut().enumerate().for_each(|(k, key)| {
+                let color = |track: u32| song.color_for(&NoteSegment { start_us: 0, end_us: 0, source: track >> 4,
+                    track: data.midi.track_origin[track as usize >> 4] as u16, channel: track as u8 & 15, pitch: k as u8 });
+                let mut kept = 0;
+                for n in &early[early.partition_point(|n| (n.pitch as usize) < k)..early.partition_point(|n| n.pitch as usize <= k)] {
                     if let Some((first, last)) = grid.rows(n) { key.add(Span { first, last, color: song.color_for(n) }); }
                 }
+                let used: Vec<&Cells> = groups.iter().filter(|g| g.used[k]).collect();
+                let (mut all, mut deep) = (Vec::new(), Vec::new());
+                for row in 0..if used.is_empty() { 0 } else { rows } {
+                    for g in &used {
+                        let mut cell = g.front[row * width + k];
+                        if cell.start == 0 { continue; }
+                        while cell.behind != 0 {
+                            deep.push(cell);
+                            cell = g.more[cell.behind as usize - 1];
+                        }
+                        add_cell(&mut all, cell);
+                        while let Some(cell) = deep.pop() { add_cell(&mut all, cell); }
+                    }
+                    kept += all.len() as u64;
+                    for c in all.drain(..) {
+                        key.add(Span { first: from + row as u64, last: from + c.last as u64, color: color(c.track) });
+                    }
+                }
                 key.run_to(horizon);
+                PROFILE.kept.fetch_add(kept, Ordering::Relaxed);
             });
+            if first { groups.clear(); } // the first step has many times more rows than the others
+            PROFILE.add(Stage::Stack, began);
         });
         read = reach;
         let to = horizon.saturating_sub(BORDER_ROWS);
@@ -320,18 +535,149 @@ fn paint(song: &VisualSong, grid: RowGrid, start: u64, view: u64, ahead: u64, sh
         if first && to < done + view { continue; }
         while done < to {
             let count = (to - done).min(if first { view } else { MAX_STEP_ROWS as u64 }) as usize;
+            let began = Instant::now();
             let mut texels = vec![[0; 4]; count * KEYS];
             crate::decode_pool().install(|| texels.par_chunks_mut(count).zip(&mut keys).for_each(|(cells, key)| key.paint(done, cells)));
+            PROFILE.add(Stage::Paint, began);
             if out.send(Rows { first: done, count, texels }).is_err() { return; }
             (done, first) = (done + count as u64, false);
         }
     }
 }
 
+/// `--benchmark-strip <file> [--from t | --last t] [--to t] [--window seconds] [--rows n]`: the painter flat out,
+/// with no synth, clock or GPU. How much faster than the song it paints, in all and in its slowest
+/// parts, and a hash of the picture.
+pub fn run_from_args() -> bool {
+    use std::hash::Hasher;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(i) = args.iter().position(|a| a == "--benchmark-strip") else { return false };
+    let path = args.get(i + 1).expect("--benchmark-strip needs a file");
+    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
+    let time = |name: &str| value(name).map(|s| crate::bench::parse_time(s).unwrap());
+    let window: f32 = value("--window").map_or(0.17, |s| s.parse().unwrap());
+    let view: u32 = value("--rows").map_or(900, |s| s.parse().unwrap());
+    let data = crate::song::SongData::load(path, 127, &crate::parser::Progress::default()).unwrap();
+    let song = VisualSong::new(data);
+    let grid = RowGrid::new(window, view, 1);
+    let from_end = |s: u64| song.data.tempo.duration_us().saturating_sub(s);
+    let start = grid.row_at(time("--last").map(from_end).or(time("--from")).unwrap_or(0));
+    let end = grid.row_at(time("--to").unwrap_or(song.data.tempo.duration_us()).min(song.data.tempo.duration_us()));
+    assert!(end > start, "nothing to paint");
+    println!("from {:.3} s to {:.3} s", start as f64 * grid.px / 1e6, end as f64 * grid.px / 1e6);
+    let shared = Arc::new(Shared { now: AtomicU64::new(start), stop: AtomicBool::new(false) });
+    let (sender, received) = mpsc::channel();
+    let (theirs, painted) = (shared.clone(), song.clone());
+    PROFILE.take();
+    let began = Instant::now();
+    let painter = std::thread::spawn(move || paint(&painted, grid, start, view as u64, end - start, &theirs, &sender));
+    let (mut picture, mut last, mut steps, mut total) = (Vec::new(), began, Vec::new(), ([0; 3], [0; 2]));
+    let (mut painting, mut from) = (began, start);
+    while let Ok(rows) = received.recv() {
+        let (now, (ns, notes)) = (Instant::now(), PROFILE.take());
+        if picture.is_empty() {
+            // Getting there from the start of the song, which the app has an index for.
+            println!("first rows after {:.0} ms", (now - began).as_secs_f64() * 1e3);
+            (painting, from) = (now, rows.end());
+        } else {
+            steps.push((rows.first, now - last, notes[0]));
+            for (sum, v) in total.0.iter_mut().zip(ns) { *sum += v; }
+            for (sum, v) in total.1.iter_mut().zip(notes) { *sum += v; }
+        }
+        shared.now.store(rows.end().min(end), Ordering::Release);
+        last = now;
+        let done = rows.end() >= end;
+        picture.push(rows);
+        if done { break; }
+    }
+    let wall = painting.elapsed().as_secs_f64();
+    shared.stop.store(true, Ordering::Release);
+    painter.thread().unpark();
+    painter.join().unwrap();
+    let ([read, stack, paint], [notes, kept]) = total;
+    let ms = |ns: u64| ns as f64 / 1e6;
+    let song_s = (end - from) as f64 * grid.px / 1e6;
+    println!("{notes} notes in {song_s:.2} s of song, painted in {wall:.3} s: {:.1} M notes/s, {:.2} x real time",
+        notes as f64 / wall / 1e6, song_s / wall);
+    println!("notes: {notes} read, {kept} may show");
+    println!("stage ms: read={:.1} stack={:.1} paint={:.1}", ms(read), ms(stack), ms(paint));
+    // Whole tenths of a second of song, slowest first.
+    let mut tenths = std::collections::BTreeMap::<u64, (Duration, u64)>::new();
+    for (first, took, read) in steps {
+        let t = tenths.entry((first as f64 * grid.px / 1e5) as u64).or_default();
+        *t = (t.0 + took, t.1 + read);
+    }
+    let mut slow: Vec<_> = tenths.into_iter().collect();
+    slow.sort_by_key(|t| std::cmp::Reverse(t.1.0));
+    for (at, (took, read)) in slow.iter().take(5) {
+        println!("  at {:.1} s: {:.0} ms for 100 ms of song, {:.1} M notes/s", *at as f64 / 10.0, took.as_secs_f64() * 1e3, *read as f64 / 1e5);
+    }
+    // Row by row, so that the hash doesn't depend on how the rows were cut into steps.
+    let mut hash = std::hash::DefaultHasher::new();
+    for rows in &picture {
+        for r in 0..rows.count.min((end - rows.first.min(end)) as usize) {
+            for key in 0..KEYS { hash.write_u32(u32::from_le_bytes(rows.texels[key * rows.count + r])); }
+        }
+    }
+    println!("picture {:016x}", hash.finish());
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::overlapping_song;
+
+    /// Leaving out the notes that never show, in each group and then over all, paints what all notes paint.
+    #[test]
+    fn cells_keep_every_note_that_shows() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rand = move |m: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % m };
+        let grid = RowGrid::new(1.0, 1000, 1); // 1 ms rows
+        let (mut left_out, mut deep) = (0, 0);
+        for round in 0..3000 {
+            let (rows, longest) = (1 + rand(6) as usize, 1 + rand(12));
+            let mut groups: Vec<Cells> = (0..1 + rand(4)).map(|_| Cells::default()).collect();
+            let mut all: Vec<NoteSegment> = Vec::new();
+            for (g, cells) in groups.iter_mut().enumerate() {
+                cells.begin(grid, 10, rows, 128);
+                for track in 0..1 + rand(3) as u32 {
+                    let mut starts: Vec<u64> = (0..rand(12)).map(|_| 9_600 + rand(rows as u64 * 1000 - 200)).collect();
+                    starts.sort();
+                    for start_us in starts {
+                        let n = NoteSegment { start_us, end_us: start_us + rand(longest * 1000), source: g as u32 * 3 + track, track: 0, channel: 0, pitch: 60 };
+                        cells.add(n, grid.rows(&n).unwrap(), std::iter::once(60));
+                        all.push(n);
+                    }
+                }
+                deep = deep.max(cells.more.len());
+                assert!(cells.early.is_empty());
+            }
+            let picture = |notes: Vec<(u64, u64, u32)>| {
+                let mut key = KeyPainter::default();
+                for (first, last, source) in notes { key.add(Span { first, last, color: Color32::from_rgb(source as u8 + 1, 0, 0) }); }
+                key.run_to(100);
+                let mut cells = vec![[0; 4]; 60];
+                key.paint(8, &mut cells);
+                cells
+            };
+            all.sort_by_key(|n| n.start_us); // stable: ties keep track order
+            let everything = all.iter().map(|n| { let (f, l) = grid.rows(n).unwrap(); (f, l, n.source) }).collect();
+            let mut kept = Vec::new();
+            for row in 0..rows {
+                let mut cell = Vec::new();
+                for g in &groups {
+                    let mut chain = vec![g.front[row * 128 + 60]];
+                    while chain.last().unwrap().behind != 0 { chain.push(g.more[chain.last().unwrap().behind as usize - 1]); }
+                    for c in chain.into_iter().rev().filter(|c| c.start != 0) { add_cell(&mut cell, c); }
+                }
+                kept.extend(cell.iter().map(|c| (10 + row as u64, 10 + c.last as u64, c.track >> 4)));
+            }
+            left_out += all.len() - kept.len();
+            assert_eq!(picture(kept), picture(everything), "round {round}");
+        }
+        assert!(left_out > 10_000 && deep > 3, "{left_out} left out, {deep} behind others");
+    }
 
     /// Frames until the view is painted (the painter runs on its own time).
     fn settled(strips: &mut Strips, song: &VisualSong, grid: RowGrid, now: u64, view: usize, ring: usize) -> gpu::Film {
