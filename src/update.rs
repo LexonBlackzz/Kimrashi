@@ -28,6 +28,8 @@ pub(crate) const REPO: &str = "LexonBlackzz/Kimrashi";
 const MAX_SIZE: u64 = 256 << 20;
 const CHECK_EVERY_SECS: u64 = 24 * 3600;
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
+/// Counts up with every build GitHub makes (see .github/workflows/build.yml).
+const BUILD: &str = match option_env!("BUILD") { Some(n) => n, None => "made at home" };
 
 #[derive(Deserialize)]
 struct ApiRelease {
@@ -388,12 +390,12 @@ impl Updater {
             }
             match &self.state {
                 State::Checking { .. } => { ui.label("Checking…"); }
-                State::UpToDate => { ui.label(format!("Up to date ({CURRENT})")); }
+                State::UpToDate => { ui.label(format!("Up to date ({CURRENT}, build {BUILD})")); }
                 State::Available(r) => {
                     if ui.link(format!("{} is available", r.tag)).clicked() { self.window = true; }
                 }
                 State::Failed { error, .. } => { ui.colored_label(egui::Color32::LIGHT_RED, "Check failed").on_hover_text(error); }
-                _ => {}
+                _ => { ui.label(format!("This is {CURRENT}, build {BUILD}")); }
             }
         });
         ui.end_row();
@@ -415,7 +417,7 @@ impl Updater {
             match &self.state {
                 State::Available(r) | State::Failed { release: Some(r), .. } | State::Downloading { release: r, .. } => {
                     ui.heading(format!("Kimrashi {} is available", r.tag.trim_start_matches(['v', 'V'])));
-                    ui.label(format!("You have {CURRENT}."));
+                    ui.label(format!("You have {CURRENT}, build {BUILD}."));
                     egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| { ui.label(&r.notes); });
                     ui.add_space(6.0);
                     if let State::Failed { error, .. } = &self.state {

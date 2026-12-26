@@ -1,0 +1,60 @@
+# Every push is tested and built. What is on main can be downloaded from the release "latest-build", which is
+# replaced each time. It is a prerelease, so the updater in Kimrashi doesn't offer it: builds aren't signed
+# (see release.ps1).
+name: build
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+        working-directory: Kimrashi
+    steps:
+      # Side by side, as Cargo.toml expects them.
+      - uses: actions/checkout@v7
+        with:
+          path: Kimrashi
+          fetch-depth: 0 # all commits, to count them
+      - uses: actions/checkout@v7
+        with:
+          repository: LexonBlackzz/FLPKit
+          path: flparser
+      - uses: actions/checkout@v7
+        with:
+          repository: LexonBlackzz/midz
+          path: github/midz
+      - run: echo "BUILD=$(($(git rev-list --count HEAD) + 100))" >> "$GITHUB_ENV"
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kimrashi.exe
+          path: Kimrashi/target/release/kimrashi.exe
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency: publish
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          name: kimrashi.exe
+          path: out
+      - run: |
+          n=$(($(git rev-list --count HEAD) + 100))
+          gh release delete latest-build --yes --cleanup-tag || true
+          gh release create latest-build out/kimrashi.exe --prerelease --target "$GITHUB_SHA" --title "Build $n" --notes "$(git log -1 --format='%s')
+
+          Built automatically from ${GITHUB_SHA::7}."
