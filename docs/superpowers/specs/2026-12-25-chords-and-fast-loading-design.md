@@ -305,6 +305,41 @@ Differences from the plan above:
   without a reader thread (weak PCs, rendering to a file).
 - A page entry counts up to 64 copies of its keys, so copies cost next to nothing when notes are skipped.
 
+Measured with nothing else running (2026-12-26). Loading includes unpacking, with the file in Windows' cache. "Packed" includes
+tempo changes from now on, before only notes:
+
+| | Load, s | Packed, MB | Peak, MB | After loading, MB |
+|---|---|---|---|---|
+| The Nuker 2 | 0.48 -> 0.19 | 91 -> 18 | 253 -> 162 | 104 -> 26 |
+| The Nuker 3 F3 | 1.46 -> 0.81 | 182 -> 36 | 503 -> 408 | 215 -> 51 |
+| Nuker 3 Community Merge | 0.76 -> 0.50 | 171 -> 119 | 480 -> 408 | 207 -> 130 |
+| The Nuker 4 | 5.2 -> 2.6 | 62 -> 4 | 1140 -> 701 | 75 -> 13 |
+| The Nuker 4 F2A | 17.6 -> 6.5 | 404 -> 27 | 3151 -> 1536 | 433 -> 38 |
+| DYHTM | 5.1 -> 3.0 | 221 -> 98 | 862 -> 1105 | 233 -> 108 |
+| Funky Stars | 10.1 -> 9.5 | 121 -> 79 | 376 -> 554 | 137 -> 92 |
+| gold2 | 10.0 -> 8.4 | 36 -> 109 | 1161 -> 804 | 842 -> 124 |
+| Septette | 42.7 -> 37.9 | 26 -> 18 | 409 -> 393 | 101 -> 30 |
+| Hypernova | 0.24 -> 0.10 | 21 -> 20 | 59 -> 112 | 29 -> 27 |
+| M.U.L.E. | 0.24 -> 0.13 | 18 -> 6 | 64 -> 199 | 27 -> 22 |
+| all 105 in `Curated` | 9.9 -> 5.3 | 673 -> 258 | | |
+
+On 4 and on 2 slow cores songs load 1.5 to 2.2 times as fast as before.
+
+Playing as fast as it can, on P-cores, in million notes per second:
+
+| | Nothing skipped | Every note skipped | No reader thread |
+|---|---|---|---|
+| Hypernova | 97 -> 151 | 128 -> 200 | 57 -> 89 |
+| The Nuker 2 | 174 -> 288 | 317 -> 569 | 117 -> 198 |
+| The Nuker 3 F3 (1:00-1:30) | 88 -> 246 | 124 -> 360 | 75 -> 248 |
+| F2A (1:00-1:30) | 172 -> 298 | 247 -> 2460 | 135 -> 282 |
+| M.U.L.E. | 208 -> 227 | 445 -> 535 | 134 -> 156 |
+| Funky Stars (2:11-2:15) | 278 -> 291 | 477 -> 408 | 161 -> 157 |
+| DYHTM (1:00-1:30) | 140 -> 142 | 219 -> 183 | 93 -> 85 |
+| Metal Crusher | 200 -> 197 | 380 -> 312 | 131 -> 121 |
+| gold2's end | 85 -> 82 | 158 -> 126 | 67 -> 49 |
+| Septette (1:00-1:06) | 232 -> 196 | 331 -> 286 | 134 -> 156 |
+
 Goals that are missed:
 
 - **Memory:** F2A has 27 MB, not 22-24, The Nuker 4 has 4.1, not 3.2. About every second join doesn't get back in step with what one
@@ -313,5 +348,5 @@ Goals that are missed:
   uses any more to be dropped at the end.
 - **Peak while loading:** songs under about 1 GB need up to 130 MB more than before, for the buffers of 20 threads. DYHTM and Funky Stars
   need more, too: more of them is unpacked ahead.
-- **Skipping every note of gold2** is about 15% slower than before. It has 1.2 notes per chord, so there is nothing to gain. With nothing
-  skipped it is as fast as before.
+- **Playing** is 13-21% slower than before when every note is skipped on Funky Stars, DYHTM, Metal Crusher, Septette and gold2, Septette also
+  with nothing skipped (16%), and gold2 without a reader thread (27%). They have few notes per chord, or a few notes each on thousands of tracks.
