@@ -300,6 +300,9 @@ Differences from the plan above:
   at 400 now.
 - Every track has a reader of its own while playing, 64 bytes for most. Sharing 4,096 of them made Septette, with 60,300 tracks,
   over 3 times slower to play, and Funky Stars 2.4 times.
+- A page that gets fuller than it looked is kept, up to 4 times. Throwing it away for a shorter one was free before, but now every track
+  in it is read again from the start of a chunk. With a full tick after each quiet one, as in Septette, that was 10 times slower
+  without a reader thread (weak PCs, rendering to a file).
 - A page entry counts up to 64 copies of its keys, so copies cost next to nothing when notes are skipped.
 
 Goals that are missed:

@@ -10,10 +10,14 @@ use super::*;
 /// Ticks a page covers at most.
 pub(super) const SPAN_MOST: u64 = 1 << 14;
 /// Notes wanted in the first page, which the engine waits for, and in the later ones. A page
-/// may have up to twice as many. (Bigger ones don't stay in the cache between the thread that
-/// makes them and the one that plays them, and are slower.)
+/// may have up to twice as many, or `FULL_MOST` times that if it gets fuller than it looked. (Bigger
+/// ones don't stay in the cache between the thread that makes them and the one that plays them, and
+/// are slower.)
 pub(super) const NOTES_FIRST: usize = 4_096;
 pub(super) const NOTES_MOST: usize = 16_384;
+/// How much fuller than wanted a page may get before it is thrown away for a shorter one. That is dear: each of its
+/// tracks is read again from the start of a chunk, and full ticks between quiet ones would do it all the time.
+const FULL_MOST: usize = 4;
 /// Pages the reader thread may be ahead.
 pub(super) const PAGES_AHEAD: usize = 8;
 /// Pages between two looks at every track (see `Maker::soon`).
@@ -122,6 +126,8 @@ impl Maker {
         }
         if records < self.want / 2 {
             self.span = (self.span * 2).min(SPAN_MOST);
+        } else if records > 2 * self.want {
+            self.span = (self.span / 2).max(1);
         }
         self.want = (self.want * 2).min(self.most);
         true
@@ -139,6 +145,7 @@ impl Maker {
         let end = page.first.saturating_add(self.span);
         // (With a bulk run on top the buffers stay within a power of two, so they don't double.)
         let limit = 2 * self.want.max(16) - 16;
+        let most = if self.span > 1 { FULL_MOST * limit } else { limit };
         // No more entries or keys than records, and 16 keys are written at a time.
         page.entries.reserve(limit + 16);
         page.keys.resize(limit + 48, 0);
@@ -187,9 +194,9 @@ impl Maker {
                     }
                     Moment::Other(Record::Note { .. }) => unreachable!("notes come as chords"),
                 }
-                records <= limit
+                records <= most
             });
-            if records > limit {
+            if records > most {
                 if self.span == 1 {
                     break;
                 }
@@ -395,7 +402,7 @@ mod tests {
                 assert!(in_order(&got) == in_order(&want_list), "{name}, {want}..{most}");
                 for page in &pages {
                     assert!(page.entries.iter().all(|e| (e.tick as u64) < SPAN_MOST));
-                    assert!(records(page) <= 2 * most.max(16) + most_at_once, "{} records in a page", records(page));
+                    assert!(records(page) <= FULL_MOST * 2 * most.max(16) + most_at_once, "{} records in a page", records(page));
                 }
             }
         }
@@ -407,7 +414,32 @@ mod tests {
         let carried_on = pages.windows(2).filter(|w| last(&w[0]) == w[1].first).count();
         assert!(carried_on >= 50, "{carried_on}");
         // A page is only as full as it can be when there is no way to make it shorter.
-        assert!(pages.iter().all(|p| records(p) <= 1_984 || last(p) == p.first));
+        assert!(pages.iter().all(|p| records(p) <= FULL_MOST * 1_984 || last(p) == p.first));
+    }
+
+    #[test]
+    fn a_full_tick_after_a_quiet_one_shares_its_page() {
+        // 100 tracks: a tick with a note of each, then one with 30 of each, and so on. (Reading the two, throwing
+        // them away for being too many, and reading the first alone took ten times as long on Septette.)
+        let mut trk = vec![];
+        for _ in 0..200 {
+            trk.extend([1, 0x90, 1, 100, 0, 0x80, 1, 0, 1, 0x90, 10, 100]);
+            trk.extend((11..40u8).flat_map(|k| [0, k, 100]));
+            trk.extend((10..40u8).flat_map(|k| [0, k, 0]));
+        }
+        let mut file = b"MThd\0\0\0\x06\0\x01\0\x64\0\x60".to_vec();
+        for _ in 0..100 {
+            file.extend(b"MTrk");
+            file.extend((trk.len() as u32).to_be_bytes());
+            file.extend(&trk);
+        }
+        let path = super::super::tests::temp_mid("full_ticks");
+        std::fs::write(&path, file).unwrap();
+        let song = SongData::load(&path, 127, &Default::default()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let pages = pages(&song, 1_000, 1_000);
+        assert_eq!(pages.iter().map(records).sum::<usize>(), 200 * 100 * 31);
+        assert!(pages.len() < 450, "{} pages", pages.len()); // (600 if each full tick is read alone)
     }
 
     /// 300 tracks of ten notes, each starting 500 ticks after the one before, but every
