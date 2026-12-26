@@ -147,9 +147,9 @@ impl Read for RarEntry<'_> {
     }
 }
 
-/// Threads unpacking a midz. Each needs about 350 MB while it works, and the parser keeps
-/// only so many busy.
-const MIDZ_THREADS: usize = 4;
+/// Threads unpacking a midz: a fast one, or one packed with `-m`. As many blocks (64 MB unless packed
+/// with another size) are in memory, and for `-m` about 350 MB more each.
+const MIDZ_THREADS: [usize; 2] = [2, 4];
 
 /// A file of a midz archive, unpacked on other threads (see `midz::Reader`), without the tracks
 /// its index says are repeats.
@@ -176,13 +176,17 @@ impl Source for MidzEntry<'_> {
     fn copy_of(&mut self, track: usize) -> Option<(usize, u64)> {
         self.tracks.get(track).filter(|t| t.same_as != track).map(|t| (t.same_as, t.len))
     }
+
+    fn held_max(&self) -> u64 {
+        64 << 20 // (its blocks are held already)
+    }
 }
 
-/// The (number, name, size) of each file in the midz at `path`, from its index.
-fn midz_files(path: &Path) -> Result<Vec<(usize, String, u64)>, ParseError> {
+/// Whether the midz at `path` is a fast one, and the (number, name, size) of each file in it, from its index.
+fn midz_files(path: &Path) -> Result<(bool, Vec<(usize, String, u64)>), ParseError> {
     let ix = midz::Index::read(&mut BufReader::new(File::open(path)?)).map_err(err)?;
     let size = |units: &[u32]| units.iter().map(|&u| ix.units[u as usize].len as u64).sum();
-    Ok(ix.files.iter().enumerate().map(|(i, (name, units))| (i, name.clone(), size(units))).collect())
+    Ok((ix.fast, ix.files.iter().enumerate().map(|(i, (name, units))| (i, name.clone(), size(units))).collect()))
 }
 
 /// Unpack the entry `target` of the rar at `path` into `out`, ending with the error if there
@@ -325,6 +329,10 @@ impl Source for Prefixed<'_> {
         self.rest.copy_of(track)
     }
 
+    fn held_max(&self) -> u64 {
+        self.rest.held_max()
+    }
+
     fn late_copies(&mut self) -> Vec<(u64, u64)> {
         self.rest.late_copies()
     }
@@ -388,7 +396,7 @@ fn entries(path: &Path) -> Result<Vec<(String, u64)>, ParseError> {
                 }
             }
         }
-        Some(Kind::Midz) => out.extend(midz_files(path)?.into_iter().map(|(_, name, size)| (name, size))),
+        Some(Kind::Midz) => out.extend(midz_files(path)?.1.into_iter().map(|(_, name, size)| (name, size))),
         _ => {}
     }
     Ok(out)
@@ -1319,8 +1327,9 @@ impl<'a> Ctx<'a> {
             }
             Kind::Midz => {
                 self.layer("midz");
-                let file = pick(midz_files(path)?, self.wanted(depth).as_deref())?;
-                let threads = std::thread::available_parallelism().map_or(MIDZ_THREADS, |n| n.get().min(MIDZ_THREADS));
+                let (fast, files) = midz_files(path)?;
+                let file = pick(files, self.wanted(depth).as_deref())?;
+                let threads = MIDZ_THREADS[!fast as usize];
                 let (inner, tracks) = midz::Reader::unique(BufReader::new(File::open(path)?), file, threads).map_err(err)?;
                 let packed = std::fs::metadata(path)?.len();
                 self.stream(Box::new(MidzEntry { inner, tracks, done: 0, packed, progress: self.progress }), depth + 1)

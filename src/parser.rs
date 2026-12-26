@@ -66,6 +66,12 @@ pub trait Source: Read {
         None
     }
 
+    /// Most raw bytes to hold while they wait to be packed. (A source that is quick to give more can do
+    /// with less.)
+    fn held_max(&self) -> u64 {
+        LOADING_MAX
+    }
+
     /// At the end of the file: copies counted while reading on, as (the `start` of a track
     /// given to `extra_copies`, how many more copies of it there were).
     fn late_copies(&mut self) -> Vec<(u64, u64)> {
@@ -91,6 +97,10 @@ impl<S: Source + ?Sized> Source for Box<S> {
 
     fn copy_of(&mut self, track: usize) -> Option<(usize, u64)> {
         (**self).copy_of(track)
+    }
+
+    fn held_max(&self) -> u64 {
+        (**self).held_max()
     }
 
     fn xz_runs(&mut self) -> Option<Vec<(Vec<u8>, u64)>> {
@@ -324,7 +334,8 @@ impl MidiFile {
     /// tracks while others pack them. Only a few raw bytes are in memory at a time: a big track
     /// is packed in pieces as they come.
     pub(crate) fn parse_stream(r: impl Source, vel_levels: u8, progress: &Progress) -> Result<Self, ParseError> {
-        Self::parse_stream_with(r, vel_levels, SIZES, HOT_MAX, LOADING_MAX, rayon::current_num_threads(), progress)
+        let held_max = r.held_max();
+        Self::parse_stream_with(r, vel_levels, SIZES, HOT_MAX, held_max, rayon::current_num_threads(), progress)
     }
 
     fn parse_stream_with(mut r: impl Source, vel_levels: u8, sizes: Sizes, hot_max: usize, held_max: u64, threads: usize, progress: &Progress) -> Result<Self, ParseError> {
