@@ -5,7 +5,7 @@ use std::path::Path;
 
 use rayon::prelude::*;
 
-use pieces::{Buffer, Bytes, Crew, Sizes, SIZES};
+use pieces::{Buffer, Held, Bytes, Crew, Sizes, SIZES};
 
 use crate::tempo::Tempos;
 
@@ -52,24 +52,12 @@ pub trait Source: Read {
         0
     }
 
-    /// Track `track` of the file is next. If the source knows it to be identical to an earlier one,
-    /// it leaves out its bytes and says which, and how long the track is (with its 8-byte header).
-    fn copy_of(&mut self, _track: usize) -> Option<(usize, u64)> {
-        None
-    }
-
     /// A source not yet read that is xz streams, each stream repeated a number of times
     /// in a row, can hand over one copy of each stream and its count, so that the
     /// repeats need not be produced and read. (Nothing is consumed: `None` leaves the
     /// source as it was.)
     fn xz_runs(&mut self) -> Option<Vec<(Vec<u8>, u64)>> {
         None
-    }
-
-    /// Most raw bytes to hold while they wait to be packed. (A source that is quick to give more can do
-    /// with less.)
-    fn held_max(&self) -> u64 {
-        LOADING_MAX
     }
 
     /// At the end of the file: copies counted while reading on, as (the `start` of a track
@@ -93,14 +81,6 @@ impl<R: Read> Source for Plain<R> {}
 impl<S: Source + ?Sized> Source for Box<S> {
     fn extra_copies(&mut self, start: u64, end: u64) -> u64 {
         (**self).extra_copies(start, end)
-    }
-
-    fn copy_of(&mut self, track: usize) -> Option<(usize, u64)> {
-        (**self).copy_of(track)
-    }
-
-    fn held_max(&self) -> u64 {
-        (**self).held_max()
     }
 
     fn xz_runs(&mut self) -> Option<Vec<(Vec<u8>, u64)>> {
@@ -334,8 +314,7 @@ impl MidiFile {
     /// tracks while others pack them. Only a few raw bytes are in memory at a time: a big track
     /// is packed in pieces as they come.
     pub(crate) fn parse_stream(r: impl Source, vel_levels: u8, progress: &Progress) -> Result<Self, ParseError> {
-        let held_max = r.held_max();
-        Self::parse_stream_with(r, vel_levels, SIZES, HOT_MAX, held_max, rayon::current_num_threads(), progress)
+        Self::parse_stream_with(r, vel_levels, SIZES, HOT_MAX, LOADING_MAX, rayon::current_num_threads(), progress)
     }
 
     fn parse_stream_with(mut r: impl Source, vel_levels: u8, sizes: Sizes, hot_max: usize, held_max: u64, threads: usize, progress: &Progress) -> Result<Self, ParseError> {
@@ -374,16 +353,6 @@ impl MidiFile {
             // The header's count is a minimum (see `open_and_parse`): the end of the
             // stream ends the file, and what isn't a track after the count is ignored.
             while !crew.stop.load(std::sync::atomic::Ordering::Relaxed) {
-                if let Some((first, len)) = r.copy_of(i) {
-                    progress.add(0)?; // (nothing is read that would see a cancel)
-                    // (the one it is like may be a copy itself, found below)
-                    let first = copies.binary_search_by_key(&first, |c: &(usize, usize)| c.0).map_or(first, |at| copies[at].1);
-                    file_bytes += len;
-                    progress.track_done(len.saturating_sub(8), 1, crew.notes_of(first));
-                    copies.push((i, first));
-                    i += 1;
-                    continue;
-                }
                 let extra = i >= num_tracks as usize;
                 let mut h = [0u8; 8];
                 let mut first = [0u8; 1];
@@ -421,7 +390,7 @@ impl MidiFile {
                         let mut bytes = free_rx.try_recv().unwrap_or_default();
                         bytes.clear();
                         bytes.extend_from_slice(&hot[..len]);
-                        let bytes = std::sync::Arc::new(Buffer { bytes, budget: &budget, free: Some(&free_tx) });
+                        let bytes = Held::Buffer(std::sync::Arc::new(Buffer { bytes, budget: &budget, free: Some(&free_tx) }));
                         feed.track(i, len, || Bytes::Held(vec![bytes.clone()], 0));
                     }
                 }
@@ -450,18 +419,77 @@ impl MidiFile {
         progress.add(0)?; // (if it was cancelled, that is why)
         // A track that failed says why. What the reader found wrong comes after it in the file.
         let (copies, mut packed) = done?;
-        let copies: Vec<_> = copies?.into_iter().map(|(i, first)| {
-            let at = packed.binary_search_by_key(&first, |t| t.0).expect("the first of its kind is packed");
-            (i, packed[at].1.copy(first))
-        }).collect();
-        packed.extend(copies);
+        add_copies(&mut packed, copies?);
         drop(crew);
-        packed.sort_unstable_by_key(|t| t.0);
         let repeats: HashMap<usize, u64> = repeats.into_iter().collect();
         let packed: Vec<_> = packed.into_iter().map(|(i, t)| (i as u32, 1 + repeats.get(&i).unwrap_or(&0), t)).collect();
         // (a header can undercount: the last track read says how many there were)
         let tracks = packed.last().map_or(0, |(i, copies, _)| (*i as u64 + copies) as usize).max(num_tracks as usize);
         Ok(Self::assemble(division, tracks, packed, dedup, file_bytes, parse_start.elapsed()).with_smpte_tempo(&hdr))
+    }
+
+    /// Parse a MIDI file in a midz archive, whose index says where its `tracks` are and which are copies
+    /// of an earlier one: `r` leaves those out. `head` is the MThd. The other threads read the
+    /// unpacked blocks themselves. `packed`: the archive's size, which `progress` counts up to.
+    pub(crate) fn parse_midz(head: &[u8], r: midz::Reader, tracks: &[midz::Track], packed: u64, vel_levels: u8, progress: &Progress) -> Result<Self, ParseError> {
+        Self::parse_midz_with(head, r, tracks, packed, vel_levels, SIZES, rayon::current_num_threads(), progress)
+    }
+
+    fn parse_midz_with(head: &[u8], mut r: midz::Reader, tracks: &[midz::Track], packed: u64, vel_levels: u8, sizes: Sizes, threads: usize, progress: &Progress) -> Result<Self, ParseError> {
+        let hdr = head.first_chunk::<14>().filter(|h| h.starts_with(b"MThd")).ok_or("Not a MIDI file (invalid MThd header)")?;
+        let (num_tracks, division) = parse_header(hdr)?;
+        progress.tracks_total.store(num_tracks as u64, std::sync::atomic::Ordering::Relaxed);
+        let parse_start = std::time::Instant::now();
+        let mut file_bytes = 14u64;
+        // Progress is counted by what came out, up to the archive's size.
+        let (mut out, all) = (head.len() as u64, r.len.max(1));
+        let at = |out: u64| (out as u128 * packed as u128 / all as u128) as u64;
+        progress.add(at(out))?;
+        let mut unit = || -> Result<midz::Piece, ParseError> {
+            let p = r.unit().map_err(|e| e.to_string())?.ok_or("Truncated MIDI file")?;
+            progress.add(at(out + p.len() as u64) - at(out))?;
+            out += p.len() as u64;
+            Ok(p)
+        };
+        let dedup = Dedup::new();
+        let crew = Crew::new(&dedup, vel_levels, sizes, None, None, progress);
+        let done = crew.with(threads, |feed| -> Result<Vec<(usize, usize)>, ParseError> {
+            let mut copies = Vec::new();
+            let mut i = 0;
+            // The header's count is a minimum, and what isn't a track after it is ignored (see `open_and_parse`).
+            while i < tracks.len() && !crew.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let t = &tracks[i];
+                if t.same_as != i {
+                    progress.add(0)?; // (fails once cancelled)
+                    progress.track_done(t.len.saturating_sub(8), 1, crew.notes_of(t.same_as));
+                    copies.push((i, t.same_as));
+                } else {
+                    let first = unit()?;
+                    let extra = i >= num_tracks as usize;
+                    let Some(h) = first.first_chunk::<8>() else {
+                        if extra { break } else { return Err("Truncated MIDI file".into()) }
+                    };
+                    if &h[..4] != b"MTrk" {
+                        if extra { break } else { return Err("Invalid MTrk header".into()) }
+                    }
+                    let len = u32::from_be_bytes([h[4], h[5], h[6], h[7]]) as u64;
+                    if len + 8 != t.len {
+                        return Err("Truncated MIDI file".into());
+                    }
+                    crew.units(feed, i, len as usize, first.skip(8), &mut unit)?;
+                }
+                file_bytes += t.len;
+                i += 1;
+            }
+            if i < num_tracks as usize { Err("Truncated MIDI file".into()) } else { Ok(copies) }
+        });
+        progress.add(0)?; // (if it was cancelled, that is why)
+        let (copies, mut packed) = done?;
+        add_copies(&mut packed, copies?);
+        drop(crew);
+        let tracks = packed.last().map_or(0, |t| t.0 + 1);
+        let packed = packed.into_iter().map(|(i, t)| (i as u32, 1, t)).collect();
+        Ok(Self::assemble(division, tracks, packed, dedup, file_bytes, parse_start.elapsed()).with_smpte_tempo(hdr))
     }
 
     /// A MIDI given as its tracks' data (what follows each "MTrk" and length), each read
@@ -641,6 +669,16 @@ impl PackedTrack {
     fn copy(&self, no: usize) -> Self {
         PackedTrack { same_as: Some(no as u32), refs: Vec::new(), tempos: self.tempos.clone(), ..*self }
     }
+}
+
+/// Put the copies of packed tracks, (track, the first one like it), among them.
+fn add_copies(packed: &mut Vec<(usize, PackedTrack)>, copies: Vec<(usize, usize)>) {
+    let copies: Vec<_> = copies.into_iter().map(|(i, first)| {
+        let at = packed.binary_search_by_key(&first, |t| t.0).expect("the first of its kind is packed");
+        (i, packed[at].1.copy(first))
+    }).collect();
+    packed.extend(copies);
+    packed.sort_unstable_by_key(|t| t.0);
 }
 
 /// Caps raw track bytes held in memory at once while loading (a single larger track

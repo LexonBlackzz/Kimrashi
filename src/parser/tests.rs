@@ -575,3 +575,71 @@ fn smpte_division_is_a_fixed_speed() {
     assert!(parse_header(&hdr([0xE7, 0])).is_err());
     assert_eq!(smpte_tempo(&hdr([1, 0xE0])), None);
 }
+
+/// Load a file's bytes from a midz archive with blocks of `block` bytes, `unpackers` of them at a time.
+fn load_midz(file: &[u8], block: usize, unpackers: usize, sizes: Sizes, threads: usize) -> Result<MidiFile, ParseError> {
+    let mut packed = Vec::new();
+    midz::pack(vec![("a.mid".into(), Box::new(file) as Box<dyn Read>)], &mut packed, block, 4, true, &|_| ()).unwrap();
+    let size = packed.len() as u64;
+    let (mut r, tracks) = midz::Reader::unique(std::io::Cursor::new(packed), 0, unpackers).unwrap();
+    let head = r.unit().unwrap().unwrap().to_vec();
+    let progress = Progress::default();
+    let m = MidiFile::parse_midz_with(&head, r, &tracks, size, 127, sizes, threads, &progress)?;
+    assert_eq!(progress.bytes.load(Relaxed), size);
+    Ok(m)
+}
+
+#[test]
+fn tracks_are_read_from_midz_blocks_however_they_are_cut() {
+    let mut rng = Rng(99);
+    let tracks = [400, 3, 900, 0].map(|events| random_track(&mut rng, events));
+    let order = [0, 1, 2, 0, 3, 2, 1, 0];
+    let raw: Vec<&[u8]> = order.iter().map(|&t| &tracks[t].0[..]).collect();
+    let file = file_of(&raw);
+    let want = load(&file, SIZES, HOT_MAX, 2).unwrap();
+    // (Blocks of a few events: a piece of a track is in many of them, and all wait for each other.)
+    for (block, unpackers) in [(64, 1), (64, 3), (1000, 1), (5000, 2), (1 << 20, 1)] {
+        for (sizes, threads) in [(SIZES, 2), (pieces_of(50), 1), (pieces_of(50), 5), (pieces_of(3000), 3)] {
+            let what = format!("blocks of {block}, {unpackers} at once, {sizes:?}, {threads} threads");
+            let m = load_midz(&file, block, unpackers, sizes, threads).unwrap();
+            for (i, &t) in order.iter().enumerate() {
+                same(&decode(&m, i), &tracks[t].1.records, &format!("track {i}, {what}"));
+            }
+            assert_eq!((m.note_count, m.file_bytes, m.end_tick, m.note_tracks), (want.note_count, want.file_bytes, want.end_tick, want.note_tracks), "{what}");
+            assert_eq!((&m.tempos, &m.track_origin, &m.track_copies, m.source_tracks), (&want.tempos, &want.track_origin, &want.track_copies, want.source_tracks), "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_damaged_track_in_a_midz_ends_the_load() {
+    let good = [0, 0x90, 60, 64, 1, 0x80, 60, 0].repeat(20_000);
+    let mut bad = good.clone();
+    bad[80_000] = 0;
+    bad[80_001] = 0xF5;
+    let (file, short) = (file_of(&[&good, &bad, &good[8..]]), file_of(&[&good, &good[8..]]));
+    for (block, unpackers) in [(5000, 1), (1 << 20, 2)] {
+        assert_eq!(load_midz(&file, block, unpackers, pieces_of(5000), 4).err().unwrap().0, "Unknown MIDI status byte: 0xF5");
+        assert_eq!(load_midz(&short[..short.len() - 9], block, unpackers, SIZES, 4).err().unwrap().0, "Truncated MIDI file");
+    }
+}
+
+#[test]
+fn a_long_sysex_over_a_cut_keeps_its_bytes() {
+    let payload: Vec<u8> = (0..20_000u32).map(|i| (i * 7 + i / 128 & 127) as u8).collect();
+    let mut raw = [0, 0x90, 60, 64, 1, 0x80, 60, 0].repeat(300);
+    raw.extend([0, 0xF0]);
+    put_vlv(&mut raw, payload.len() as u64);
+    raw.extend(&payload);
+    raw.extend([0, 0x90, 60, 64, 1, 0x80, 60, 0].repeat(3000));
+    let file = file_of(&[&raw]);
+    let check = |m: MidiFile, what: &str| {
+        let (at, len) = m.track(0).records().find_map(|(_, r)| match r { Record::Sysex { at, len, .. } => Some((at, len)), _ => None }).unwrap();
+        assert!(m.sysex(at, len) == payload, "{what}");
+        assert_eq!(m.note_count, 3300);
+    };
+    for piece in [2000, 2500, 5000] {
+        check(load_midz(&file, 3000, 2, pieces_of(piece), 3).unwrap(), &format!("midz, {piece}"));
+        check(load(&file, pieces_of(piece), 0, 3).unwrap(), &format!("stream, {piece}"));
+    }
+}

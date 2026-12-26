@@ -62,7 +62,27 @@ pub(super) enum Bytes<'a> {
     /// In the crew's file, from here on.
     OnDisk(u64),
     /// In these buffers, one after another, the first of which begins at this byte of the track.
-    Held(Vec<Arc<Buffer<'a>>>, usize),
+    Held(Vec<Held<'a>>, usize),
+}
+
+/// Some bytes in memory.
+#[derive(Clone)]
+pub(super) enum Held<'a> {
+    Buffer(Arc<Buffer<'a>>),
+    /// Of an unpacked midz block, which is in memory until all of it is packed.
+    Block(midz::Piece),
+    Copy(Arc<[u8]>),
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Held::Buffer(b) => &b.bytes,
+            Held::Block(b) => b,
+            Held::Copy(b) => b,
+        }
+    }
 }
 
 /// Bytes in memory that count in a budget until nobody needs them. Then the buffer is handed back.
@@ -266,7 +286,7 @@ impl<'a> Crew<'a> {
             }
             got += have;
             if have > 0 {
-                buffers.push_back(Arc::new(Buffer { bytes, budget, free: Some(spare.0) }));
+                buffers.push_back(Held::Buffer(Arc::new(Buffer { bytes, budget, free: Some(spare.0) })));
             }
             let over = have < want || len == Some(got);
             if track.is_none() {
@@ -294,6 +314,43 @@ impl<'a> Crew<'a> {
                 return Ok(got);
             }
         }
+    }
+
+    /// Hand over a track of `len` bytes that comes as units of a midz archive: `first`, and what `next`
+    /// gives. Whoever packs a piece of it reads the unpacked blocks.
+    pub fn units(&self, feed: &Feed<'_, '_, 'a>, no: usize, len: usize, first: midz::Piece, next: &mut dyn FnMut() -> Result<midz::Piece, ParseError>) -> Result<(), ParseError> {
+        let pieces = self.sizes.pieces(len);
+        let track = (pieces > 1).then(|| self.big(no, len));
+        // What the next piece needs: from byte `from` of the track on, up to `got`.
+        let (mut held, mut from, mut got) = (vec![Held::Block(first)], 0, 0);
+        got += held[0].len();
+        for k in 0..pieces {
+            let begin = k * self.sizes.piece;
+            let end = if pieces == 1 { len } else { len.min(begin + self.sizes.reach()) };
+            while got < end {
+                // The next unit may be in a block that only comes when the ones before are dropped.
+                let mut rest = Vec::with_capacity(end - begin);
+                for h in std::mem::take(&mut held) {
+                    let skip = begin.saturating_sub(from).min(h.len());
+                    rest.extend_from_slice(&h[skip..]);
+                    from += h.len();
+                }
+                from = got - rest.len();
+                held.push(Held::Copy(rest.into()));
+                let unit = next()?;
+                got += unit.len();
+                held.push(Held::Block(unit));
+            }
+            let bytes = Bytes::Held(held.clone(), from);
+            match &track {
+                Some(track) => feed.piece(track, k, bytes),
+                None => feed.job(Job::Whole { no, len, bytes }),
+            }
+            while held.len() > 1 && from + held[0].len() <= begin + self.sizes.piece {
+                from += held.remove(0).len();
+            }
+        }
+        Ok(())
     }
 
     fn big(&self, no: usize, len: usize) -> Arc<Big<'a>> {
@@ -364,10 +421,11 @@ impl<'a> Crew<'a> {
             Bytes::Held(buffers, first) => {
                 let mut skip = from - first;
                 for b in buffers {
-                    let b = &b.bytes[skip.min(b.bytes.len())..];
+                    let before = skip.min(b.len());
+                    skip -= before;
+                    let b = &b[before..];
                     let n = b.len().min(out.len());
                     out.split_off_mut(..n).unwrap().copy_from_slice(&b[..n]);
-                    skip = 0;
                 }
                 assert!(out.is_empty(), "a piece without all its bytes");
             }

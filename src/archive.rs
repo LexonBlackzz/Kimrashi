@@ -149,13 +149,11 @@ impl Read for RarEntry<'_> {
 
 /// Threads unpacking a midz: a fast one, or one packed with `-m`. As many blocks (64 MB unless packed
 /// with another size) are in memory, and for `-m` about 350 MB more each.
-const MIDZ_THREADS: [usize; 2] = [2, 4];
+const MIDZ_THREADS: [usize; 2] = [3, 4];
 
-/// A file of a midz archive, unpacked on other threads (see `midz::Reader`), without the tracks
-/// its index says are repeats.
+/// A file of a midz archive that isn't a MIDI (but something compressed), unpacked on other threads.
 struct MidzEntry<'a> {
     inner: midz::Reader,
-    tracks: Vec<midz::Track>,
     done: u64,
     /// The archive's size, which `progress` counts up to.
     packed: u64,
@@ -169,16 +167,6 @@ impl Read for MidzEntry<'_> {
         self.progress.add(at(self.done + n as u64) - at(self.done))?;
         self.done += n as u64;
         Ok(n)
-    }
-}
-
-impl Source for MidzEntry<'_> {
-    fn copy_of(&mut self, track: usize) -> Option<(usize, u64)> {
-        self.tracks.get(track).filter(|t| t.same_as != track).map(|t| (t.same_as, t.len))
-    }
-
-    fn held_max(&self) -> u64 {
-        64 << 20 // (its blocks are held already)
     }
 }
 
@@ -323,14 +311,6 @@ impl Source for Prefixed<'_> {
     // `rest` counts bytes from the start of the whole stream, head included.
     fn extra_copies(&mut self, start: u64, end: u64) -> u64 {
         self.rest.extra_copies(start, end)
-    }
-
-    fn copy_of(&mut self, track: usize) -> Option<(usize, u64)> {
-        self.rest.copy_of(track)
-    }
-
-    fn held_max(&self) -> u64 {
-        self.rest.held_max()
     }
 
     fn late_copies(&mut self) -> Vec<(u64, u64)> {
@@ -1330,9 +1310,16 @@ impl<'a> Ctx<'a> {
                 let (fast, files) = midz_files(path)?;
                 let file = pick(files, self.wanted(depth).as_deref())?;
                 let threads = MIDZ_THREADS[!fast as usize];
-                let (inner, tracks) = midz::Reader::unique(BufReader::new(File::open(path)?), file, threads).map_err(err)?;
                 let packed = std::fs::metadata(path)?.len();
-                self.stream(Box::new(MidzEntry { inner, tracks, done: 0, packed, progress: self.progress }), depth + 1)
+                let open = || File::open(path).map(BufReader::new);
+                let (mut song, tracks) = midz::Reader::unique(open()?, file, threads).map_err(err)?;
+                if let Some(head) = song.unit().map_err(err)?.filter(|h| h.len() == 14 && h.starts_with(b"MThd")) {
+                    let head = head.to_vec(); // (the block it is in must not wait for it)
+                    return MidiFile::parse_midz(&head, song, &tracks, packed, self.vel_levels, self.progress);
+                }
+                drop(song);
+                let inner = midz::Reader::new(open()?, file, threads).map_err(err)?;
+                self.stream(plain(MidzEntry { inner, done: 0, packed, progress: self.progress }), depth + 1)
             }
             Kind::Rar => {
                 self.layer("rar");
@@ -1649,6 +1636,9 @@ mod tests {
             vec![("a_small.mid".into(), Box::new(&midi[..14])), ("b_song.mid".into(), Box::new(&midi[..]))];
         midz::pack(files, &mut packed, 1 << 20, 2, false, &|_| ()).unwrap();
         std::fs::write(dir.join("song.midz"), &packed).unwrap();
+        let mut packed = Vec::new();
+        midz::pack(vec![("song.mid.gz".into(), Box::new(Cursor::new(gz(&midi))) as Box<dyn Read>)], &mut packed, 1 << 20, 2, true, &|_| ()).unwrap();
+        std::fs::write(dir.join("gz.midz"), &packed).unwrap();
 
         // tar.gz: a tar holding the song, gzipped
         let mut tar = tar::Builder::new(Vec::new());
@@ -1670,6 +1660,7 @@ mod tests {
             ("zstd.7z", "7z"),
             ("song.tar.gz", "gz › tar"),
             ("song.midz", "midz"),
+            ("gz.midz", "midz › gz"),
         ] {
             let m = load(name).unwrap();
             assert_eq!(m.tracks.len(), plain.tracks.len(), "{name}");
