@@ -624,6 +624,43 @@ fn a_damaged_track_in_a_midz_ends_the_load() {
     }
 }
 
+/// A midz can say anything about its tracks, with checksums that fit: that ends in an error or in some song.
+#[test]
+fn a_midz_whose_index_is_nonsense_does_no_harm() {
+    for round in 0..std::env::var("FUZZ").map_or(12, |n| n.parse().unwrap()) {
+        let mut rng = Rng(round * 2 + 1);
+        let tracks: Vec<_> = (0..4).map(|_| { let n = rng.below(600) as usize; random_track(&mut rng, n).0 }).collect();
+        let raw: Vec<&[u8]> = (0..rng.below(8)).map(|_| &tracks[rng.below(4) as usize][..]).collect();
+        let file = file_of(&raw);
+        let mut arc = Vec::new();
+        midz::pack(vec![("a.mid".into(), Box::new(&file[..]) as Box<dyn Read>)], &mut arc, 1500, 2, true, &|_| ()).unwrap();
+        let good = midz::Index::read(&mut &arc[..]).unwrap();
+        let blocks = arc[arc.len() - good.blocks.iter().map(|b| b.1).sum::<usize>()..].to_vec();
+        for _ in 0..30 {
+            let mut ix = good.clone();
+            for _ in 0..1 + rng.below(3) {
+                let (u, v) = (rng.below(ix.units.len() as u64) as usize, rng.below(ix.units.len() as u64) as u32);
+                let list = &mut ix.files[0].1;
+                let i = rng.below(list.len() as u64) as usize;
+                match rng.below(6) {
+                    0 => ix.units[u].cont ^= true,
+                    1 => ix.units[u].len = [0, 1, 7, 8, 13, 14, 22, 5000][rng.below(8) as usize],
+                    2 => list[i] = v,
+                    3 => list.insert(i, v),
+                    4 => { list.remove(i); if list.is_empty() { list.push(v) } }
+                    _ => list.swap(0, i),
+                }
+            }
+            let arc = [&ix.write().unwrap()[..], &blocks].concat();
+            for sizes in [super::pieces::MIDZ_SIZES, pieces_of(100)] {
+                let Ok((mut r, tracks)) = midz::Reader::unique(std::io::Cursor::new(arc.clone()), 0, 1 + rng.below(3) as usize) else { continue };
+                let Ok(Some(head)) = r.unit().map(|h| h.map(|h| h.to_vec())) else { continue };
+                let _ = MidiFile::parse_midz_with(&head, r, &tracks, arc.len() as u64, 127, sizes, 3, &Progress::default());
+            }
+        }
+    }
+}
+
 #[test]
 fn a_long_sysex_over_a_cut_keeps_its_bytes() {
     let payload: Vec<u8> = (0..20_000u32).map(|i| (i * 7 + i / 128 & 127) as u8).collect();
