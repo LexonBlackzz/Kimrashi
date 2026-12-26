@@ -537,7 +537,7 @@ impl Iterator for Records<'_> {
 
 /// Two numbers to one, well mixed.
 #[inline(always)]
-fn mix(a: u64, b: u64) -> u64 {
+pub(super) fn mix(a: u64, b: u64) -> u64 {
     let m = (a ^ 0x9E37_79B9_7F4A_7C15) as u128 * (b ^ 0xD6E8_FEB8_6659_FD93) as u128;
     m as u64 ^ (m >> 64) as u64
 }
@@ -877,6 +877,8 @@ fn together(chords: &mut Vec<Chord>, more: &[Chord]) {
 /// chance can't put wrong notes into a song.
 pub(super) struct Dedup {
     shards: Vec<Mutex<Shard>>,
+    /// Longer passages, by what they are made from.
+    pub repeats: super::repeats::Repeats,
 }
 
 #[derive(Default)]
@@ -906,7 +908,7 @@ impl Dedup {
     const SHARD_BITS: u32 = 6;
 
     pub fn new() -> Self {
-        Self { shards: (0..1 << Self::SHARD_BITS).map(|_| Default::default()).collect() }
+        Self { shards: (0..1 << Self::SHARD_BITS).map(|_| Default::default()).collect(), repeats: super::repeats::Repeats::new() }
     }
 
     /// Id of a chunk (stored if new): its index in its shard, and the shard.

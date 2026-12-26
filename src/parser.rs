@@ -12,6 +12,7 @@ use crate::tempo::Tempos;
 mod chords;
 mod pair;
 mod pieces;
+mod repeats;
 
 use chords::Dedup;
 pub use chords::{Chord, Chunk, ChordReader, Moment, Place, Track};

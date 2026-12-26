@@ -39,8 +39,9 @@ pub(super) struct Sizes {
     pub held: usize,
 }
 
-/// (Bigger pieces are no faster, they fall out of the CPU's cache. 128 are 16 million events.)
-pub(super) const SIZES: Sizes = Sizes { whole: 1 << 20, piece: 512 << 10, held: 128 };
+/// (Bigger pieces are no faster, they fall out of the CPU's cache. 128 are 16 million events.
+/// Only tracks packed in one go take over what was packed before, see `repeats`.)
+pub(super) const SIZES: Sizes = Sizes { whole: 4 << 20, piece: 512 << 10, held: 128 };
 
 /// Bytes read from a file at a time. (More at once is slower.)
 const READ: usize = 256 << 10;

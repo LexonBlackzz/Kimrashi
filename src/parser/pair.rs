@@ -2,6 +2,8 @@
 //! with their releases, and puts what is struck at once together as chords (see `chords`).
 
 use super::chords::{Chord, Dedup, Writer};
+use super::repeats::{marks, part, put, Counted, Key, Mark, Run, APART, NEVER, SAMPLE};
+use std::ops::Range;
 use super::{ParseError, MAX_SYSEX};
 use std::arch::x86_64::*;
 
@@ -150,6 +152,41 @@ struct Spot {
     what: u32,
 }
 
+/// `Spot::what` of a mark (see `repeats`): a chunk ends there.
+const MARK: u32 = 1;
+
+/// Most notes held at a mark.
+const HELD_MOST: usize = 128;
+
+/// The marks of the track so far.
+#[derive(Default)]
+struct Trace {
+    run: Run,
+    /// The new ones among them.
+    at: Vec<Place>,
+    /// So many of those have their releases, and so many are written up to.
+    filled: usize,
+    passed: usize,
+    /// The last one hasn't ended, and what is written now comes behind a new one.
+    open: bool,
+    writing: bool,
+    /// What `out` had at the last one, its chunks and counts.
+    refs: usize,
+    counted: Counted,
+}
+
+/// Of a new mark: its number, where it is, its tick, how many notes came before it, how many of those it holds are
+/// from a passage taken over, how many of their releases were listed, and how many tempo changes there were.
+struct Place {
+    mark: usize,
+    p: usize,
+    tick: u64,
+    n: u32,
+    before: usize,
+    listed: usize,
+    tempos: usize,
+}
+
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 struct Counts([u8; 128]);
@@ -202,6 +239,10 @@ impl Releases {
         self.ticks.clear();
     }
 
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (u16, u64)> + '_ {
         let ticks = self.ticks.iter().flat_map(|&(tick, n)| std::iter::repeat_n(tick, n as usize));
         self.slots.iter().copied().zip(ticks)
@@ -225,11 +266,26 @@ pub(super) struct Pairer<'a> {
     spot: usize,
     tick: u64,
     running: u8,
-    /// How many notes from before the piece are held on each channel and key, and in all. They end first:
-    /// their releases are only listed.
+    /// How many notes from before the piece (or in a passage taken over) are held on each channel and key, and in all.
+    /// They end first: their releases are only listed.
     held: Box<[u32; SLOTS]>,
     held_all: u64,
     releases: Releases,
+    trace: Trace,
+    /// No mark before this byte. `marked`: there is one where `walk` stopped.
+    mark_from: usize,
+    marked: bool,
+    /// Up to this byte it is like an earlier passage, but no more of that can be taken over: some notes are held for
+    /// too long. (Without this, it would be compared again from every mark in it.)
+    alike: usize,
+    /// What came before this byte is taken in.
+    p: usize,
+    /// Notes of passages taken over.
+    pub taken: u64,
+    /// The channels and keys up to the last mark.
+    carry: (u16, [u128; 2]),
+    scratch: Vec<(u16, u32)>,
+    passage: Run,
     /// Scratch for `finish`: the next open note of the same channel and key.
     next_open: Vec<u32>,
     tempos: Vec<(u64, u32)>,
@@ -267,6 +323,15 @@ impl<'a> Pairer<'a> {
             held: vec![0; SLOTS].into_boxed_slice().try_into().unwrap(),
             held_all: 0,
             releases: Releases::default(),
+            trace: Trace::default(),
+            mark_from: 0,
+            p: 0,
+            alike: 0,
+            marked: false,
+            taken: 0,
+            carry: Default::default(),
+            scratch: Vec::new(),
+            passage: Run::default(),
             next_open: Vec::new(),
             tempos: Vec::new(),
             payloads: Payloads::default(),
@@ -285,15 +350,18 @@ impl<'a> Pairer<'a> {
     pub fn track(&mut self, w: &[u8], len: usize) -> Result<(), ParseError> {
         self.held.fill(0);
         self.begin(0, 0, 0);
+        (self.mark_from, self.alike) = (0, 0);
         self.read(w, 0, len, 0)?;
+        self.end_trace(w, len);
         self.drain(true);
         self.out.flush();
+        self.add_carry();
         Ok(())
     }
 
     /// After `track` or `piece`: how many notes began, the tick it ended at, and its tempo changes.
     pub fn found(&mut self) -> (u64, u64, &mut Vec<(u64, u32)>) {
-        (self.n as u64, self.tick, &mut self.tempos)
+        (self.n as u64 + self.taken, self.tick, &mut self.tempos)
     }
 
     /// Everything as at the start of a piece. (`held` is set.)
@@ -305,10 +373,218 @@ impl<'a> Pairer<'a> {
         self.spots.clear();
         self.spots.push(Spot { tick, first: 0, what: 0 });
         self.releases.clear();
+        (self.taken, self.carry, self.marked, self.mark_from) = (0, Default::default(), false, usize::MAX);
         self.tempos.clear();
         self.payloads.list.clear();
         self.payloads.bytes.clear();
         self.out.start(last);
+        self.begin_trace();
+    }
+
+    fn begin_trace(&mut self) {
+        let t = &mut self.trace;
+        t.run.clear();
+        t.at.clear();
+        (t.filled, t.passed, t.open, t.writing) = (0, 0, false, false);
+    }
+
+    /// `walk` stopped where there may be a mark. Take over what follows as long as it was packed before, then
+    /// mark where that ends. Where to go on.
+    #[inline(never)]
+    fn mark(&mut self, w: &[u8], mut p: usize, end: usize) -> usize {
+        loop {
+            self.mark_from = p + APART;
+            if p + SAMPLE > end {
+                return p;
+            }
+            let Some((key, since)) = self.key(&w[p..p + SAMPLE]) else { return p };
+            if p >= self.alike {
+                // It may be from this track itself.
+                if let Some(i) = self.trace.run.marks.iter().position(|m| m.key == key) {
+                    let (len, marks) = self.trace.run.same(i, &w[p..end]);
+                    self.alike = p + len;
+                    if let Some(marks) = marks {
+                        let mut passage = std::mem::take(&mut self.passage);
+                        passage.clear();
+                        passage.take(&self.trace.run, marks.start..marks.end + 1);
+                        p += self.take_over(w, p, &passage, 0..marks.len());
+                        self.passage = passage;
+                        continue;
+                    }
+                }
+                if let Some((run, i)) = self.out.dedup.repeats.find(key) {
+                    let (len, marks) = run.same(i, &w[p..end]);
+                    self.alike = self.alike.max(p + len);
+                    if let Some(marks) = marks {
+                        p += self.take_over(w, p, &run, marks);
+                        continue;
+                    }
+                }
+            }
+            let before = self.scratch.iter().take_while(|h| h.1 == NONE).count();
+            let place = Place { mark: 0, p, tick: self.tick, n: self.n, before, listed: self.releases.len(), tempos: self.tempos.len() };
+            self.end_mark(w, p);
+            let t = &mut self.trace;
+            t.at.push(Place { mark: t.run.marks.len(), ..place });
+            let held = put(&mut t.run.held, &self.scratch);
+            t.run.marks.push(Mark { key, running: self.running, since, ticks: 0, len: 0, bytes: (0, 0, 0), over: NEVER, counted: Counted::default(), held, refs: 0..0, tempos: 0..0 });
+            t.open = true;
+            self.spots.extend([Spot { tick: self.tick, first: self.n, what: MARK }, Spot { tick: self.tick, first: self.n, what: 0 }]);
+            return p;
+        }
+    }
+
+    /// What to find this place by, and how long ago the last moment was. `scratch` has the notes held (`NONE`: from
+    /// a passage taken over).
+    fn key(&mut self, sample: &[u8]) -> Option<(Key, u64)> {
+        self.scratch.clear();
+        if self.held_all > 0 {
+            if self.held_all > HELD_MOST as u64 {
+                return None;
+            }
+            for (slot, &n) in self.held.iter().enumerate() {
+                self.scratch.extend(std::iter::repeat_n((slot as u16, NONE), n as usize));
+            }
+        }
+        for (slot, &[first, _]) in self.open.iter().enumerate() {
+            let mut i = first;
+            while i != NONE {
+                self.scratch.push((slot as u16, i));
+                i = self.notes[(i & self.mask) as usize].next;
+            }
+            if self.scratch.len() > HELD_MOST {
+                return None;
+            }
+        }
+        let mut last = self.n;
+        let since = self.spots[self.spot..].iter().rev().find(|s| {
+            let some = last > s.first || s.what > MARK;
+            last = s.first;
+            some
+        }).map_or(self.out.tick, |s| s.tick);
+        let since = self.tick - since;
+        // (their order doesn't matter)
+        let sum = |k: u64| self.scratch.iter().fold(0u64, |sum, h| sum.wrapping_add(super::chords::mix(h.0 as u64, k)));
+        let bytes = super::raw_key(sample);
+        let mix = super::chords::mix;
+        let rest = mix(since, self.running as u64);
+        Some(((mix(bytes.0 ^ rest, sum(3)), mix(bytes.1 ^ rest, sum(4))), since))
+    }
+
+    /// The last mark's passage ends before byte `p`.
+    fn end_mark(&mut self, w: &[u8], p: usize) {
+        let t = &mut self.trace;
+        if std::mem::take(&mut t.open) {
+            let at = t.at.last().unwrap();
+            let m = &mut t.run.marks[at.mark];
+            (m.len, m.ticks, m.bytes) = (p - at.p, self.tick - at.tick, super::raw_key(&w[at.p..p]));
+            m.counted.notes = (self.n - at.n) as u64;
+            let tempos = &mut t.run.tempos;
+            m.tempos = tempos.len() as u32..(tempos.len() + self.tempos.len() - at.tempos) as u32;
+            tempos.extend(self.tempos[at.tempos..].iter().map(|&(tick, us)| (tick - at.tick, us)));
+        }
+    }
+
+    /// The track is over: others may take over what is between its marks.
+    fn end_trace(&mut self, w: &[u8], end: usize) {
+        if !self.trace.run.marks.is_empty() {
+            self.end_mark(w, end);
+            self.out.dedup.repeats.add(&mut self.trace.run);
+            self.begin_trace();
+        }
+    }
+
+    /// The marks whose notes have all ended get their releases.
+    fn fill(&mut self) {
+        let t = &mut self.trace;
+        while let Some(&Place { mark, p, tick, n, before, listed, .. }) = t.at.get(t.filled) {
+            if self.closed < n || before > 0 && self.held_all > 0 {
+                break;
+            }
+            let m = &mut t.run.marks[mark];
+            let held = &mut t.run.held[m.held.start as usize..m.held.end as usize];
+            let ticks = |t: u64| u32::try_from(t - tick).unwrap_or(u32::MAX);
+            for (h, (slot, at)) in held.iter_mut().zip(self.releases.iter().skip(listed).take(before)) {
+                *h = (slot, ticks(at));
+            }
+            for h in &mut held[before..] {
+                h.1 = ticks(self.notes[(h.1 & self.mask) as usize].end);
+            }
+            t.filled += 1;
+            // (what lasts longer than a number can say is not taken over)
+            m.over = if held.iter().all(|h| h.1 != u32::MAX) { self.p - p } else { NEVER };
+        }
+    }
+
+    /// Everything before a new mark (or a passage taken over) is written.
+    fn pass(&mut self, new: bool) {
+        self.out.flush();
+        let (out, t) = (&mut self.out, &mut self.trace);
+        let now = Counted { notes: 0, written: out.written, moments: out.moments, chords: out.chords, channels: out.channels, keys: out.keys };
+        if std::mem::replace(&mut t.writing, new) {
+            let was = t.counted;
+            let m = &mut t.run.marks[t.at[t.passed - 1].mark];
+            m.refs = put(&mut t.run.refs, &out.refs[t.refs..]);
+            m.counted = Counted { notes: m.counted.notes, written: now.written - was.written, moments: now.moments - was.moments, chords: now.chords - was.chords, ..now };
+        }
+        t.passed += new as usize;
+        (t.refs, t.counted) = (out.refs.len(), now);
+        self.carry.0 |= std::mem::take(&mut out.channels);
+        let keys = std::mem::take(&mut out.keys);
+        self.carry.1 = [self.carry.1[0] | keys[0], self.carry.1[1] | keys[1]];
+    }
+
+    fn add_carry(&mut self) {
+        self.out.channels |= self.carry.0;
+        self.out.keys = [self.out.keys[0] | self.carry.1[0], self.out.keys[1] | self.carry.1[1]];
+    }
+
+    /// Go on behind a passage that was packed before. How many bytes it has.
+    fn take_over(&mut self, w: &[u8], p: usize, run: &Run, which: Range<usize>) -> usize {
+        let marks = &run.marks[which.clone()];
+        self.end_mark(w, p);
+        for &(slot, ticks) in part(&run.held, &marks[0].held) {
+            let (slot, tick) = (slot as usize, self.tick + ticks as u64);
+            if self.held[slot] > 0 {
+                self.held[slot] -= 1;
+                self.held_all -= 1;
+                self.releases.push(slot as u16, tick);
+                continue;
+            }
+            let note = &mut self.notes[(self.open[slot][0] & self.mask) as usize];
+            (note.end, self.open[slot][0], note.next) = (tick, note.next, CLOSED);
+        }
+        // All notes have ended now, those since the last marks too: with what follows, up to there.
+        self.p = p + marks[0].over;
+        self.drain(true);
+        self.pass(false);
+        self.trace.run.take(run, which.clone());
+        let (mut ticks, mut len) = (0, 0);
+        for m in marks {
+            let c = &m.counted;
+            self.out.refs.extend_from_slice(part(&run.refs, &m.refs));
+            self.out.written += c.written;
+            self.out.moments += c.moments;
+            self.out.chords += c.chords;
+            self.taken += c.notes;
+            self.carry.0 |= c.channels;
+            self.carry.1 = [self.carry.1[0] | c.keys[0], self.carry.1[1] | c.keys[1]];
+            let tick = self.tick + ticks;
+            self.tempos.extend(part(&run.tempos, &m.tempos).iter().map(|&(t, us)| (tick + t, us)));
+            ticks += m.ticks;
+            len += m.len;
+        }
+        let next = &run.marks[which.end];
+        self.tick += ticks;
+        (self.running, self.out.tick) = (next.running, self.tick - next.since);
+        for h in part(&run.held, &next.held) {
+            self.held[h.0 as usize] += 1;
+        }
+        self.held_all = next.held.len() as u64;
+        self.spots.clear();
+        self.spots.push(Spot { tick: self.tick, first: self.n, what: 0 });
+        self.spot = 0;
+        len
     }
 
     /// Take in the events from `p` up to `end`, where one ends. What is complete is written.
@@ -320,7 +596,11 @@ impl<'a> Pairer<'a> {
                 self.grow();
             }
             p = if self.held_all > 0 { self.walk::<true>(w, p, to, end, after)? } else { self.walk::<false>(w, p, to, end, after)? };
+            self.p = p;
             self.drain(false);
+            if std::mem::take(&mut self.marked) {
+                p = self.mark(w, p, end);
+            }
         }
         Ok(())
     }
@@ -346,6 +626,7 @@ impl<'a> Pairer<'a> {
         // The CPU can't guess which notes are held when another is struck. So nothing depends on it:
         // what would be linked to no note is written behind the ring.
         let nowhere = mask as usize + 1;
+        let mark_from = self.mark_from;
         // SAFETY (all of these): `slot` is below `SLOTS`, note numbers are masked to the ring, or `nowhere`.
         macro_rules! on {
             ($e:expr) => {{
@@ -401,6 +682,10 @@ impl<'a> Pairer<'a> {
         while p < limit {
             // SAFETY: p < end, and `BEHIND` more bytes can be read.
             let e = |k: usize| unsafe { (base.add(p + 4 * k) as *const u32).read_unaligned() };
+            if p >= mark_from && w[p] != 0 && marks(e(0) as u64 | (e(1) as u64) << 32) {
+                self.marked = true;
+                break;
+            }
             let (v, all) = unsafe { four_notes(base.add(p)) };
             if all && p + 16 <= limit {
                 let (on, silent) = unsafe { (_mm_movemask_ps(_mm_castsi128_ps(_mm_slli_epi32::<19>(v))), _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_srli_epi32::<24>(v), _mm_setzero_si128())))) };
@@ -457,10 +742,12 @@ impl<'a> Pairer<'a> {
         while closed != self.n && self.notes[(closed & self.mask) as usize].next == CLOSED {
             closed += 1;
         }
+        self.closed = closed;
+        self.fill();
         if all {
             closed = self.n;
+            self.closed = closed;
         }
-        self.closed = closed;
         while let Some(&at) = self.spots.get(self.spot) {
             let to = match self.spots.get(self.spot + 1) {
                 Some(next) => next.first,
@@ -470,7 +757,10 @@ impl<'a> Pairer<'a> {
             if to > closed {
                 break;
             }
-            if at.what != 0 {
+            if at.what == MARK {
+                // (the trace may be over)
+                if self.trace.at.is_empty() { self.out.flush() } else { self.pass(true) }
+            } else if at.what != 0 {
                 self.other(at.tick, at.what);
             } else if to != at.first {
                 self.group(at.tick, at.first, to);

@@ -643,3 +643,83 @@ fn a_long_sysex_over_a_cut_keeps_its_bytes() {
         check(load(&file, pieces_of(piece), 0, 3).unwrap(), &format!("stream, {piece}"));
     }
 }
+
+/// Tracks of a few passages again and again, notes held over their edges, with something else between them.
+/// Taken over or packed again (as big tracks are), they give the same.
+#[test]
+fn passages_that_come_again_are_taken_over_exactly() {
+    let mut rng = Rng(0x5EED_CAFE);
+    let mut passage = |events: u64, held_long: bool| {
+        let (mut raw, mut status) = (vec![], 0);
+        for i in 0..events {
+            let delta = match rng.below(400) { 0 => rng.below(200_000), 1..=150 => 0, _ => rng.below(9) };
+            // (a zero, written the long way)
+            if delta == 0 && rng.below(20) == 0 { raw.extend([0x80, 0]) } else { put_vlv(&mut raw, delta) }
+            let (ch, key) = (rng.below(3) as u8, 60 + rng.below(6) as u8);
+            let (new, data) = match rng.below(100) {
+                0..=39 => (0x90 | ch, vec![key, 1 + rng.below(127) as u8]),
+                40..=80 => (0x80 | ch, vec![key, 64]),
+                81..=95 => (0x90 | ch, vec![key, 0]),
+                96 | 97 => (0xB0 | ch, vec![7, rng.below(128) as u8]),
+                98 => (0xFF, vec![0x51, 3, 7, rng.below(256) as u8, 0]),
+                _ => (0xF0, [vec![9], vec![0x55; 9]].concat()),
+            };
+            if new != status || i == 0 || rng.below(2) == 0 { raw.push(new) }
+            status = if new < 0xF0 { new } else { 0 };
+            raw.extend(data);
+        }
+        if held_long { raw.extend([1, 0x90, 40, 1]) }
+        raw
+    };
+    let (mut notes, mut again) = (0, 0);
+    for round in 0..12 {
+        let pool: Vec<_> = (0..3).map(|i| passage(20_000, i == round % 5)).collect();
+        let tracks: Vec<Vec<u8>> = (0..4).map(|_| {
+            let mut raw = vec![];
+            for _ in 0..6 {
+                raw.extend(passage(30, false));
+                let one = &pool[passage(1, false).len() % 3];
+                raw.extend(one);
+                raw.extend(one);
+            }
+            raw.extend([0, 0xFF, 0x2F, 0]);
+            raw
+        }).collect();
+        let file = file_of(&tracks.iter().map(|t| &t[..]).collect::<Vec<_>>());
+        let (taken, packed) = (load(&file, SIZES, HOT_MAX, 1 + round % 4).unwrap(), load(&file, pieces_of(100_000), HOT_MAX, 4).unwrap());
+        assert_eq!((taken.note_count, taken.end_tick, taken.channels_used), (packed.note_count, packed.end_tick, packed.channels_used));
+        assert_eq!(format!("{:?}", taken.tempos), format!("{:?}", packed.tempos));
+        for i in 0..tracks.len() {
+            same(&decode(&taken, i), &decode(&packed, i), &format!("round {round}, track {i}"));
+        }
+        let dedup = Dedup::new();
+        let mut pairer = pair::Pairer::new(&dedup, 127);
+        for t in &tracks {
+            pairer.track(&[&t[..], &[0; 64]].concat(), t.len()).unwrap();
+            (notes, again) = (notes + pairer.found().0, again + pairer.taken);
+        }
+    }
+    println!("{again} of {notes} notes taken over");
+    assert!(again * 4 > notes, "{again} of {notes} notes taken over");
+}
+
+/// The same bytes are other notes after another status byte, and another wait after a longer rest.
+#[test]
+fn what_came_before_a_passage_matters() {
+    // It begins with a note that has no status byte, where a mark will be.
+    let start = (1..128u8).map(|vel| [3, 60, vel, 1, 0x80, 60, 0, 0, 0x81, 60, 0]).find(|s| repeats::marks(u64::from_le_bytes(s[..8].try_into().unwrap()))).unwrap();
+    let mut passage = start.to_vec();
+    for i in 0..5000u32 {
+        passage.extend([1, 0x92, (i * i % 97) as u8, 1 + (i % 50) as u8, 2, 0x82, (i * i % 97) as u8, 0]);
+    }
+    // (no mark where no time passes)
+    let tracks: Vec<Vec<u8>> = [(0x90, 0), (0x91, 0), (0x90, 5), (0x91, 5), (0x90, 0)].iter().enumerate().map(|(i, &(status, rest))| {
+        let before = [&[0, 0xB0, 7, i as u8, rest, 0x80, 1, 0][..], &[0, status, 1, 0].repeat(repeats::APART)].concat();
+        [&before[..], &passage, &[0, 0xFF, 0x2F, 0]].concat()
+    }).collect();
+    let file = file_of(&tracks.iter().map(|t| &t[..]).collect::<Vec<_>>());
+    let (taken, packed) = (load(&file, SIZES, HOT_MAX, 1).unwrap(), load(&file, pieces_of(9000), HOT_MAX, 1).unwrap());
+    for i in 0..tracks.len() {
+        same(&decode(&taken, i), &decode(&packed, i), &format!("track {i}"));
+    }
+}
