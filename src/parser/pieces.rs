@@ -43,6 +43,10 @@ pub(super) struct Sizes {
 /// Only tracks packed in one go take over what was packed before, see `repeats`.)
 pub(super) const SIZES: Sizes = Sizes { whole: 4 << 20, piece: 512 << 10, held: 128 };
 
+/// For a midz archive: a track is read where it was unpacked, so packing bigger ones whole takes hardly more
+/// memory, and more is taken over. (From a file it takes twice the memory and is no faster.)
+pub(super) const MIDZ_SIZES: Sizes = Sizes { whole: 16 << 20, ..SIZES };
+
 /// Bytes read from a file at a time. (More at once is slower.)
 const READ: usize = 256 << 10;
 
@@ -73,6 +77,16 @@ pub(super) enum Held<'a> {
     /// Of an unpacked midz block, which is in memory until all of it is packed.
     Block(midz::Piece),
     Copy(Arc<[u8]>),
+}
+
+impl Held<'_> {
+    /// With `BEHIND` bytes more, if they are there.
+    fn and_behind(&self) -> &[u8] {
+        match self {
+            Held::Block(b) => b.and_behind(BEHIND),
+            _ => self,
+        }
+    }
 }
 
 impl std::ops::Deref for Held<'_> {
@@ -399,16 +413,29 @@ impl<'a> Crew<'a> {
         }
     }
 
-    /// Have the bytes `from..to` of a track in `me.bytes[at..]`, and `BEHIND` more.
-    fn load(&self, me: &mut Worker<'a>, bytes: &Bytes<'a>, from: usize, to: usize, at: usize) -> Result<(), ParseError> {
-        let have = at + to - from;
-        if me.bytes.len() < have + BEHIND {
-            me.bytes.resize(have + BEHIND, 0);
+    /// The bytes `from..to` of a track and `BEHIND` more: where they are if they are in one buffer, or else copied
+    /// to `copy`.
+    fn load<'b>(&self, copy: &'b mut Vec<u8>, file: &mut Option<File>, bytes: &'b Bytes<'a>, from: usize, to: usize) -> Result<&'b [u8], ParseError> {
+        let have = to - from;
+        if let Bytes::Held(buffers, first) = bytes {
+            let mut at = *first;
+            for b in buffers {
+                if let Some(there) = b.and_behind().get(from - at..to - at + BEHIND) {
+                    return Ok(there);
+                }
+                at += b.len();
+                if at > from {
+                    break;
+                }
+            }
         }
-        let mut out = &mut me.bytes[at..have];
+        if copy.len() < have + BEHIND {
+            copy.resize(have + BEHIND, 0);
+        }
+        let mut out = &mut copy[..have];
         match bytes {
             Bytes::OnDisk(track) => {
-                let file = match &mut me.file {
+                let file = match file {
                     Some(f) => f,
                     none => none.insert(File::open(self.path.expect("a file"))?),
                 };
@@ -431,15 +458,15 @@ impl<'a> Crew<'a> {
                 assert!(out.is_empty(), "a piece without all its bytes");
             }
         }
-        Ok(())
+        Ok(&copy[..have + BEHIND])
     }
 
     fn whole(&self, me: &mut Worker<'a>, no: usize, len: usize, bytes: &Bytes<'a>) -> Result<(), ParseError> {
-        self.load(me, bytes, 0, len, 0)?;
+        let w = self.load(&mut me.bytes, &mut me.file, bytes, 0, len)?;
         if let Bytes::OnDisk(_) = bytes {
             self.progress.add(len as u64)?;
         }
-        me.pairer.track(&me.bytes, len)?;
+        me.pairer.track(w, len)?;
         let (count, tick, tempos) = me.pairer.found();
         let mut track = PackedTrack { end_tick: tick, note_count: count, tempos: tempos.drain(..).collect(), refs: std::mem::take(&mut me.pairer.out.refs), ..Default::default() };
         track.add(&me.pairer.out);
@@ -457,20 +484,20 @@ impl<'a> Crew<'a> {
         let (boundary, len) = (k * size, track.len.load(Relaxed));
         let last = (k + 1) * size >= len;
         let have = (size + LOOKAHEAD).min(len - boundary);
-        self.load(me, bytes, boundary, boundary + have, 0)?;
+        let mut w = self.load(&mut me.bytes, &mut me.file, bytes, boundary, boundary + have)?;
         let own = size.min(have);
         if let Bytes::OnDisk(_) = bytes {
             self.progress.add(own as u64)?;
         }
         let after = len - boundary - have;
-        let begin = if k == 0 { Cut { at: 0, running: None, blind: false } } else { find_cut(&me.bytes[..LOOKAHEAD.min(have)]) };
-        let end = if last { have } else { size + find_cut(&me.bytes[size..have]).at };
+        let begin = if k == 0 { Cut { at: 0, running: None, blind: false } } else { find_cut(&w[..LOOKAHEAD.min(have)]) };
+        let end = if last { have } else { size + find_cut(&w[size..have]).at };
 
         // The look. If there is no guess where to begin, or it makes no sense from there, it has to wait
         // until that is known.
         let mut look = (!begin.blind).then(|| {
             let mut look = self.spare_looks.lock().unwrap().pop().unwrap_or_default();
-            let sense = look.at(&me.bytes, have, after, begin.at, begin.running.unwrap_or(0), end).is_ok();
+            let sense = look.at(w, have, after, begin.at, begin.running.unwrap_or(0), end).is_ok();
             look.assumed = begin.running;
             sense.then_some(look)
         }).flatten();
@@ -513,7 +540,7 @@ impl<'a> Crew<'a> {
                 Ok((from, running)) => {
                     self.progress.wrong_cuts.fetch_add(1, Relaxed);
                     let mut again = self.spare_looks.lock().unwrap().pop().unwrap_or_default();
-                    again.at(&me.bytes, have, after, from - boundary, running, end)?;
+                    again.at(w, have, after, from - boundary, running, end)?;
                     look = Some(again);
                 }
             }
@@ -522,13 +549,13 @@ impl<'a> Crew<'a> {
         if to > have {
             // Its last event goes on: a SysEx that is kept is needed whole. Other payloads are not.
             let more = to.min(have + MAX_SYSEX + 64);
-            self.load(me, bytes, boundary + have, boundary + more, have)?;
+            w = self.load(&mut me.bytes, &mut me.file, bytes, boundary, boundary + more)?;
             to = more;
         }
         let after = len - boundary - to;
         let mut parked = self.spare_parked.lock().unwrap().pop().unwrap_or_else(|| Box::new(Parked::new(self.dedup)));
         parked.releases = self.spare_releases.lock().unwrap().pop().unwrap_or_default();
-        me.pairer.piece(&me.bytes, from.min(to), to, after, &start, &mut parked)?;
+        me.pairer.piece(w, from.min(to), to, after, &start, &mut parked)?;
         self.spare_starts.lock().unwrap().push(start);
         self.progress.live_notes.fetch_add(parked.count, Relaxed);
         self.progress.live_bytes.fetch_add(own as u64, Relaxed);

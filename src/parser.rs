@@ -5,7 +5,7 @@ use std::path::Path;
 
 use rayon::prelude::*;
 
-use pieces::{Buffer, Held, Bytes, Crew, Sizes, SIZES};
+use pieces::{Buffer, Held, Bytes, Crew, Sizes, MIDZ_SIZES, SIZES};
 
 use crate::tempo::Tempos;
 
@@ -433,7 +433,7 @@ impl MidiFile {
     /// of an earlier one: `r` leaves those out. `head` is the MThd. The other threads read the
     /// unpacked blocks themselves. `packed`: the archive's size, which `progress` counts up to.
     pub(crate) fn parse_midz(head: &[u8], r: midz::Reader, tracks: &[midz::Track], packed: u64, vel_levels: u8, progress: &Progress) -> Result<Self, ParseError> {
-        Self::parse_midz_with(head, r, tracks, packed, vel_levels, SIZES, rayon::current_num_threads(), progress)
+        Self::parse_midz_with(head, r, tracks, packed, vel_levels, MIDZ_SIZES, rayon::current_num_threads(), progress)
     }
 
     fn parse_midz_with(head: &[u8], mut r: midz::Reader, tracks: &[midz::Track], packed: u64, vel_levels: u8, sizes: Sizes, threads: usize, progress: &Progress) -> Result<Self, ParseError> {

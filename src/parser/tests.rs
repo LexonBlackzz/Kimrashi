@@ -639,7 +639,9 @@ fn a_long_sysex_over_a_cut_keeps_its_bytes() {
         assert_eq!(m.note_count, 3300);
     };
     for piece in [2000, 2500, 5000] {
-        check(load_midz(&file, 3000, 2, pieces_of(piece), 3).unwrap(), &format!("midz, {piece}"));
+        for block in [3000, 1 << 20] {
+            check(load_midz(&file, block, 2, pieces_of(piece), 3).unwrap(), &format!("midz, {piece}, blocks of {block}"));
+        }
         check(load(&file, pieces_of(piece), 0, 3).unwrap(), &format!("stream, {piece}"));
     }
 }
