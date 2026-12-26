@@ -36,6 +36,7 @@ enum Kind {
     Zip,
     SevenZ,
     Rar,
+    Midz,
 }
 
 impl Kind {
@@ -50,6 +51,7 @@ impl Kind {
             [b'P', b'K', 3, 4, ..] => Kind::Zip,
             [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C, ..] => Kind::SevenZ,
             [b'R', b'a', b'r', b'!', 0x1A, 0x07, ..] => Kind::Rar,
+            [b'M', b'I', b'D', b'Z', b'1', ..] => Kind::Midz,
             h if h.get(257..262) == Some(b"ustar") => Kind::Tar,
             _ => return None,
         })
@@ -66,6 +68,7 @@ impl Kind {
             Kind::Tar => "tar",
             Kind::Zip => "zip",
             Kind::SevenZ => "7z",
+            Kind::Midz => "midz",
             Kind::Rar => "rar",
         }
     }
@@ -142,6 +145,36 @@ impl Read for RarEntry<'_> {
         self.done += n as u64;
         Ok(n)
     }
+}
+
+/// Threads unpacking a midz. Each needs about 350 MB while it works, and the parser keeps
+/// only so many busy.
+const MIDZ_THREADS: usize = 4;
+
+/// A file of a midz archive, unpacked on other threads (see `midz::Reader`).
+struct MidzEntry<'a> {
+    inner: midz::Reader,
+    done: u64,
+    /// The archive's size, which `progress` counts up to.
+    packed: u64,
+    progress: &'a Progress,
+}
+
+impl Read for MidzEntry<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let at = |done: u64| (done as u128 * self.packed as u128 / self.inner.len.max(1) as u128) as u64;
+        self.progress.add(at(self.done + n as u64) - at(self.done))?;
+        self.done += n as u64;
+        Ok(n)
+    }
+}
+
+/// The (number, name, size) of each file in the midz at `path`, from its index.
+fn midz_files(path: &Path) -> Result<Vec<(usize, String, u64)>, ParseError> {
+    let ix = midz::Index::read(&mut BufReader::new(File::open(path)?)).map_err(err)?;
+    let size = |units: &[u32]| units.iter().map(|&u| ix.units[u as usize].len as u64).sum();
+    Ok(ix.files.iter().enumerate().map(|(i, (name, units))| (i, name.clone(), size(units))).collect())
 }
 
 /// Unpack the entry `target` of the rar at `path` into `out`, ending with the error if there
@@ -298,7 +331,7 @@ fn is_candidate(name: &str) -> bool {
     {
         name = stripped.to_owned();
     }
-    [".mid", ".midi", ".smf", ".kar", ".flp", ".zip", ".7z", ".rar", ".tar", ".tgz", ".txz"]
+    [".mid", ".midi", ".midz", ".smf", ".kar", ".flp", ".zip", ".7z", ".rar", ".tar", ".tgz", ".txz"]
         .iter()
         .any(|ext| name.ends_with(ext))
 }
@@ -317,7 +350,7 @@ fn pick<T>(entries: impl IntoIterator<Item = (T, String, u64)>, wanted: Option<&
         .ok_or_else(|| "No MIDI file (.mid/.midi) in the archive".into())
 }
 
-/// The (name, uncompressed size) of every file in the zip, 7z or rar at `path`, from its
+/// The (name, uncompressed size) of every file in the zip, 7z, rar or midz at `path`, from its
 /// directory alone (nothing is decompressed).
 fn entries(path: &Path) -> Result<Vec<(String, u64)>, ParseError> {
     let mut out = Vec::new();
@@ -343,12 +376,13 @@ fn entries(path: &Path) -> Result<Vec<(String, u64)>, ParseError> {
                 }
             }
         }
+        Some(Kind::Midz) => out.extend(midz_files(path)?.into_iter().map(|(_, name, size)| (name, size))),
         _ => {}
     }
     Ok(out)
 }
 
-/// The MIDI candidates in the zip, 7z or rar at `path`, largest first, when there are
+/// The MIDI candidates in the zip, 7z, rar or midz at `path`, largest first, when there are
 /// at least two to choose from. Reads only the archive's directory.
 pub fn choices(path: &Path) -> Vec<(String, u64)> {
     let Ok(mut list) = entries(path) else { return Vec::new() };
@@ -1142,7 +1176,7 @@ fn with_xz_total<'a>(mut r: Box<dyn Read + 'a>) -> std::io::Result<(Box<dyn Read
 }
 
 /// What songs and the archives they come in are called.
-pub const EXTENSIONS: [&str; 12] = ["mid", "midi", "flp", "zip", "7z", "rar", "xz", "gz", "zst", "tar", "tgz", "txz"];
+pub const EXTENSIONS: [&str; 13] = ["mid", "midi", "midz", "flp", "zip", "7z", "rar", "xz", "gz", "zst", "tar", "tgz", "txz"];
 
 /// Load the MIDI inside the archive or compressed file at `path`.
 pub fn open(path: &Path, vel_levels: u8, progress: &Progress) -> Result<MidiFile, ParseError> {
@@ -1190,7 +1224,7 @@ impl<'a> Ctx<'a> {
             return Err("Archive nested too deeply".into());
         }
         let kind = Kind::sniff(&read_head(path)?)
-            .ok_or("Not a MIDI file or a supported archive (zip, 7z, rar, xz, gz, zst, tar)")?;
+            .ok_or("Not a MIDI file or a supported archive (midz, zip, 7z, rar, xz, gz, zst, tar)")?;
         match kind {
             Kind::Midi => MidiFile::open_and_parse(path, self.vel_levels, self.progress),
             Kind::Flp => {
@@ -1270,6 +1304,14 @@ impl<'a> Ctx<'a> {
                     })
                     .map_err(err)?;
                 result.unwrap_or_else(|| Err("MIDI file not found while extracting".into()))
+            }
+            Kind::Midz => {
+                self.layer("midz");
+                let file = pick(midz_files(path)?, self.wanted(depth).as_deref())?;
+                let threads = std::thread::available_parallelism().map_or(MIDZ_THREADS, |n| n.get().min(MIDZ_THREADS));
+                let inner = midz::Reader::new(BufReader::new(File::open(path)?), file, threads).map_err(err)?;
+                let packed = std::fs::metadata(path)?.len();
+                self.stream(plain(MidzEntry { inner, done: 0, packed, progress: self.progress }), depth + 1)
             }
             Kind::Rar => {
                 self.layer("rar");
@@ -1420,8 +1462,8 @@ impl<'a> Ctx<'a> {
                 }
                 Err("No MIDI file (.mid/.midi) in the archive".into())
             }
-            Kind::Zip | Kind::SevenZ | Kind::Rar => {
-                // These need random access: spool this layer to a temporary file.
+            Kind::Zip | Kind::SevenZ | Kind::Rar | Kind::Midz => {
+                // These are opened as files: spool this layer to a temporary file.
                 let tmp = TempFile::new()?;
                 std::io::copy(&mut r, &mut File::create(&tmp.0)?)?;
                 self.file(&tmp.0, depth + 1)
@@ -1580,6 +1622,13 @@ mod tests {
         sz.push_archive_entry(ArchiveEntry::new_file("song.mid"), Some(&midi[..])).unwrap();
         sz.finish().unwrap();
 
+        // midz: the song after a smaller MIDI
+        let mut packed = Vec::new();
+        let files: Vec<(String, Box<dyn Read>)> =
+            vec![("a_small.mid".into(), Box::new(&midi[..14])), ("b_song.mid".into(), Box::new(&midi[..]))];
+        midz::pack(files, &mut packed, 1 << 20, 2).unwrap();
+        std::fs::write(dir.join("song.midz"), &packed).unwrap();
+
         // tar.gz: a tar holding the song, gzipped
         let mut tar = tar::Builder::new(Vec::new());
         let mut header = tar::Header::new_gnu();
@@ -1599,6 +1648,7 @@ mod tests {
             ("separate.7z", "7z"),
             ("zstd.7z", "7z"),
             ("song.tar.gz", "gz › tar"),
+            ("song.midz", "midz"),
         ] {
             let m = load(name).unwrap();
             assert_eq!(m.tracks.len(), plain.tracks.len(), "{name}");
@@ -1615,8 +1665,9 @@ mod tests {
         let names = |f: &str| choices(&dir.join(f)).into_iter().map(|e| e.0).collect::<Vec<_>>();
         assert_eq!(names("song.zip"), ["song.mid.gz", "small.mid"]);
         assert_eq!(names("solid.7z"), ["b_song.mid", "a_small.mid"]);
+        assert_eq!(names("song.midz"), ["b_song.mid", "a_small.mid"]);
         assert!(names("zstd.7z").is_empty() && names("plain.mid").is_empty());
-        for (f, small) in [("song.zip", "small.mid"), ("solid.7z", "a_small.mid"), ("separate.7z", "a_small.mid")] {
+        for (f, small) in [("song.zip", "small.mid"), ("solid.7z", "a_small.mid"), ("separate.7z", "a_small.mid"), ("song.midz", "a_small.mid")] {
             let progress = Progress::default();
             *progress.entry.lock().unwrap() = Some(small.into());
             // The small one is a bare header promising two tracks.
@@ -1625,7 +1676,7 @@ mod tests {
         }
 
         // A cancelled load fails at its next read, from a plain file or an archive.
-        for name in ["plain.mid", "song.gz", "song.zip", "solid.7z"] {
+        for name in ["plain.mid", "song.gz", "song.zip", "solid.7z", "song.midz"] {
             let progress = Progress::default();
             progress.cancel();
             let e = MidiFile::open_and_parse(dir.join(name), 127, &progress).err().expect(name);
@@ -1684,6 +1735,15 @@ mod tests {
         assert!(MidiFile::open_and_parse(&path, 127, &Progress::default()).is_err());
 
         assert_eq!(TEMP_FILES.load(Ordering::Relaxed), temp_files, "unpacked to disk");
+
+        // A midz inside another layer does go through one. (Here, as the count above must not see it.)
+        let mut packed = Vec::new();
+        midz::pack(vec![("song.mid".into(), Box::new(&song[..]) as Box<dyn Read>)], &mut packed, 1 << 20, 2).unwrap();
+        let path = dir.join("song.midz.gz");
+        std::fs::write(&path, gz(&packed)).unwrap();
+        let got = MidiFile::open_and_parse(&path, 127, &Progress::default()).unwrap();
+        assert!((0..3).all(|i| got.track(i).records().eq(want.track(i).records())));
+        assert_eq!(got.source.map(|s| s.0).as_deref(), Some("gz › midz"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

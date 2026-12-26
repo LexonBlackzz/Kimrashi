@@ -1848,6 +1848,7 @@ dependencies = [
  "log",
  "lzma-rust2",
  "memchr",
+ "midz",
  "png",
  "rand_core 0.6.4",
  "rayon",
@@ -2030,6 +2031,10 @@ dependencies = [
  "objc",
  "paste",
 ]
+
+[[package]]
+name = "midz"
+version = "0.1.0"
 
 [[package]]
 name = "miniz_oxide"

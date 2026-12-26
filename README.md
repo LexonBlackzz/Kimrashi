@@ -5,7 +5,7 @@
 Kimrashi is a MIDI player for Windows that loads the entire song into memory in a compact packed form (about 0.13 bytes per note in large black MIDIs), then plays and renders it from there with no streaming from disk. It has a GPU-rendered piano roll and is built for black MIDI.
 
 - Plays through [KDMAPI](https://github.com/KeppySoftware/OmniMIDI) (OmniMIDI / any KDMAPI-compatible synth) or a regular Windows MIDI output
-- Loads `.mid` files directly from `.zip`, `.7z`, `.rar`, `.gz`, `.xz`, `.zst` and `.tar` archives, nested
+- Loads `.mid` files directly from `.midz`, `.zip`, `.7z`, `.rar`, `.gz`, `.xz`, `.zst` and `.tar` archives, nested
 - Parallel MIDI parsing, note skipping when the synth falls behind, tempo control, SVMS telemetry
 - Headless playback benchmark (see `src/bench.rs`)
 

@@ -140,7 +140,7 @@ impl AppState {
     /// Pick a file and diagnose it on a worker thread; it is parsed like a load but never played.
     fn start_diagnose(&mut self, ctx: &egui::Context) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("MIDI file or archive", &["mid", "midi", "zip", "7z", "rar", "xz", "gz", "zst", "tar", "tgz", "txz"])
+            .add_filter("MIDI file or archive", &["mid", "midi", "midz", "zip", "7z", "rar", "xz", "gz", "zst", "tar", "tgz", "txz"])
             .add_filter("All files", &["*"])
             .pick_file()
         else {
