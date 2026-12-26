@@ -148,9 +148,9 @@ impl Read for RarEntry<'_> {
 }
 
 /// Threads unpacking a midz. As many blocks (64 MB unless packed with another size) are in memory, and for one
-/// packed with `-m` about 100 MB more each (350 for the first of those).
+/// packed with `-m` about 100 MB more each.
 fn midz_threads(ix: &midz::Index) -> usize {
-    if ix.fast { 3 } else if ix.old { 4 } else { 8 }
+    if ix.fast { 3 } else { 8 }
 }
 
 /// A file of a midz archive that isn't a MIDI (but something compressed), unpacked on other threads.
