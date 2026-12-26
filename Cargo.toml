@@ -32,7 +32,7 @@ memchr = "2"
 flparser = { package = "flpkit", path = "../flparser" }
 flate2 = "1"
 # .midz archives (github.com/LexonBlackzz/midz)
-midz = { path = "../midz" }
+midz = { path = "../github/midz" }
 unrar = "0.5"
 # The library under `unrar`, for streaming an entry (the crate only extracts whole ones)
 unrar_sys = "0.5"
