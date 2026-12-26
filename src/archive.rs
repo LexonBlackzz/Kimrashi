@@ -51,7 +51,7 @@ impl Kind {
             [b'P', b'K', 3, 4, ..] => Kind::Zip,
             [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C, ..] => Kind::SevenZ,
             [b'R', b'a', b'r', b'!', 0x1A, 0x07, ..] => Kind::Rar,
-            [b'M', b'I', b'D', b'Z', b'1'..=b'4', ..] => Kind::Midz,
+            [b'M', b'I', b'D', b'Z', b'1'..=b'9', ..] => Kind::Midz,
             h if h.get(257..262) == Some(b"ustar") => Kind::Tar,
             _ => return None,
         })
@@ -147,9 +147,11 @@ impl Read for RarEntry<'_> {
     }
 }
 
-/// Threads unpacking a midz: a fast one, or one packed with `-m`. As many blocks (64 MB unless packed
-/// with another size) are in memory, and for `-m` about 350 MB more each.
-const MIDZ_THREADS: [usize; 2] = [3, 4];
+/// Threads unpacking a midz. As many blocks (64 MB unless packed with another size) are in memory, and for one
+/// packed with `-m` about 100 MB more each (350 for the first of those).
+fn midz_threads(ix: &midz::Index) -> usize {
+    if ix.fast { 3 } else if ix.old { 4 } else { 8 }
+}
 
 /// A file of a midz archive that isn't a MIDI (but something compressed), unpacked on other threads.
 struct MidzEntry<'a> {
@@ -170,11 +172,11 @@ impl Read for MidzEntry<'_> {
     }
 }
 
-/// Whether the midz at `path` is a fast one, and the (number, name, size) of each file in it, from its index.
-fn midz_files(path: &Path) -> Result<(bool, Vec<(usize, String, u64)>), ParseError> {
+/// How many threads should unpack the midz at `path`, and the (number, name, size) of each file in it, from its index.
+fn midz_files(path: &Path) -> Result<(usize, Vec<(usize, String, u64)>), ParseError> {
     let ix = midz::Index::read(&mut BufReader::new(File::open(path)?)).map_err(err)?;
     let size = |units: &[u32]| units.iter().map(|&u| ix.units[u as usize].len as u64).sum();
-    Ok((ix.fast, ix.files.iter().enumerate().map(|(i, (name, units))| (i, name.clone(), size(units))).collect()))
+    Ok((midz_threads(&ix), ix.files.iter().enumerate().map(|(i, (name, units))| (i, name.clone(), size(units))).collect()))
 }
 
 /// Unpack the entry `target` of the rar at `path` into `out`, ending with the error if there
@@ -1307,9 +1309,8 @@ impl<'a> Ctx<'a> {
             }
             Kind::Midz => {
                 self.layer("midz");
-                let (fast, files) = midz_files(path)?;
+                let (threads, files) = midz_files(path)?;
                 let file = pick(files, self.wanted(depth).as_deref())?;
-                let threads = MIDZ_THREADS[!fast as usize];
                 let packed = std::fs::metadata(path)?.len();
                 let open = || File::open(path).map(BufReader::new);
                 let (mut song, tracks) = midz::Reader::unique(open()?, file, threads).map_err(err)?;
