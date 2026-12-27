@@ -2,7 +2,11 @@
 
 use libloading::Library;
 use std::path::Path;
+#[cfg(windows)]
 use winapi::um::mmsystem::MIDIHDR;
+
+/// The synth's library, where a KDMAPI synth puts it.
+pub const KDMAPI_LIB: &str = if cfg!(windows) { "OmniMIDI.dll" } else { "libOmniMIDI.so" };
 
 pub type BOOL = i32;
 pub type DWORD = u32;
@@ -34,7 +38,11 @@ type Fn_SendDirectData = unsafe extern "system" fn(DWORD);
 /// `void WINAPI SendDirectDataBatch(const DWORD* msgs, DWORD count);`
 type Fn_SendDirectDataBatch = unsafe extern "system" fn(*const DWORD, DWORD);
 
-/// KDMAPI's long (SysEx) messages: `UINT Fn(MIDIHDR*, UINT header_size)`.
+/// KDMAPI's long (SysEx) messages: `UINT Fn(MIDIHDR*, UINT header_size)`; outside Windows (OmniMIDI v2,
+/// SVMS) `Fn(const void* bytes, uint32_t count)`.
+#[cfg(not(windows))]
+type Fn_LongData = unsafe extern "system" fn(*const u8, u32) -> u32;
+#[cfg(windows)]
 type Fn_LongData = unsafe extern "system" fn(*mut MIDIHDR, u32) -> u32;
 
 pub struct OmniMIDI {
@@ -48,8 +56,10 @@ pub struct OmniMIDI {
     pub getdbg: Option<Fn_GetDriverDebugInfo>,
     pub send_direct: Option<Fn_SendDirectData>,
     pub send_batch: Option<Fn_SendDirectDataBatch>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     prepare_long: Option<Fn_LongData>,
     send_long: Option<Fn_LongData>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     unprepare_long: Option<Fn_LongData>,
     /// SVMS native API bootstrap (SuperVirtualMIDISynth only).
     pub svms_get_interface: Option<crate::svms::GetInterfaceFn>,
@@ -59,7 +69,11 @@ impl OmniMIDI {
     pub unsafe fn load<P: AsRef<Path>>(path: Option<P>) -> Result<Self, libloading::Error> {
         let lib = match path {
             Some(p) => Library::new(p.as_ref())?,
-            None => Library::new("OmniMIDI.dll")?,
+            None => {
+                // (Windows looks beside the program by itself.)
+                let beside = std::env::current_exe().ok().map(|exe| exe.with_file_name(KDMAPI_LIB)).filter(|p| p.exists());
+                Library::new(beside.unwrap_or_else(|| KDMAPI_LIB.into()))?
+            }
         };
         let is_av = lib
             .get::<Fn_IsKDMAPIAvailable>(b"IsKDMAPIAvailable")
@@ -138,6 +152,15 @@ impl OmniMIDI {
     }
 
     /// Send one SysEx (or other long) message, status byte included.
+    #[cfg(not(windows))]
+    pub unsafe fn send_long_msg(&self, bytes: &[u8]) {
+        if let Some(send) = self.send_long {
+            send(bytes.as_ptr(), bytes.len() as u32);
+        }
+    }
+
+    /// Send one SysEx (or other long) message, status byte included.
+    #[cfg(windows)]
     pub unsafe fn send_long_msg(&self, bytes: &[u8]) {
         let Some(send) = self.send_long else { return };
         let mut hdr: MIDIHDR = std::mem::zeroed();

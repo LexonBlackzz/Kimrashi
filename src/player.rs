@@ -247,7 +247,7 @@ impl StatsLog {
         let s = &t.stats;
         let output = match output {
             OutputChoice::Kdmapi => "kdmapi".to_owned(),
-            OutputChoice::WinMM(id) => format!("winmm{id}"),
+            OutputChoice::Device(id) => format!("device{id}"),
         };
         // Flushed per row so the file is usable while playing (and after a crash).
         let _ = writeln!(

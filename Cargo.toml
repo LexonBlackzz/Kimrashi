@@ -52,6 +52,10 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["timeapi", "dwmapi", "dxgi", "winerror", "mmeapi", "mmsystem", "sysinfoapi", "processthreadsapi", "winbase", "synchapi", "winnt", "psapi"] }
 
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.32.3", default-features = false, features = ["x11", "wayland"] }
+midir = "0.11"
+
 [profile.release]
 # No whole-program LTO or single codegen unit: neither measurably changed load or
 # playback speed here, and they made every build take ~100 s instead of seconds.

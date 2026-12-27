@@ -91,7 +91,7 @@ struct Args {
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args {
-        midi: String::new(), out: String::new(), soundfont: String::new(), dll: "SVMSAPI.dll".into(),
+        midi: String::new(), out: String::new(), soundfont: String::new(), dll: if cfg!(windows) { "SVMSAPI.dll" } else { "./libsvmsapi.so" }.into(),
         from_us: 0, to_us: None, rate: 48000, voices: 1_000_000, block: 4096, threads: 0, tail_s: 6.0, gpu: 0, volume: 1.0, v3: false, performance: false, limiter: false,
     };
     let mut positional = Vec::new();

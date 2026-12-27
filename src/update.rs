@@ -132,7 +132,12 @@ fn latest() -> Result<Release, String> {
         .map_err(|e| format!("could not reach GitHub: {e}"))?
         .into_string()
         .map_err(|e| e.to_string())?;
-    parse_release(&reply)
+    let mut release = parse_release(&reply)?;
+    // (Releases have the program for Windows on x64 only.)
+    if !cfg!(all(windows, target_arch = "x86_64")) {
+        release.asset = None;
+    }
+    Ok(release)
 }
 
 /// Copy `reader` to `out`, hashing as it goes. Succeeds only for exactly `size` bytes

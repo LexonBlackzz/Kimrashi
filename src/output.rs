@@ -1,20 +1,12 @@
-//! MIDI output: OmniMIDI's KDMAPI, or any Windows MIDI (WinMM) device such as the
-//! Microsoft GS Wavetable Synth.
+//! MIDI output: OmniMIDI's KDMAPI, or any MIDI output of the system (see `device`).
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use winapi::um::mmeapi::{
-    midiOutClose, midiOutGetDevCapsW, midiOutGetNumDevs, midiOutLongMsg, midiOutOpen,
-    midiOutPrepareHeader, midiOutReset, midiOutShortMsg, midiOutUnprepareHeader,
-};
-use winapi::um::mmsystem::{CALLBACK_NULL, HMIDIOUT, MIDIHDR, MIDIOUTCAPSW};
-
-const MHDR_DONE: u32 = 1;
-
 use crate::clock::PlaybackClock;
-use crate::omnimidi::OmniMIDI;
+use crate::device::{self, Device};
+use crate::omnimidi::{OmniMIDI, KDMAPI_LIB};
 use crate::svms;
 
 /// Tests: what a closed output pretends each message costs the synth (ns).
@@ -39,25 +31,17 @@ fn test_ns() -> u64 {
 #[derive(Clone, Debug, PartialEq)]
 pub enum OutputChoice {
     Kdmapi,
-    /// WinMM device id.
-    WinMM(u32),
+    /// One of `device::list`.
+    Device(u32),
 }
 
 /// Available outputs with display names. KDMAPI is listed first when OmniMIDI is available.
 pub fn list_outputs(kdmapi_available: bool) -> Vec<(OutputChoice, String)> {
     let mut outputs = Vec::new();
     if kdmapi_available {
-        outputs.push((OutputChoice::Kdmapi, "KDMAPI (OmniMIDI.dll)".to_owned()));
+        outputs.push((OutputChoice::Kdmapi, format!("KDMAPI ({KDMAPI_LIB})")));
     }
-    for id in 0..unsafe { midiOutGetNumDevs() } {
-        let mut caps: MIDIOUTCAPSW = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<MIDIOUTCAPSW>() as u32;
-        if unsafe { midiOutGetDevCapsW(id as usize, &mut caps, size) } == 0 {
-            let name = caps.szPname;
-            let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-            outputs.push((OutputChoice::WinMM(id), String::from_utf16_lossy(&name[..len])));
-        }
-    }
+    outputs.extend(device::list().into_iter().map(|(id, name)| (OutputChoice::Device(id), name)));
     outputs
 }
 
@@ -119,7 +103,7 @@ fn in_pieces(msgs: &[u32], stamps: &[(u64, u32)], events: &mut Vec<svms::ShortEv
 pub enum Output {
     Closed,
     Kdmapi(Arc<OmniMIDI>, Option<Svms>),
-    WinMM(HMIDIOUT),
+    Device(Device),
 }
 
 impl Output {
@@ -144,20 +128,12 @@ impl Output {
                     Output::Closed
                 }
             },
-            OutputChoice::WinMM(id) => {
-                let mut h: HMIDIOUT = std::ptr::null_mut();
-                if unsafe { midiOutOpen(&mut h, *id, 0, 0, CALLBACK_NULL) } == 0 {
-                    Output::WinMM(h)
-                } else {
-                    eprintln!("midiOutOpen({id}) failed.");
-                    Output::Closed
-                }
-            }
+            OutputChoice::Device(id) => Device::open(*id).map_or_else(|e| { eprintln!("{e}"); Output::Closed }, Output::Device),
         }
     }
 
     /// Whether this synth takes keys 128..=255 as the eighth bit of the key byte: SVMS does (see
-    /// its README, "Extended keys"); other synths and WinMM drop or mask that bit.
+    /// its README, "Extended keys"); other synths and MIDI devices drop or mask that bit.
     pub fn takes_wide_keys(&self) -> bool {
         matches!(self, Output::Kdmapi(omni, _) if omni.svms_get_interface.is_some())
     }
@@ -180,9 +156,7 @@ impl Output {
         match self {
             Output::Closed => {}
             Output::Kdmapi(omni, _) => unsafe { omni.send_short(msg) },
-            Output::WinMM(h) => unsafe {
-                midiOutShortMsg(*h, msg);
-            },
+            Output::Device(d) => d.send(msg),
         }
     }
 }
@@ -193,9 +167,7 @@ impl Output {
     pub fn reset(&self) {
         match self {
             Output::Kdmapi(omni, None) => unsafe { omni.reset_stream() },
-            Output::WinMM(h) => unsafe {
-                midiOutReset(*h);
-            },
+            Output::Device(d) => d.reset(),
             _ => {}
         }
     }
@@ -233,9 +205,9 @@ impl Output {
 
     /// Whether long messages can carry batches of events: a KDMAPI synth with the long-data
     /// exports, other than SVMS, whose `SendDirectLongData` only takes complete SysEx
-    /// (F0 .. F7) and quietly ignores anything else, a byte stream included.
+    /// (F0 .. F7) and quietly ignores anything else, a byte stream included. (So does OmniMIDI outside Windows.)
     pub fn can_long(&self) -> bool {
-        matches!(self, Output::Kdmapi(omni, _) if omni.has_long() && omni.svms_get_interface.is_none())
+        cfg!(windows) && matches!(self, Output::Kdmapi(omni, _) if omni.has_long() && omni.svms_get_interface.is_none())
     }
 
     /// Send one SysEx (or other long) message, status byte included.
@@ -244,32 +216,7 @@ impl Output {
             Output::Closed => {}
             Output::Kdmapi(_, Some(s)) if s.link.can_sysex() && bytes.first() == Some(&0xF0) => s.link.send_sysex(bytes),
             Output::Kdmapi(omni, _) => unsafe { omni.send_long_msg(bytes) },
-            Output::WinMM(h) => unsafe {
-                // Boxed: a device that never finishes keeps the header (and its copy of
-                // the bytes), so then both are leaked instead of freed under it.
-                let mut data = bytes.to_vec().into_boxed_slice();
-                let mut hdr: Box<MIDIHDR> = Box::new(std::mem::zeroed());
-                hdr.lpData = data.as_mut_ptr() as *mut _;
-                hdr.dwBufferLength = bytes.len() as u32;
-                hdr.dwBytesRecorded = bytes.len() as u32;
-                let size = std::mem::size_of::<MIDIHDR>() as u32;
-                if midiOutPrepareHeader(*h, &mut *hdr, size) != 0 {
-                    return;
-                }
-                if midiOutLongMsg(*h, &mut *hdr, size) == 0 {
-                    // The device reads the buffer until it's done with it.
-                    let start = std::time::Instant::now();
-                    while std::ptr::addr_of!(hdr.dwFlags).read_unaligned() & MHDR_DONE == 0
-                        && start.elapsed() < std::time::Duration::from_millis(500)
-                    {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                }
-                if midiOutUnprepareHeader(*h, &mut *hdr, size) != 0 {
-                    Box::leak(hdr);
-                    Box::leak(data);
-                }
-            },
+            Output::Device(d) => d.send_long(bytes),
         }
     }
 
@@ -354,16 +301,12 @@ impl Output {
 impl Drop for Output {
     fn drop(&mut self) {
         match self {
-            Output::Closed => {}
+            Output::Closed | Output::Device(_) => {}
             Output::Kdmapi(omni, svms) => {
                 // Close the SVMS session (and its monitor) before the stream.
                 *svms = None;
                 unsafe { omni.term_stream() }
             }
-            Output::WinMM(h) => unsafe {
-                midiOutReset(*h);
-                midiOutClose(*h);
-            },
         }
     }
 }

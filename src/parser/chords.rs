@@ -481,8 +481,12 @@ impl<'a> Track<'a> {
     /// Have the CPU fetch the chunks behind number `at`: each is somewhere else in memory, and would be
     /// waited for.
     #[inline]
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
     fn fetch(self, at: usize) {
+        // (elsewhere the CPU is left to it)
+        #[cfg(target_arch = "x86_64")]
         use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        #[cfg(target_arch = "x86_64")]
         // SAFETY: fetching ahead reads nothing, wherever it is.
         unsafe {
             if let Some(&id) = self.refs.get(at + 4) {

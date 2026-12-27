@@ -198,13 +198,15 @@ impl ExportUi {
                                     ui.ctx().copy_text(link.clone());
                                 }
                                 if ui.button("Show in folder").clicked() {
-                                    // ponytail: Windows explorer only; the app is Windows-only today.
-                                    // Explorer wants /select,"path" with only the path quoted, hence raw_arg.
                                     let path = std::path::absolute(&self.cfg.output).unwrap_or_else(|_| self.cfg.output.clone().into());
+                                    // Explorer wants /select,"path" with only the path quoted, hence raw_arg.
+                                    #[cfg(windows)]
                                     let _ = std::os::windows::process::CommandExt::raw_arg(
                                         &mut std::process::Command::new("explorer"),
                                         format!("/select,\"{}\"", path.display()),
                                     ).spawn();
+                                    #[cfg(not(windows))]
+                                    let _ = std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(&path)).spawn();
                                 }
                             });
                         }

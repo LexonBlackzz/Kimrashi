@@ -10,6 +10,7 @@ mod cjk;
 mod export;
 mod export_ui;
 mod clock;
+mod device;
 mod diagnose;
 mod gpu;
 mod pfa;
@@ -128,7 +129,7 @@ fn main() {
         match OmniMIDI::load::<&str>(None) {
             Ok(om) => Some(Arc::new(om)),
             Err(e) => {
-                eprintln!("Failed to load OmniMIDI.dll: {}", e);
+                eprintln!("Failed to load {}: {}", omnimidi::KDMAPI_LIB, e);
                 None
             }
         }

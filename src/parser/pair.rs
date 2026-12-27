@@ -5,6 +5,7 @@ use super::chords::{Chord, Dedup, Writer};
 use super::repeats::{marks, part, put, Counted, Key, Mark, Run, APART, NEVER, SAMPLE};
 use std::ops::Range;
 use super::{ParseError, MAX_SYSEX};
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
 /// A channel and a key: channel * 256 + key.
@@ -96,10 +97,44 @@ fn number(b: &[u8]) -> Result<(u64, usize), ParseError> {
 /// Which of the four 4-byte groups at `p` are note events without a wait and with a status
 /// of their own (delta 0, status 0x8n or 0x9n, a key, a velocity below 128): all, or not.
 #[inline(always)]
-unsafe fn four_notes(p: *const u8) -> (__m128i, bool) {
-    let v = _mm_loadu_si128(p as *const __m128i);
-    let found = _mm_and_si128(v, _mm_set1_epi32(0x8000_E0FFu32 as i32));
-    (v, _mm_movemask_epi8(_mm_cmpeq_epi8(found, _mm_set1_epi32(0x0000_8000))) == 0xFFFF)
+unsafe fn four_notes(p: *const u8) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let found = _mm_and_si128(_mm_loadu_si128(p as *const __m128i), _mm_set1_epi32(0x8000_E0FFu32 as i32));
+        _mm_movemask_epi8(_mm_cmpeq_epi8(found, _mm_set1_epi32(0x0000_8000))) == 0xFFFF
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    plain::four_notes(p)
+}
+
+/// Which of the four at `p` are note-ons (`is_on`), a bit each.
+#[inline(always)]
+unsafe fn four_on(p: *const u8) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let v = _mm_loadu_si128(p as *const __m128i);
+        let on = _mm_movemask_ps(_mm_castsi128_ps(_mm_slli_epi32::<19>(v)));
+        on & !_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_srli_epi32::<24>(v), _mm_setzero_si128())))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    plain::four_on(p)
+}
+
+/// The same for any CPU.
+#[cfg(any(test, not(target_arch = "x86_64")))]
+mod plain {
+    pub unsafe fn four_notes(p: *const u8) -> bool {
+        let every = |x: u32| (0..4).fold(0u128, |all, k| all | (x as u128) << (32 * k));
+        (p as *const u128).read_unaligned() & every(0x8000_E0FF) == every(0x8000)
+    }
+
+    pub unsafe fn four_on(p: *const u8) -> i32 {
+        (0..4).fold(0, |on, k| on | (super::is_on((p as *const u32).add(k).read_unaligned()) as i32) << k)
+    }
+
+    pub fn keys_with(counts: &[u8; 128], count: u8) -> u128 {
+        counts.iter().enumerate().fold(0, |keys, (k, &c)| keys | ((c == count) as u128) << k)
+    }
 }
 
 /// Is `e` a note event with a wait of one byte and a status of its own?
@@ -633,7 +668,7 @@ impl<'a> Pairer<'a> {
                 let e = $e;
                 unsafe {
                     let open = open.add(2 * slot(e));
-                    (notes.add((n & mask) as usize) as *mut __m128i).write(_mm_set_epi32(0, 0, NONE as i32, (e >> 8) as i32));
+                    notes.add((n & mask) as usize).write(Note { what: e >> 8, next: NONE, end: 0 });
                     let (first, last) = (*open, *open.add(1));
                     let none = first == NONE;
                     (*notes.add(std::hint::select_unpredictable(none, nowhere, (last & mask) as usize))).next = n;
@@ -686,10 +721,8 @@ impl<'a> Pairer<'a> {
                 self.marked = true;
                 break;
             }
-            let (v, all) = unsafe { four_notes(base.add(p)) };
-            if all && p + 16 <= limit {
-                let (on, silent) = unsafe { (_mm_movemask_ps(_mm_castsi128_ps(_mm_slli_epi32::<19>(v))), _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_srli_epi32::<24>(v), _mm_setzero_si128())))) };
-                match on & !silent {
+            if p + 16 <= limit && unsafe { four_notes(base.add(p)) } {
+                match unsafe { four_on(base.add(p)) } {
                     15 => { on!(e(0)); on!(e(1)); on!(e(2)); on!(e(3)); }
                     0 => { off!(e(0)); off!(e(1)); off!(e(2)); off!(e(3)); }
                     _ => { note!(e(0)); note!(e(1)); note!(e(2)); note!(e(3)); }
@@ -946,6 +979,10 @@ fn shared(id: u64) -> Chord {
 /// The keys with this count.
 #[inline(always)]
 fn keys_with(counts: &Counts, count: u8) -> u128 {
+    #[cfg(not(target_arch = "x86_64"))]
+    return plain::keys_with(&counts.0, count);
+    #[cfg(target_arch = "x86_64")]
+    {
     let mut keys = 0u128;
     // SAFETY: `Counts` has 128 bytes and is aligned.
     unsafe {
@@ -955,6 +992,7 @@ fn keys_with(counts: &Counts, count: u8) -> u128 {
         }
     }
     keys
+    }
 }
 
 // ------------------------------------------------------------------
@@ -1074,7 +1112,7 @@ impl Look {
         while p < to || (p > to && p > from && p < have && p < to + TAIL && !waits(w, p)) {
             // SAFETY: p < have, and `BEHIND` more bytes can be read.
             let e = |k: usize| unsafe { (base.add(p + 4 * k) as *const u32).read_unaligned() };
-            if p + 16 <= to && unsafe { four_notes(base.add(p)) }.1 {
+            if p + 16 <= to && unsafe { four_notes(base.add(p)) } {
                 for k in 0..4 {
                     note!(e(k));
                 }
@@ -1260,4 +1298,36 @@ impl<'a> Pairer<'a> {
             self.out.moment(i.tick, &mut self.chords);
         }
     }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[test]
+fn plain_code_finds_what_sse_finds() {
+    // Bytes around the limits of what is a note, in every place of a group.
+    let edge = [0u8, 1, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xFF];
+    let mut x = 1u32;
+    let mut next = |n: usize| {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (x >> 16) as usize % n
+    };
+    let mut all = 0;
+    for _ in 0..200_000 {
+        let mut b = [0u8; 16];
+        for g in b.chunks_mut(4) {
+            g.copy_from_slice(&[0, 0x80 + next(32) as u8, next(128) as u8, edge[next(3)]]);
+        }
+        if next(2) == 0 {
+            b[next(16)] = edge[next(9)];
+        }
+        // SAFETY: 16 bytes are there.
+        unsafe {
+            assert_eq!(four_notes(b.as_ptr()), plain::four_notes(b.as_ptr()), "{b:x?}");
+            assert_eq!(four_on(b.as_ptr()), plain::four_on(b.as_ptr()), "{b:x?}");
+            all += four_notes(b.as_ptr()) as u32;
+        }
+        let mut counts = Counts([0; 128]);
+        counts.0.iter_mut().for_each(|c| *c = next(3) as u8);
+        assert_eq!(keys_with(&counts, 2), plain::keys_with(&counts.0, 2));
+    }
+    assert!((50_000..190_000).contains(&all), "{all}");
 }
