@@ -1314,8 +1314,9 @@ impl<'a> Ctx<'a> {
                 let packed = std::fs::metadata(path)?.len();
                 let open = || File::open(path).map(BufReader::new);
                 let (mut song, tracks) = midz::Reader::unique(open()?, file, threads).map_err(err)?;
-                if let Some(head) = song.unit().map_err(err)?.filter(|h| h.len() == 14 && h.starts_with(b"MThd")) {
-                    let head = head.to_vec(); // (the block it is in must not wait for it)
+                // (copied: whoever holds a piece of a block keeps it in memory, and the next one may have to wait for that)
+                let head = song.unit().map_err(err)?.filter(|h| h.len() == 14 && h.starts_with(b"MThd")).map(|h| h.to_vec());
+                if let Some(head) = head {
                     return MidiFile::parse_midz(&head, song, &tracks, packed, self.vel_levels, self.progress);
                 }
                 drop(song);
