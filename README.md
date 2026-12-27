@@ -2,9 +2,9 @@
 
 # Kimrashi
 
-Kimrashi is a MIDI player for Windows that loads the entire song into memory in a compact packed form (about 0.13 bytes per note in large black MIDIs), then plays and renders it from there with no streaming from disk. It has a GPU-rendered piano roll and is built for black MIDI.
+Kimrashi is a MIDI player for Windows and Linux (x64 and ARM) that loads the entire song into memory in a compact packed form (about 0.13 bytes per note in large black MIDIs), then plays and renders it from there with no streaming from disk. It has a GPU-rendered piano roll and is built for black MIDI.
 
-- Plays through [KDMAPI](https://github.com/KeppySoftware/OmniMIDI) (OmniMIDI / any KDMAPI-compatible synth) or a regular Windows MIDI output
+- Plays through [KDMAPI](https://github.com/KeppySoftware/OmniMIDI) (OmniMIDI / any KDMAPI-compatible synth) or a regular MIDI output: any Windows device, any ALSA port on Linux (FluidSynth, TiMidity, ...)
 - Loads `.mid` files directly from `.midz`, `.zip`, `.7z`, `.rar`, `.gz`, `.xz`, `.zst` and `.tar` archives, nested
 - Parallel MIDI parsing, note skipping when the synth falls behind, tempo control, SVMS telemetry
 - Headless playback benchmark (see `src/bench.rs`)
@@ -35,7 +35,7 @@ Requires a recent stable [Rust](https://rustup.rs) toolchain.
 cargo build --release
 ```
 
-The binary is `target/release/kimrashi.exe`. To use KDMAPI, install OmniMIDI (or SVMS) so `OmniMIDI.dll` is on the loader path.
+The binary is `target/release/kimrashi.exe`. To use KDMAPI, install OmniMIDI (or SVMS) so `OmniMIDI.dll` is on the loader path; on Linux, put `libOmniMIDI.so` beside the program. Building on Linux needs `libasound2-dev`.
 
 To measure how fast songs load, use `--benchmark-load` with any number of files and folders.
 Each song is loaded in a process of its own; `--runs 3` takes the best of three:
