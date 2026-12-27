@@ -160,8 +160,9 @@ fn load_timeline(path: &str) {
     let job = std::thread::spawn(move || SongData::load(&file, 127, &p).map(|s| {
         let m = &s.midi;
         let refs: usize = m.tracks.iter().map(|t| t.len()).sum();
-        let distinct: std::collections::HashSet<&[u32]> = m.tracks.iter().map(|t| &t[..]).collect();
-        let distinct_refs: usize = distinct.iter().map(|t| t.len()).sum();
+        // (identical tracks share their list)
+        let distinct: std::collections::HashMap<*const u32, usize> = m.tracks.iter().map(|t| (t.as_ptr(), t.len())).collect();
+        let distinct_refs: usize = distinct.values().sum();
         println!("store={:.0}MB chunks={} ({:.0}MB) refs={} ({:.0}MB), distinct track lists={} ({:.0}MB of refs), tempos={}",
             m.store.len() as f64 / 1e6, m.chunks.len(), (m.chunks.len() * 16) as f64 / 1e6, refs, (refs * 4) as f64 / 1e6,
             distinct.len(), (distinct_refs * 4) as f64 / 1e6, m.tempos.events());

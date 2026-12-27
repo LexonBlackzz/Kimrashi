@@ -5,6 +5,7 @@
 //! that began earlier has finished by then, and the long ones are listed here.
 
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use crate::parser::{Chord, ChordReader, Moment, Place, Record};
 use crate::song::SongData;
@@ -84,11 +85,14 @@ impl SeekIndex {
             .num_threads(std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 8)))
             .thread_name(|i| format!("seek-index-{i}"))
             .build().ok()?;
-        let per_track: Vec<(Vec<Place>, Vec<u32>, Vec<LongNote>, Others)> = pool.install(|| {
-            (0..tracks).into_par_iter().map(|i| scan_track(song, i, step, count)).collect()
-        });
-        if per_track.iter().map(|t| t.2.len()).sum::<usize>() > MAX_LONG { return None; }
-        let keep_other = per_track.iter().map(|t| t.3.len()).sum::<usize>() <= MAX_OTHER;
+        let (distinct, scan_of) = midi.distinct();
+        // Counted while they are listed too, or the lists could take all memory before they are found too long.
+        let listed = [const { AtomicUsize::new(0) }; 2];
+        let scans: Vec<(Vec<Place>, Vec<u32>, Vec<LongNote>, Others)> = pool.install(|| {
+            distinct.par_iter().map(|&i| scan_track(song, i, step, count, &listed)).collect::<Option<_>>()
+        })?;
+        if scan_of.iter().map(|&s| scans[s].2.len()).sum::<usize>() > MAX_LONG { return None; }
+        let keep_other = scan_of.iter().map(|&s| scans[s].3.len()).sum::<usize>() <= MAX_OTHER;
         let mut index = SeekIndex {
             step,
             snapshots: vec![Vec::with_capacity(tracks); count],
@@ -96,13 +100,14 @@ impl SeekIndex {
             long: Vec::with_capacity(tracks),
             other: keep_other.then(|| Vec::with_capacity(tracks)),
         };
-        for (i, (readers, started, long, other)) in per_track.into_iter().enumerate() {
+        for (i, &s) in scan_of.iter().enumerate() {
+            let (readers, started, long, other) = &scans[s];
             for k in 0..count {
                 index.snapshots[k].push(readers[k]);
                 index.started[k] += started[k] as u64 * midi.track_copies[i];
             }
-            index.long.push(long);
-            if let Some(all) = &mut index.other { all.push(other); }
+            index.long.push(long.clone());
+            if let Some(all) = &mut index.other { all.push(other.clone()); }
         }
         Some(index)
     }
@@ -131,13 +136,15 @@ impl SeekIndex {
 }
 
 /// One track read once: its reader at every snapshot, the notes started before each, its long
-/// notes and its records that are not notes.
-fn scan_track(song: &SongData, track: usize, step: u64, count: usize) -> (Vec<Place>, Vec<u32>, Vec<LongNote>, Others) {
+/// notes and its records that are not notes. `listed`: how many of those two all scans have listed. None once there
+/// are more long notes than are kept; past `MAX_OTHER` no more of the others are added.
+fn scan_track(song: &SongData, track: usize, step: u64, count: usize, listed: &[AtomicUsize; 2]) -> Option<(Vec<Place>, Vec<u32>, Vec<LongNote>, Others)> {
     let data = song.midi.track(track);
     let (mut reader, mut place, mut started) = (ChordReader::default(), Place::default(), 0u32);
     // (those that last longer than `step`, or for good)
     let long_notes = |tick: u64, c: &Chord, long: &mut Vec<LongNote>| {
         if c.dur().is_some_and(|d| d as u64 <= step) { return; }
+        if listed[0].fetch_add(c.notes() as usize, Relaxed) + c.notes() as usize > MAX_LONG { return; }
         for _ in 0..c.copies {
             long.extend(c.keys().map(|key| LongNote { tick, ch: c.ch(), key, vel: c.vel, len: c.len }));
         }
@@ -151,19 +158,20 @@ fn scan_track(song: &SongData, track: usize, step: u64, count: usize) -> (Vec<Pl
                     started += c.notes() as u32;
                     long_notes(tick, c, &mut long);
                 }
-                Moment::Other(rec) => if other.len() <= MAX_OTHER { other.push((tick, rec)); }
+                Moment::Other(rec) => if listed[1].fetch_add(1, Relaxed) <= MAX_OTHER { other.push((tick, rec)); }
             }
-            true
+            listed[0].load(Relaxed) <= MAX_LONG
         });
+        if listed[0].load(Relaxed) > MAX_LONG { return None; }
         readers.push(place);
         counts.push(started);
     }
     // Past the last snapshot: only long notes still matter (no seek replays later records).
     reader.read_to(data, &mut place, u64::MAX, |tick, moment| {
         if let Moment::Chords(chords) = moment { for c in chords { long_notes(tick, c, &mut long); } }
-        true
+        listed[0].load(Relaxed) <= MAX_LONG
     });
-    (readers, counts, long, other)
+    (listed[0].load(Relaxed) <= MAX_LONG).then_some((readers, counts, long, other))
 }
 
 #[cfg(test)]

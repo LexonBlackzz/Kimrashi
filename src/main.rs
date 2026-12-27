@@ -1124,7 +1124,8 @@ fn render_tracks(song: &SongData) -> Vec<bool> {
 /// hide a member (a parallax step draws apart from the others).
 fn render_tracks_in(song: &SongData, members: &[bool]) -> Vec<bool> {
     let mut latest = HashMap::new();
-    for (i, refs) in song.midi.tracks.iter().enumerate() { if members[i] { latest.insert(&refs[..], i); } }
+    // (by address: identical tracks share their list)
+    for (i, refs) in song.midi.tracks.iter().enumerate() { if members[i] { latest.insert(refs.as_ptr(), i); } }
     let mut enabled = vec![false; song.midi.tracks.len()];
     for &i in latest.values() { enabled[i] = true; }
     // Identical packed tracks have identical spans on every key. The last track

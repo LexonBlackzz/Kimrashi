@@ -230,6 +230,17 @@ impl MidiFile {
         &self.store[at..at + len as usize]
     }
 
+    /// The tracks that differ, and for each track which of those it is. (Identical ones share their list.) What
+    /// is the same for copies is worked out once: some songs are one track of 4 GB, 65,535 times.
+    pub fn distinct(&self) -> (Vec<usize>, Vec<usize>) {
+        let (mut distinct, mut seen) = (Vec::new(), HashMap::new());
+        let of = self.tracks.iter().enumerate().map(|(i, t)| *seen.entry(t.as_ptr()).or_insert_with(|| {
+            distinct.push(i);
+            distinct.len() - 1
+        })).collect();
+        (distinct, of)
+    }
+
     pub fn track(&self, i: usize) -> Track<'_> {
         Track {
             refs: &self.tracks[i],

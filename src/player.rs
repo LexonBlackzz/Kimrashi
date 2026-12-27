@@ -510,6 +510,10 @@ fn is_reset(payload: &[u8]) -> bool {
 /// Most SysEx messages replayed on a seek (the latest ones).
 const CHASE_SYSEX: usize = 1024;
 
+/// Most sounding notes struck again on a seek, far more than any synth has voices. (With 65,535 copies of a track
+/// there can be billions.)
+const CHASE_NOTES: usize = 1 << 20;
+
 impl SeekResult {
     /// Whether both leave playback in the same state.
     pub(crate) fn same_as(&self, other: &Self) -> bool {
@@ -563,7 +567,8 @@ impl Cursor {
     /// `seek`, starting from a seek index snapshot if given (which must have its `other` records).
     pub(crate) fn seek_from(song: &SongData, tick: u64, resume: Option<&crate::seek::Resume>) -> SeekResult {
         let midi = &song.midi;
-        let per_track: Vec<_> = (0..midi.tracks.len())
+        let (distinct, scan_of) = midi.distinct();
+        let scans: Vec<_> = distinct
             .into_par_iter()
             .map(|i| {
                 let data = midi.track(i);
@@ -630,17 +635,18 @@ impl Cursor {
         let mut sysex: Vec<(u64, usize, u32, SysexRef)> = Vec::new();
         // key -> (tick, track, order in track, message): the latest wins.
         let mut latest: std::collections::HashMap<u64, (u64, usize, u32, u32)> = Default::default();
-        for (i, (r, active, started, ctl, sx)) in per_track.into_iter().enumerate() {
-            res.cursor.readers.push(r);
+        for (i, &s) in scan_of.iter().enumerate() {
+            let (r, active, started, ctl, sx) = &scans[s];
+            res.cursor.readers.push(*r);
             res.started += started * midi.track_copies[i];
-            sysex.extend(sx.into_iter().map(|(t, n, x)| (t, i, n, x)));
-            for (key, (t, n, msg)) in ctl {
+            sysex.extend(sx.iter().map(|&(t, n, x)| (t, i, n, x)));
+            for (&key, &(t, n, msg)) in ctl {
                 let e = latest.entry(key).or_insert((t, i, n, msg));
                 if (t, i, n) >= (e.0, e.1, e.2) {
                     *e = (t, i, n, msg);
                 }
             }
-            for (ch, key, vel, end) in active {
+            for &(ch, key, vel, end) in active.iter().take(CHASE_NOTES - res.chase.len()) {
                 res.chase.push(pack_short(0x90 | ch, key, vel));
                 if let Some(e) = end {
                     res.cursor.offs.push(e, ch, key);
