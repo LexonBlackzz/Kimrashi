@@ -487,7 +487,7 @@ impl MidiFile {
         progress.add(0)?; // (if it was cancelled, that is why)
         let (copies, mut packed) = done?;
         add_copies(&mut packed, copies?);
-        drop(crew);
+        drop((crew, r)); // (with the last unpacked blocks)
         let tracks = packed.last().map_or(0, |t| t.0 + 1);
         let packed = packed.into_iter().map(|(i, t)| (i as u32, 1, t)).collect();
         Ok(Self::assemble(division, tracks, packed, dedup, file_bytes, parse_start.elapsed()).with_smpte_tempo(hdr))

@@ -1191,6 +1191,19 @@ pub(super) struct Parked<'a> {
 }
 
 impl<'a> Parked<'a> {
+    /// Give back what it has no use for: it may wait for long, and mostly holds far less than the largest before it.
+    pub fn tighten(&mut self) {
+        fn fit<T>(v: &mut Vec<T>) {
+            if v.capacity() > v.len() + v.len() / 4 {
+                v.shrink_to_fit();
+            }
+        }
+        fit(&mut self.waiting);
+        fit(&mut self.chords);
+        fit(&mut self.notes);
+        fit(&mut self.open);
+    }
+
     pub fn new(dedup: &'a Dedup) -> Self {
         Parked {
             waiting: Vec::new(),

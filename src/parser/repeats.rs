@@ -135,8 +135,12 @@ type Shard = [HashMap<Key, (Arc<Run>, u32)>; 2];
 
 const SHARDS: usize = 64;
 
-/// New marks of a shard at most: 130,000 of each kind in all, some 60 MB.
-const MOST: usize = 2048;
+/// New marks of a shard at most: 8,000 of each kind in all. (More don't make loading faster.)
+const MOST: usize = 128;
+
+/// Of a run that is only new in part, so many marks behind that are kept too. With none of them, what follows on the
+/// new part would have to be packed again up to where the notes held have ended.
+const BEHIND: usize = 8;
 
 /// The passages packed lately, of tracks that are packed whole. (In pieces of giant ones too few would be
 /// found: they would have to end within the piece, notes and all.)
@@ -162,7 +166,17 @@ impl Repeats {
     pub fn add(&self, run: &mut Run) {
         // (nothing can be taken from a mark if there is none behind it to go on from)
         if let Some(last) = run.marks.iter().rposition(|m| m.over != NEVER) {
-            let run = Arc::new(std::mem::take(run));
+            // Most of a run was often taken over from others, where it can still be found.
+            let mut new = (0..last).filter(|&i| self.find(run.marks[i].key).is_none());
+            let Some(from) = new.next() else { return run.clear() };
+            let last = (new.last().unwrap_or(from) + BEHIND).min(last);
+            let mut own = Run::default();
+            own.take(run, from..last + 1);
+            own.marks.shrink_to_fit();
+            own.held.shrink_to_fit();
+            own.refs.shrink_to_fit();
+            own.tempos.shrink_to_fit();
+            let (run, last) = (Arc::new(own), last - from);
             // (of a passage that repeats itself, from its beginning: more of it follows there)
             for i in (0..last).rev() {
                 let key = run.marks[i].key;

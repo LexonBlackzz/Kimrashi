@@ -560,6 +560,7 @@ impl<'a> Crew<'a> {
         self.progress.live_notes.fetch_add(parked.count, Relaxed);
         self.progress.live_bytes.fetch_add(own as u64, Relaxed);
 
+        parked.tighten();
         let mut ready = Vec::new();
         track.state.lock().unwrap().join(k, parked, self, &mut ready);
         for (k, parked) in ready {

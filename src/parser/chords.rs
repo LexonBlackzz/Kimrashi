@@ -938,6 +938,7 @@ impl Dedup {
     /// freeing each as it's copied: peak memory is the packed size plus one shard, not
     /// twice the packed size. Rewrites `tracks`' ids into table indices.
     pub fn finish<'a>(self, tracks: impl Iterator<Item = &'a mut Vec<u32>>) -> (Vec<u8>, Vec<Chunk>) {
+        drop(self.repeats);
         let mut shards: Vec<Shard> = self.shards.into_iter().map(|m| m.into_inner().unwrap()).collect();
         // Only needed while inserting.
         for s in &mut shards {
