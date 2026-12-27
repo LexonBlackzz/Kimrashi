@@ -1,8 +1,11 @@
-# Every push is tested and built. What is on main can be downloaded from the release "latest-build", which is
-# replaced each time. It is a prerelease, so the updater in Kimrashi doesn't offer it: builds aren't signed
-# (see release.ps1).
+# Every push that changes more than docs is tested and built. What is on main can be downloaded from the
+# release "latest-build", which is replaced each time. It is a prerelease, so the updater in Kimrashi doesn't
+# offer it: builds aren't signed (see release.ps1).
 name: build
-on: push
+on:
+  push:
+    branches: ['**'] # (not tags: what they point to was built already)
+    paths-ignore: ['**.md', 'docs/**']
 permissions:
   contents: read
 jobs:
@@ -39,6 +42,11 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -yq libasound2-dev
       - run: echo "BUILD=$(($(git rev-list --count HEAD) + 100))" >> "$GITHUB_ENV"
+      # Keeps the built dependencies, so that only Kimrashi itself is built again.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: Kimrashi
+          key: ${{ matrix.name }}
       - run: cargo test --release --locked
       - run: cargo build --release --locked
       - run: mkdir out && cp target/release/kimrashi${{ runner.os == 'Windows' && '.exe' || '' }} out/${{ matrix.name }}
