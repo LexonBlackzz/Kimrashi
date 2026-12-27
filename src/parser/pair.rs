@@ -120,6 +120,15 @@ unsafe fn four_on(p: *const u8) -> i32 {
     plain::four_on(p)
 }
 
+/// Write an open note, in one go where the CPU can.
+#[inline(always)]
+unsafe fn new_note(at: *mut Note, what: u32) {
+    #[cfg(target_arch = "x86_64")]
+    (at as *mut __m128i).write(_mm_set_epi32(0, 0, NONE as i32, what as i32));
+    #[cfg(not(target_arch = "x86_64"))]
+    at.write(Note { what, next: NONE, end: 0 });
+}
+
 /// The same for any CPU.
 #[cfg(any(test, not(target_arch = "x86_64")))]
 mod plain {
@@ -668,7 +677,7 @@ impl<'a> Pairer<'a> {
                 let e = $e;
                 unsafe {
                     let open = open.add(2 * slot(e));
-                    notes.add((n & mask) as usize).write(Note { what: e >> 8, next: NONE, end: 0 });
+                    new_note(notes.add((n & mask) as usize), e >> 8);
                     let (first, last) = (*open, *open.add(1));
                     let none = first == NONE;
                     (*notes.add(std::hint::select_unpredictable(none, nowhere, (last & mask) as usize))).next = n;
@@ -721,7 +730,7 @@ impl<'a> Pairer<'a> {
                 self.marked = true;
                 break;
             }
-            if p + 16 <= limit && unsafe { four_notes(base.add(p)) } {
+            if unsafe { four_notes(base.add(p)) } && p + 16 <= limit {
                 match unsafe { four_on(base.add(p)) } {
                     15 => { on!(e(0)); on!(e(1)); on!(e(2)); on!(e(3)); }
                     0 => { off!(e(0)); off!(e(1)); off!(e(2)); off!(e(3)); }
