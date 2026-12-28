@@ -366,7 +366,7 @@ pub struct LayerDraw {
 /// Depth buffer bits requested from eframe (see `NativeOptions::depth_buffer`), and
 /// the matching format. Notes use depth so covered pixels are skipped (early-z).
 pub const DEPTH_BITS: u8 = 32;
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// A view of a painted strip (see `strip`): its rows from `row` on, scrolled rather than drawn anew.
 #[derive(Clone)]
@@ -1593,7 +1593,7 @@ impl Offscreen {
     }
 }
 
-fn pollster_block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+pub(crate) fn pollster_block_on<T>(future: impl std::future::Future<Output = T>) -> T {
     use std::{sync::Arc, task::{Context, Poll, Wake, Waker}};
     struct Unpark(std::thread::Thread);
     impl Wake for Unpark { fn wake(self: Arc<Self>) { self.0.unpark(); } }

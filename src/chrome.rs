@@ -121,6 +121,7 @@ pub fn bar(ctx: &egui::Context, b: &Bar) -> (Option<Press>, Rect) {
             let (mut t, mut s) = (b.tempo, b.note_speed);
             widgets::menu(ui, &more, 220.0, |ui| {
                 if dropped == 4 {
+                    ui.spacing_mut().interact_size.y = widgets::HEIGHT; // (the words in the middle of their steppers)
                     for (name, first) in [("Tempo", true), ("Note speed", false)] {
                         ui.horizontal(|ui| {
                             ui.add_space(11.0);
@@ -367,7 +368,7 @@ impl AppState {
             Some(Press::Export) => if let Some(s) = &song { self.export.show_for(&s.path, &self.cfg) },
             Some(Press::Diagnose) => self.start_diagnose(ctx),
             Some(Press::Update) => self.updater.open_window(),
-            Some(Press::Settings) => self.show_settings = !self.show_settings,
+            Some(Press::Settings) => self.toggle_settings(),
             Some(Press::Tempo(t)) => {
                 self.tempo = t;
                 self.clock.set_speed(t);

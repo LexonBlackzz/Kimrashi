@@ -291,7 +291,7 @@ impl Settings {
         }
     }
 
-    fn from_json(text: &str) -> Self {
+    pub(crate) fn from_json(text: &str) -> Self {
         serde_json::from_str(text).unwrap_or_default()
     }
 

@@ -1,0 +1,209 @@
+//! The whole interface without a window: tests press keys and buttons in it, and `ui_shots` makes pictures.
+
+use crate::{gpu, AppState, PlayerCommand, Settings};
+use eframe::{egui::{self, pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect}, egui_wgpu, wgpu, App};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub struct Hand {
+    pub ctx: egui::Context,
+    pub app: AppState,
+    /// What would have gone to the player's thread.
+    pub sent: crossbeam_channel::Receiver<PlayerCommand>,
+    frame: eframe::Frame,
+    size: egui::Vec2,
+    scale: f32,
+    time: f64,
+    mouse: Pos2,
+    /// The last frame's shapes, and the textures' changes since they were last drawn.
+    shapes: Vec<egui::epaint::ClippedShape>,
+    textures: egui::TexturesDelta,
+}
+
+impl Hand {
+    pub fn new(cfg: Settings, size: (f32, f32), scale: f32) -> Self {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::cjk::definitions(false));
+        cfg.ui_theme.apply(&ctx);
+        let (cmd_tx, sent) = crossbeam_channel::unbounded();
+        let outputs = ["KDMAPI (OmniMIDI.dll)", "Microsoft GS Wavetable Synth"].map(|n| (crate::output::OutputChoice::Kdmapi, n.to_owned())).to_vec();
+        let app = AppState::new(cfg, outputs, 0, crate::player::latest().1, cmd_tx, Default::default(), Arc::new(crate::PlaybackClock::new()));
+        let mut hand = Self { ctx, app, sent, frame: eframe::Frame::_new_kittest(), size: size.into(), scale, time: 0.0, mouse: pos2(-9.0, -9.0),
+            shapes: vec![], textures: Default::default() };
+        for _ in 0..3 { hand.run(vec![]); }
+        hand
+    }
+
+    pub fn run(&mut self, events: Vec<Event>) {
+        self.time += 1.0 / 60.0;
+        let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)), time: Some(self.time), events, ..Default::default() };
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(self.scale);
+        let out = self.ctx.run(input, |ctx| self.app.update(ctx, &mut self.frame));
+        self.textures.append(out.textures_delta);
+        self.shapes = out.shapes;
+    }
+
+    fn rest(&mut self) { for _ in 0..12 { self.run(vec![]); } }
+
+    pub fn press(&mut self, key: Key, modifiers: Modifiers) {
+        for pressed in [true, false] { self.run(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]); }
+        self.run(vec![]);
+    }
+
+    fn to(&mut self, x: f32, y: f32) {
+        self.mouse = pos2(x, y);
+        self.run(vec![Event::PointerMoved(self.mouse)]);
+    }
+
+    fn button(&mut self, pressed: bool) {
+        self.run(vec![Event::PointerButton { pos: self.mouse, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+    }
+
+    pub fn click(&mut self, x: f32, y: f32) {
+        self.to(x, y);
+        self.button(true);
+        self.button(false);
+        self.rest();
+    }
+
+    /// Where the text `s` is on screen (the first of them, from the top bar on).
+    pub fn find(&self, s: &str) -> Option<Pos2> { self.find_below(s, 0.0) }
+
+    pub fn find_below(&self, s: &str, y: f32) -> Option<Pos2> {
+        fn look(shape: &egui::Shape, s: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == s => Some(t.pos + t.galley.rect.center().to_vec2()),
+                egui::Shape::Vec(v) => v.iter().find_map(|x| look(x, s)),
+                _ => None,
+            }
+        }
+        self.shapes.iter().filter_map(|c| look(&c.shape, s).filter(|p| c.clip_rect.contains(*p) && p.y > y)).next()
+    }
+
+    /// Clicks the text `s`.
+    pub fn click_on(&mut self, s: &str) {
+        let at = self.find(s).unwrap_or_else(|| panic!("no \"{s}\" to click"));
+        self.click(at.x, at.y);
+    }
+
+    pub fn type_text(&mut self, text: &str) {
+        self.run(vec![Event::Text(text.to_owned())]);
+        self.rest();
+    }
+
+    /// The "..." button: left of the settings', which is left of the window's own three.
+    pub fn more(&self) -> Pos2 {
+        let end = self.size.x - if crate::chrome::OWN_TITLE_BAR { 149.0 } else { 0.0 };
+        pos2(end - 40.0, 23.0)
+    }
+
+    /// One of the steps of `ui_shots`.
+    fn step(&mut self, step: &str, shots: &Shots) {
+        let (what, rest) = step.split_once(':').unwrap_or((step, ""));
+        let n: Vec<f32> = rest.split([':', 'x']).filter_map(|v| v.parse().ok()).collect();
+        match what {
+            "shot" => shots.save(self, rest),
+            "move" => { self.to(n[0], n[1]); for _ in 0..60 { self.run(vec![]); } }
+            "click" if n.len() == 2 => self.click(n[0], n[1]),
+            "click" => self.click_on(rest),
+            "drag" => {
+                self.to(n[0], n[1]);
+                self.button(true);
+                for k in 1..=10 { let t = k as f32 / 10.0; self.to(n[0] + (n[2] - n[0]) * t, n[1] + (n[3] - n[1]) * t); }
+                self.button(false);
+                self.rest();
+            }
+            "wheel" => {
+                self.to(n[0], n[1]);
+                self.run(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, n[2]), modifiers: Modifiers::NONE }]);
+                for _ in 0..40 { self.run(vec![]); }
+            }
+            "key" => { let (key, m) = rest.strip_prefix("ctrl+").map_or((rest, Modifiers::NONE), |k| (k, Modifiers::COMMAND)); self.press(Key::from_name(key).expect(key), m); }
+            "text" => self.type_text(rest),
+            "size" => { self.size = vec2(n[0], n[1]); self.rest(); }
+            "open" => {
+                self.app.start_loading(rest.into());
+                for _ in 0..3000 { self.run(vec![]); if self.app.loading.is_none() { break; } std::thread::sleep(Duration::from_millis(10)); }
+            }
+            "wait" => for _ in 0..(n[0] * 60.0) as usize { self.run(vec![]); std::thread::sleep(Duration::from_millis(16)); },
+            _ => panic!("unknown step {step}"),
+        }
+    }
+}
+
+/// A GPU to draw the frames with, notes and all.
+struct Shots { state: egui_wgpu::RenderState, folder: std::path::PathBuf }
+
+impl Shots {
+    fn new(folder: &str) -> Self {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: gpu::backends(Default::default()), ..Default::default() });
+        let adapter = gpu::pollster_block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) = gpu::pollster_block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() })).unwrap();
+        let target_format = wgpu::TextureFormat::Rgba8Unorm;
+        let renderer = egui_wgpu::Renderer::new(&device, target_format, Some(gpu::DEPTH_FORMAT), 1, true);
+        std::fs::create_dir_all(folder).unwrap();
+        Self { state: egui_wgpu::RenderState { adapter, available_adapters: vec![], device, queue, target_format, renderer: Arc::new(egui::mutex::RwLock::new(renderer)) },
+            folder: folder.into() }
+    }
+
+    fn save(&self, hand: &mut Hand, name: &str) {
+        let (device, queue) = (&self.state.device, &self.state.queue);
+        let [w, h] = [hand.size.x, hand.size.y].map(|v| (v * hand.scale).round() as u32);
+        let jobs = hand.ctx.tessellate(std::mem::take(&mut hand.shapes), hand.scale);
+        let textures = std::mem::take(&mut hand.textures);
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [w, h], pixels_per_point: hand.scale };
+        let texture = |format, usage| device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] });
+        let color = texture(self.state.target_format, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+        let depth = texture(gpu::DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let (color_view, depth_view) = (color.create_view(&Default::default()), depth.create_view(&Default::default()));
+        let mut r = self.state.renderer.write();
+        for (id, delta) in &textures.set { r.update_texture(device, queue, *id, delta); }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut first = r.update_buffers(device, queue, &mut encoder, &jobs, &screen);
+        {
+            let [red, green, blue, a] = hand.app.clear_color(&hand.ctx.style().visuals).map(f64::from);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &color_view, resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: red, g: green, b: blue, a }), store: wgpu::StoreOp::Store } })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &depth_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
+                ..Default::default()
+            }).forget_lifetime();
+            r.render(&mut pass, &jobs, &screen);
+        }
+        let stride = (w * 4).div_ceil(256) * 256;
+        let back = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (stride * h) as u64, mapped_at_creation: false,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ });
+        encoder.copy_texture_to_buffer(color.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &back,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: None } }, color.size());
+        first.push(encoder.finish());
+        queue.submit(first);
+        for id in &textures.free { r.free_texture(id); }
+        back.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::Wait).unwrap();
+        let data: Vec<u8> = back.slice(..).get_mapped_range().chunks(stride as usize).flat_map(|row| row[..w as usize * 4].iter().copied()).collect();
+        let mut png = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(self.folder.join(format!("{name}.png"))).unwrap()), w, h);
+        png.set_color(png::ColorType::Rgba);
+        png.set_depth(png::BitDepth::Eight);
+        png.write_header().unwrap().write_image_data(&data).unwrap();
+        drop(r);
+        hand.run(vec![]); // (its shapes are gone)
+    }
+}
+
+/// Pictures of the interface, for looking at it: `KIM_SHOTS="click:Effects;shot:effects;size:853x640;shot:narrow"`, with
+/// `KIM_SHOTS_DIR`, `KIM_SHOTS_SETTINGS` (a settings.json), `KIM_SHOTS_SIZE` (1280x760) and `KIM_SHOTS_SCALE`. `tools/ui-shot.sh` runs it.
+#[test]
+#[ignore = "makes pictures"]
+fn ui_shots() {
+    let var = |name: &str, or: &str| std::env::var(format!("KIM_SHOTS{name}")).unwrap_or(or.to_owned());
+    let settings = var("_SETTINGS", "");
+    let cfg = if settings.is_empty() { Settings::default() } else { Settings::from_json(&std::fs::read_to_string(settings).unwrap()) };
+    let size = var("_SIZE", "1280x760");
+    let (w, h) = size.split_once('x').unwrap();
+    let shots = Shots::new(&var("_DIR", "target/shots"));
+    let mut hand = Hand::new(cfg, (w.parse().unwrap(), h.parse().unwrap()), var("_SCALE", "1").parse().unwrap());
+    hand.frame.wgpu_render_state = Some(shots.state.clone());
+    for step in var("", "shot:main").split(';') { hand.step(step, &shots); }
+}

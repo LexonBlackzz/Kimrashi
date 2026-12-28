@@ -17,6 +17,9 @@ mod pfa;
 mod parser;
 mod player;
 mod settings;
+mod settings_ui;
+#[cfg(test)]
+mod shots;
 mod song;
 mod tempo;
 mod theme;
@@ -44,7 +47,7 @@ use omnimidi::OmniMIDI;
 use player::{Player, PlayerCommand, PlayerTelemetry};
 use rayon::prelude::*;
 use parser::{ChordReader, Moment, Place};
-use settings::{Settings, StatsMode};
+use settings::{Settings};
 use song::SongData;
 use ui::{draw_piano_roll, format_timestamp, si, secs, key_columns, is_black_key};
 use std::collections::HashMap;
@@ -259,59 +262,9 @@ fn main() {
                 eprintln!("GPU: {} ({:?}, driver {} {}), max texture {} px", info.name, info.backend,
                     info.driver, info.driver_info, limits.max_texture_dimension_2d);
             }
-            let timer_guard = create_timer_guard();
-            let mut state = AppState {
-                telemetry_rx,
-                cmd_tx,
-                stop,
-                clock: clock.clone(),
-                last_telemetry: PlayerTelemetry::default(),
-                current_song: None,
-                applied_look: None,
-                playback_time_us: 0,
-                slider_override_us: None,
-                outputs,
-                output_idx,
-                tempo: 1.0,
-                log_stats: false,
-                benchmark: None,
-                diagnose: None,
-                loading: None,
-                quick: None,
-                choosing: None,
-                show_settings: false,
-                settings_tab: SettingsTab::Display,
-                settings_search: String::new(),
-                visible: VisibleNotes::default(),
-                strips: Default::default(),
-                parallax: parallax::Parallax::default(),
-                matrix: matrix::Matrix::new(),
-                glow: glow::Glow::default(),
-                confetti: confetti::Confetti::default(),
-                instances: Arc::default(),
-                refresh_rate_hz: vsync::refresh_hz(),
-                message: None,
-                fps: 0.0,
-                last_frame: None,
-                last_update_end: None,
-                // Debug: `KIM_SEEK_SCRIPT=10=9:00,20=3:00` seeks to 9:00 ten seconds after the song opens, and so on.
-                seek_script: std::env::var("KIM_SEEK_SCRIPT").ok().map(|s| s.split(',').filter_map(|e| {
-                    let (at, to) = e.split_once('=')?;
-                    Some((Duration::from_secs_f64(at.parse().ok()?), bench::parse_time(to).ok()?))
-                }).collect()).unwrap_or_default(),
-                script_start: None,
-                timer_guard,
-                updater: {
-                    let mut updater = update::Updater::new(cfg.check_updates, cfg.last_update_check);
-                    updater.start_if_due();
-                    updater
-                },
-                cfg,
-                frame_times: FrameTimes::default(),
-                frame_log: FrameLog::from_env(),
-                open_at_us,
-                export: Default::default(),
-            };
+            let mut state = AppState::new(cfg, outputs, output_idx, telemetry_rx, cmd_tx, stop, clock);
+            state.open_at_us = open_at_us;
+            state.updater.start_if_due();
             if let Some(path) = open_path {
                 state.start_loading(path);
             }
@@ -2167,7 +2120,7 @@ struct AppState {
     /// An archive holding several MIDIs, and its (name, size) entries, while the user picks one.
     choosing: Option<(std::path::PathBuf, Vec<(String, u64)>)>,
     show_settings: bool,
-    settings_tab: SettingsTab,
+    settings_tab: settings_ui::SettingsTab,
     settings_search: String,
     visible: VisibleNotes,
     strips: strip::Strips,
@@ -2198,14 +2151,60 @@ struct AppState {
     export: export_ui::ExportUi,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum SettingsTab {
-    Display,
-    Effects,
-    Audio,
-    Loading,
-    Performance,
-    Benchmark,
+impl AppState {
+    fn new(cfg: Settings, outputs: Vec<(output::OutputChoice, String)>, output_idx: usize, telemetry_rx: Receiver<PlayerTelemetry>,
+        cmd_tx: Sender<PlayerCommand>, stop: Arc<AtomicBool>, clock: Arc<PlaybackClock>) -> Self
+    {
+        let timer_guard = create_timer_guard();
+        Self {
+            telemetry_rx,
+            cmd_tx,
+            stop,
+            clock,
+            last_telemetry: PlayerTelemetry::default(),
+            current_song: None,
+            applied_look: None,
+            playback_time_us: 0,
+            slider_override_us: None,
+            outputs,
+            output_idx,
+            tempo: 1.0,
+            log_stats: false,
+            benchmark: None,
+            diagnose: None,
+            loading: None,
+            quick: None,
+            choosing: None,
+            show_settings: false,
+            settings_tab: settings_ui::SettingsTab::Look,
+            settings_search: String::new(),
+            visible: VisibleNotes::default(),
+            strips: Default::default(),
+            parallax: parallax::Parallax::default(),
+            matrix: matrix::Matrix::new(),
+            glow: glow::Glow::default(),
+            confetti: confetti::Confetti::default(),
+            instances: Arc::default(),
+            refresh_rate_hz: vsync::refresh_hz(),
+            message: None,
+            fps: 0.0,
+            last_frame: None,
+            last_update_end: None,
+            // Debug: `KIM_SEEK_SCRIPT=10=9:00,20=3:00` seeks to 9:00 ten seconds after the song opens, and so on.
+            seek_script: std::env::var("KIM_SEEK_SCRIPT").ok().map(|s| s.split(',').filter_map(|e| {
+                let (at, to) = e.split_once('=')?;
+                Some((Duration::from_secs_f64(at.parse().ok()?), bench::parse_time(to).ok()?))
+            }).collect()).unwrap_or_default(),
+            script_start: None,
+            timer_guard,
+            updater: update::Updater::new(cfg.check_updates, cfg.last_update_check),
+            cfg,
+            frame_times: FrameTimes::default(),
+            frame_log: FrameLog::from_env(),
+            open_at_us: None,
+            export: Default::default(),
+        }
+    }
 }
 
 impl eframe::App for AppState {
@@ -2337,6 +2336,7 @@ impl eframe::App for AppState {
 
         self.top_bar(ctx, current_time_us);
         self.seek_bar(ctx, &mut current_time_us, duration_us);
+        self.settings_panel(ctx);
 
         let look = (self.cfg.ui_theme, self.cfg.note_palette, self.cfg.custom_colors.clone(), self.cfg.rainbow_size);
         if self.applied_look.as_ref() != Some(&look) {
@@ -2382,7 +2382,6 @@ impl eframe::App for AppState {
                 self.over_notes(ui, notes);
             });
 
-        self.settings_window(ctx);
         self.export.window(ctx);
         self.benchmark_window(ctx);
         self.diagnose_window(ctx);

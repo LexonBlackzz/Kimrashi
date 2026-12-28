@@ -21,7 +21,10 @@ use std::{
 };
 use crossbeam_channel::Receiver;
 use eframe::egui;
+use crate::settings_ui::{line, Info};
 use crate::sig;
+use crate::theme::colors;
+use crate::widgets::{self, button, Kind};
 
 pub(crate) const REPO: &str = "LexonBlackzz/Kimrashi";
 /// Refuse anything larger (the exe is about 11 MB).
@@ -381,27 +384,31 @@ impl Updater {
 
     pub fn open_window(&mut self) { self.window = true; }
 
-    /// The Settings rows: the on/off switch, a manual check, and its result.
-    pub fn settings(&mut self, ui: &mut egui::Ui) {
-        ui.label("Updates");
+    /// The settings card: the switch, a check by hand and its result, or this version.
+    pub fn settings(&mut self, ui: &mut egui::Ui, i: &Info) {
+        line(ui, i, None, |ui| widgets::switch(ui, &mut self.enabled, i.name));
+        ui.add_space(5.0);
+        let busy = matches!(self.state, State::Checking { .. } | State::Downloading { .. });
+        let (text, more) = match &self.state {
+            State::Checking { .. } => ("Checking…".to_owned(), String::new()),
+            State::UpToDate => (format!("Up to date: version {CURRENT}"), String::new()),
+            State::Available(r) => (format!("{} is available", r.tag), String::new()),
+            State::Failed { error, .. } => ("Check failed".to_owned(), error.clone()),
+            _ => (format!("Version {CURRENT}, build {BUILD}"), String::new()),
+        };
+        let failed = matches!(self.state, State::Failed { .. });
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.enabled, "Check on startup")
-                .on_hover_text("Asks GitHub for the latest release once a day. Nothing else is sent.");
-            let busy = matches!(self.state, State::Checking { .. } | State::Downloading { .. });
-            if ui.add_enabled(!busy, egui::Button::new("Check now")).clicked() {
-                self.check_now();
-            }
-            match &self.state {
-                State::Checking { .. } => { ui.label("Checking…"); }
-                State::UpToDate => { ui.label(format!("Up to date ({CURRENT}, build {BUILD})")); }
-                State::Available(r) => {
-                    if ui.link(format!("{} is available", r.tag)).clicked() { self.window = true; }
+            let c = colors(ui.ctx());
+            let r = ui.label(egui::RichText::new(text).font(widgets::regular(13.0)).color(if failed { c.bad } else { c.quiet }));
+            if !more.is_empty() { r.on_hover_text(more); }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if matches!(self.state, State::Available(_)) {
+                    if button(ui, None, "Show", Kind::Main).clicked() { self.window = true; }
+                } else if ui.add_enabled_ui(!busy, |ui| button(ui, None, "Check now", Kind::Normal).clicked()).inner {
+                    self.check_now();
                 }
-                State::Failed { error, .. } => { ui.colored_label(egui::Color32::LIGHT_RED, "Check failed").on_hover_text(error); }
-                _ => { ui.label(format!("This is {CURRENT}, build {BUILD}")); }
-            }
+            });
         });
-        ui.end_row();
     }
 
     /// The release notes window, with the install button and progress.

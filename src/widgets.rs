@@ -125,6 +125,31 @@ pub fn segments<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, 
     Frame::new().fill(c.bg).corner_radius(9).inner_margin(3).show(ui, |ui| words(ui, value, options, 27.0)).inner
 }
 
+/// How high `segments` is, and how wide it will be.
+pub const SEGMENTS: f32 = 33.0;
+
+pub fn segments_width<T>(ui: &Ui, options: &[(T, &str)]) -> f32 {
+    6.0 + options.iter().map(|o| ui.painter().layout_no_wrap(o.1.to_owned(), bold(14.0), Color32::PLACEHOLDER).size().x + 20.0).sum::<f32>()
+}
+
+/// A choice shown as a picture (`shapes`, convex, on a ground of 80 by 46) over its name.
+pub fn tile(ui: &mut Ui, width: f32, name: &str, chosen: bool, shapes: &[&[(f32, f32)]]) -> Response {
+    let c = colors(ui.ctx());
+    let (rect, r) = ui.allocate_exact_size(vec2(width, 68.0), Sense::click());
+    r.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, r.enabled(), chosen, name));
+    let (ground, ink) = if chosen { (c.chosen, c.text) } else if over(&r) { (c.hover, c.text) } else { (c.bg, c.quiet) };
+    ui.painter().rect_filled(rect, 9, ground);
+    let s = 34.0 / 46.0;
+    let at = pos2(rect.center().x - 40.0 * s, rect.top() + 6.0);
+    for shape in shapes {
+        let points = shape.iter().map(|&(x, y)| at + vec2(x, y) * s).collect();
+        ui.painter().add(egui::Shape::convex_polygon(points, if chosen { c.accent } else { ink }, Stroke::NONE));
+    }
+    ui.painter().text(pos2(rect.center().x, rect.bottom() - 15.0), Align2::CENTER_CENTER, name, bold(14.0), ink);
+    focus_ring(ui, &r, rect, 9);
+    r
+}
+
 pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> Response { words(ui, value, options, 30.0) }
 
 /// A line of a menu or an opened dropdown.
@@ -141,13 +166,14 @@ pub fn menu_item(ui: &mut Ui, icon: Option<Icon>, text: &str, chosen: bool) -> R
         icons::paint(ui.painter(), icon, Rect::from_center_size(rect.left_center() + vec2(11.0 + 9.0, 0.0), Vec2::splat(18.0)), c.text);
     }
     ui.painter().galley(pos2(rect.left() + 11.0 + icon_room, rect.center().y - galley.size().y / 2.0), galley, c.text);
+    if r.clicked() { ui.close(); }
     r
 }
 
-/// What opens under `r` when it is clicked, and closes with the next click.
+/// What opens under `r` when it is clicked, and closes when an item in it or anything beside it is (not a stepper in it).
 pub fn menu<R>(ui: &Ui, r: &Response, width: f32, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     let frame = Frame::new().fill(colors(ui.ctx()).ctl).corner_radius(9).inner_margin(5);
-    egui::Popup::menu(r).frame(frame).gap(5.0).width(width).show(|ui| {
+    egui::Popup::menu(r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).frame(frame).gap(5.0).width(width).show(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
         add(ui)
     }).map(|r| r.inner)
@@ -187,6 +213,9 @@ pub fn cut(ui: &Ui, text: &str, font: FontId, width: f32) -> std::sync::Arc<egui
     ui.fonts(|f| f.layout_job(job))
 }
 
+/// The room for a slider's value, to the left of its track.
+pub const SLIDER_LABEL: f32 = 74.0;
+
 /// A value on a track as wide as `ui.spacing().slider_width`, with what `show` makes of it to its left. `log`:
 /// equal steps multiply it.
 pub fn slider(ui: &mut Ui, value: &mut f64, range: RangeInclusive<f64>, log: bool, name: &str, show: &dyn Fn(f64) -> String) -> Response {
@@ -196,7 +225,7 @@ pub fn slider(ui: &mut Ui, value: &mut f64, range: RangeInclusive<f64>, log: boo
     let at = |t: f64| if t >= 1.0 { hi } else if t <= 0.0 { lo } else if log { lo * (hi / lo).powf(t) } else { lo + (hi - lo) * t };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
-        let (label, _) = ui.allocate_exact_size(vec2(62.0, 24.0), Sense::hover());
+        let (label, _) = ui.allocate_exact_size(vec2(SLIDER_LABEL - 12.0, 24.0), Sense::hover());
         let (rect, mut r) = ui.allocate_exact_size(vec2(ui.spacing().slider_width, 24.0), Sense::click_and_drag());
         let track = Rect::from_center_size(rect.center(), vec2(rect.width() - 16.0, 6.0));
         let mut to = None;
