@@ -91,10 +91,10 @@ impl Hand {
         self.rest();
     }
 
-    /// The "..." button: left of the settings', which is left of the window's own three.
+    /// The "..." button: left of the settings', which is left of the window's own three (or of a small gap).
     pub fn more(&self) -> Pos2 {
-        let end = self.size.x - if crate::chrome::OWN_TITLE_BAR { 149.0 } else { 0.0 };
-        pos2(end - 40.0, 23.0)
+        let end = self.size.x - if crate::chrome::OWN_TITLE_BAR { 132.0 } else { 10.0 };
+        pos2(end - 57.0, 23.0)
     }
 
     /// Opens a dialog as if it had something to say (Diagnose really reads `file`).
@@ -338,6 +338,7 @@ fn escape_cancels_a_load_before_it_closes_a_dialog() {
 /// A frame that was prepared but never submitted (a window minimised, or just resized) takes nothing with it.
 #[test]
 fn a_lost_frame_is_rendered_by_the_next() {
+    if gpu::Offscreen::new(64, 64).is_err() { eprintln!("no GPU, skipped"); return; }
     let _alone = gpu::GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let mut midi = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk".to_vec();
     let mut body = Vec::new();

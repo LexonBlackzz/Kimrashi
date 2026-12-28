@@ -597,6 +597,7 @@ mod tests {
 
     #[test]
     fn the_edge_beside_a_button_only_resizes() {
+        if !OWN_TITLE_BAR { return; } // (the system's frame resizes the window)
         for at in [pos2(997.0, 2.0), pos2(997.0, 23.0), pos2(978.0, 2.0)] {
             let (presses, commands) = grab(at, at);
             assert!(presses.is_empty() && matches!(commands[..], [ViewportCommand::BeginResize(_)]), "{at}: {presses:?} {commands:?}");

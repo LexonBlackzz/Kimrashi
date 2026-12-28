@@ -649,7 +649,9 @@ mod tests {
     /// With little room Tempo moves into the "..." menu, which stays open while its buttons are used.
     #[test]
     fn the_menu_stays_open_for_its_steppers() {
-        let mut hand = crate::shots::Hand::new(Settings::default(), (560.0, 360.0), 1.0);
+        // (without the window's own buttons there is room for it down to 474)
+        let width = if crate::chrome::OWN_TITLE_BAR { 560.0 } else { 438.0 };
+        let mut hand = crate::shots::Hand::new(Settings::default(), (width, 360.0), 1.0);
         assert!(hand.find("Tempo").is_none());
         let more = hand.more();
         hand.click(more.x, more.y);
