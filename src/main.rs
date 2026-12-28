@@ -110,6 +110,10 @@ const DEFAULT_PITCH_MIN: u8 = 21;
 const DEFAULT_PITCH_MAX: u8 = 108;
 /// Arrow-key seek step.
 const SYNTH_LIMIT_OFF: f64 = 20_000_000.0;
+/// Seconds that the problem with a song shows before the next one loads.
+const SKIP_AFTER: f64 = 3.0;
+/// Previous goes back to the start of a song that has played for longer.
+const RESTART_US: u64 = 3_000_000;
 const NOTE_HOLD_MICROS: u64 = 1_000; // keep notes visible 1ms after Note Off to avoid abrupt drop
 
 /// Warnings and errors from wgpu, egui and the rest, to stderr: on an old GPU this is where its
@@ -239,14 +243,14 @@ fn main() {
         ..Default::default()
     };
 
-    // `kimrashi [file] [--from m:ss]`: open a file at startup, optionally seeking into it.
-    let mut open_path = None;
+    // `kimrashi [files and folders] [--from m:ss]`: open them at startup, optionally seeking into the first song.
+    let mut open = Vec::new();
     let mut open_at_us = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--from" => open_at_us = args.next().and_then(|t| bench::parse_time(&t).ok()),
-            _ if !arg.starts_with("--") => open_path = Some(std::path::PathBuf::from(arg)),
+            _ if !arg.starts_with("--") => open.push(std::path::PathBuf::from(arg)),
             _ => {}
         }
     }
@@ -266,9 +270,7 @@ fn main() {
             let mut state = AppState::new(cfg, outputs, output_idx, telemetry_rx, cmd_tx, stop, clock);
             state.open_at_us = open_at_us;
             state.updater.start_if_due();
-            if let Some(path) = open_path {
-                state.start_loading(path);
-            }
+            if !open.is_empty() { state.open_paths(open, false); }
             Ok(Box::new(state))
         }),
     );
@@ -2092,6 +2094,23 @@ struct Loading {
     started: Instant,
 }
 
+/// A search for the songs of a folder. Dropping it stops its thread.
+struct Looking {
+    rx: Receiver<Vec<queue::Song>>,
+    stop: Arc<AtomicBool>,
+    /// Add them to the queue rather than replace it.
+    add: bool,
+}
+
+impl Drop for Looking {
+    fn drop(&mut self) { self.stop.store(true, Ordering::Relaxed); }
+}
+
+/// Whether `t` says that `song` has just played to its end.
+fn has_ended(was_playing: bool, t: &PlayerTelemetry, song: &SongData) -> bool {
+    was_playing && !t.is_playing && t.midi_path == song.path && t.duration_us > 0 && t.playback_time_us >= t.duration_us
+}
+
 struct AppState {
     telemetry_rx: Receiver<PlayerTelemetry>,
     cmd_tx: Sender<PlayerCommand>,
@@ -2115,6 +2134,12 @@ struct AppState {
     benchmark: Option<BenchRun>,
     diagnose: Option<DiagRun>,
     loading: Option<Loading>,
+    queue: queue::Queue,
+    /// The queue's song that `loading` loads.
+    loading_id: Option<u64>,
+    /// When the next song loads after one that couldn't be opened, in egui's time.
+    skip_at: Option<f64>,
+    looking: Vec<Looking>,
     /// Playing an FL project's opening while the whole song loads (see
     /// `Settings::flp_quick_start`): where that opening ends, and whether playback was
     /// paused there to wait.
@@ -2175,6 +2200,10 @@ impl AppState {
             benchmark: None,
             diagnose: None,
             loading: None,
+            queue: Default::default(),
+            loading_id: None,
+            skip_at: None,
+            looking: Vec::new(),
             quick: None,
             choosing: None,
             show_settings: false,
@@ -2257,10 +2286,14 @@ impl eframe::App for AppState {
         }
         self.last_frame = Some(frame_start);
 
-        self.poll_loading();
+        let now = ctx.input(|i| i.time);
+        self.poll_loading(now);
+        self.poll_queue(now);
 
+        let mut ended = false;
         while let Ok(mut t) = self.telemetry_rx.try_recv() {
             let duration_cap = t.duration_us.max(1);
+            ended |= self.current_song.as_ref().is_some_and(|s| has_ended(self.last_telemetry.is_playing, &t, &s.data));
             let mut new_time = if t.is_playing {
                 self.clock.now_us()
             } else {
@@ -2271,6 +2304,7 @@ impl eframe::App for AppState {
             t.playback_time_us = new_time;
             self.last_telemetry = t;
         }
+        if ended { self.song_ended(); }
         // An FL project's opening ends before the rest has loaded: wait there.
         if let Some((wait_us, auto_paused)) = &mut self.quick {
             if self.last_telemetry.is_playing && self.playback_time_us >= *wait_us {
@@ -2305,9 +2339,11 @@ impl eframe::App for AppState {
         }
 
         if !ctx.wants_keyboard_input() {
-            let (open, back, fwd) = ctx.input_mut(|i| {
+            let (open, previous, next, back, fwd) = ctx.input_mut(|i| {
                 (
                     i.consume_key(egui::Modifiers::COMMAND, egui::Key::O),
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::ArrowLeft),
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::ArrowRight),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight),
                 )
@@ -2315,8 +2351,10 @@ impl eframe::App for AppState {
             if open {
                 self.open_file();
             }
+            if previous { self.previous_song(current_time_us); }
+            if next { self.next_song(); }
             // (else Esc is for an open dialog or menu)
-            if self.loading.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if (self.loading.is_some() || !self.looking.is_empty()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 self.cancel_loading();
             }
             if self.current_song.is_some() && (back || fwd) {
@@ -2325,10 +2363,9 @@ impl eframe::App for AppState {
             }
         }
 
-        // Drop a file on the window to open it (the first one, if there are several).
-        if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
-            self.start_loading(path);
-        }
+        // (all that were dropped together come in one frame)
+        let dropped: Vec<_> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if !dropped.is_empty() { self.open_paths(dropped, false); }
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             chrome::drop_hint(ctx);
         }
@@ -2457,33 +2494,126 @@ impl AppState {
     }
 
     fn open_file(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+        let Some(paths) = rfd::FileDialog::new()
             .add_filter("MIDI file or archive", &archive::EXTENSIONS)
             .add_filter("All files", &["*"])
-            .pick_file()
+            .pick_files()
         else {
             return;
         };
-        self.start_loading(path);
+        self.open_paths(paths, false);
     }
 
     /// Stop the load in progress, if any: its worker fails at its next read.
-    fn cancel_loading(&mut self) {
+    fn drop_load(&mut self) {
+        self.loading_id = None;
         if let Some(l) = self.loading.take() {
             l.progress.cancel();
         }
     }
 
-    /// Open `path`, first asking which MIDI to load if it's an archive holding several.
-    fn start_loading(&mut self, path: std::path::PathBuf) {
-        let list = archive::choices(&path);
-        self.choosing = None;
-        if list.is_empty() {
-            self.load_entry(path, None);
+    /// Stop what the notice over the notes shows: the load or, without one, the searches.
+    fn cancel_loading(&mut self) {
+        if self.loading.is_some() { self.drop_load() } else { self.looking.clear() }
+    }
+
+    /// Play these files and the songs of these folders instead of the queue, or `add` them to it. An archive holding
+    /// several MIDIs asks which one if it is all there is to open.
+    fn open_paths(&mut self, paths: Vec<std::path::PathBuf>, add: bool) {
+        if !add {
+            self.looking.clear();
+            self.skip_at = None;
+            self.choosing = None;
+            if let [path] = &paths[..] {
+                let list = archive::choices(path);
+                if !list.is_empty() {
+                    self.choosing = Some((path.clone(), list));
+                    return;
+                }
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        if !paths.iter().any(|p| p.is_dir()) {
+            return self.enqueue(queue::collect(paths, &stop), add);
+        }
+        // (a folder on a slow drive can take a while)
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.looking.push(Looking { rx, stop: stop.clone(), add });
+        std::thread::spawn(move || { let _ = tx.send(queue::collect(paths, &stop)); });
+    }
+
+    fn enqueue(&mut self, songs: Vec<queue::Song>, add: bool) {
+        if songs.is_empty() {
+            self.message = Some(chrome::Message { text: "No MIDI files in that folder.".into(), damaged: false });
+        } else if add {
+            let first = self.queue.add(songs);
+            if self.current_song.is_none() && self.loading.is_none() && self.skip_at.is_none() {
+                if let Some(id) = first { self.play_song(id); }
+            }
         } else {
-            self.choosing = Some((path, list));
+            self.queue.replace(songs);
+            if let Some(id) = self.queue.next() { self.play_song(id); }
         }
     }
+
+    /// Load a song of the queue and play it; what plays goes on until then.
+    fn play_song(&mut self, id: u64) {
+        let Some(song) = self.queue.get(id) else { return };
+        let (path, entry) = (song.path.clone(), song.entry.clone());
+        self.queue.aim(id);
+        self.skip_at = None;
+        self.load_entry(path, entry);
+        self.loading_id = Some(id);
+    }
+
+    /// Next and Previous, counted from the song that loads if one does. Back to what plays, only that load ends.
+    fn go_to(&mut self, id: u64) {
+        if self.queue.current().is_some_and(|i| self.queue.songs()[i].id == id) { self.drop_load() } else { self.play_song(id) }
+    }
+
+    fn next_song(&mut self) {
+        let next = match self.loading_id { Some(id) => self.queue.after(id), None => self.queue.next() };
+        if let Some(id) = next { self.go_to(id); }
+    }
+
+    fn previous_song(&mut self, now_us: u64) {
+        let before = match self.loading_id {
+            Some(id) => self.queue.before(id),
+            None => self.queue.previous().filter(|_| self.current_song.is_none() || now_us <= RESTART_US),
+        };
+        match before {
+            Some(id) => self.go_to(id),
+            None if self.current_song.is_some() && self.loading_id.is_none() => self.seek(0),
+            None => {}
+        }
+    }
+
+    /// The song has played to its end: on to the next, if there is one.
+    fn song_ended(&mut self) {
+        let Some(id) = self.queue.next().filter(|_| self.loading.is_none()) else { return };
+        self.queue.ended();
+        self.unload(); // (first: two songs would take twice the memory)
+        self.play_song(id);
+    }
+
+    /// Folder searches that are done, and the end of the wait after a song that couldn't be opened.
+    fn poll_queue(&mut self, now: f64) {
+        while let Some((i, songs)) = self.looking.iter().enumerate().find_map(|(i, l)| match l.rx.try_recv() {
+            Ok(songs) => Some((i, songs)),
+            Err(crossbeam_channel::TryRecvError::Empty) => None,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Some((i, Vec::new())),
+        }) {
+            let add = self.looking.remove(i).add;
+            self.enqueue(songs, add);
+        }
+        if self.skip_at.is_some_and(|t| now >= t) {
+            self.skip_at = None;
+            if let Some(id) = self.queue.next().filter(|_| self.loading.is_none()) { self.play_song(id); }
+        }
+    }
+
+    /// No song, and none on its way.
+    fn idle(&self) -> bool { self.current_song.is_none() && self.loading.is_none() && self.skip_at.is_none() && self.looking.is_empty() }
 
     /// The archive picker: one row per MIDI in the archive, click to load it.
     fn choose_entry(&mut self, ctx: &egui::Context) {
@@ -2506,7 +2636,7 @@ impl AppState {
         });
         if let Some(i) = chosen {
             let (path, mut list) = self.choosing.take().unwrap();
-            self.load_entry(path, Some(list.swap_remove(i).0));
+            self.enqueue(vec![queue::Song::new(path, Some(list.swap_remove(i).0))], false);
         } else if !open {
             self.choosing = None;
         }
@@ -2522,7 +2652,7 @@ impl AppState {
             name = format!("{name} › {e}");
         }
         let total = std::fs::metadata(&path).map_or(1, |m| m.len());
-        self.cancel_loading();
+        self.drop_load();
         let progress = Arc::new(parser::Progress::default());
         progress.verify_all.store(self.cfg.verify_repeats, std::sync::atomic::Ordering::Relaxed);
         progress.quick_flp.store(self.cfg.flp_quick_start, std::sync::atomic::Ordering::Relaxed);
@@ -2545,13 +2675,14 @@ impl AppState {
         });
     }
 
-    fn poll_loading(&mut self) {
+    fn poll_loading(&mut self, now: f64) {
         let Some(l) = &self.loading else { return };
         let early = l.progress.early.lock().ok().and_then(|mut e| e.take());
         if let Some((midi, cut)) = early {
             let song = SongData::from_midi(l.path.clone(), midi, l.started.elapsed());
             let wait_us = song.tempo.tick_to_time_with_cache(cut, &mut Default::default());
             self.start_song(song);
+            if let Some(id) = self.loading_id { self.queue.started(id); }
             self.quick = Some((wait_us, false));
             return;
         }
@@ -2563,6 +2694,11 @@ impl AppState {
         };
         let name = self.loading.take().map(|l| l.name).unwrap_or_default();
         let quick = self.quick.take();
+        let id = self.loading_id.take();
+        if let (Some(id), Ok(song)) = (id, &result) {
+            self.queue.started(id);
+            self.queue.learn(id, song.midi.note_count as u64, song.tempo.duration_us());
+        }
         match result {
             Ok(song) => match quick {
                 // The whole song replaces its opening at the same place, playing or not.
@@ -2580,6 +2716,9 @@ impl AppState {
             },
             Err(e) => {
                 self.message = Some(chrome::Message { text: format!("Couldn't open {name}: {e}"), damaged: false });
+                self.open_at_us = None; // (`--from` is for that song)
+                if let Some(id) = id { self.queue.failed(id); }
+                if self.queue.current().is_none() && self.queue.next().is_some() { self.skip_at = Some(now + SKIP_AFTER); }
             }
         }
     }

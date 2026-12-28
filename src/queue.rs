@@ -67,8 +67,15 @@ impl Queue {
         self.songs.get(first).map(|s| s.id)
     }
 
-    pub fn next(&self) -> Option<u64> { self.songs.iter().skip(self.at + self.playing as usize).find(|s| !s.broken).map(|s| s.id) }
-    pub fn previous(&self) -> Option<u64> { self.songs[..self.at].iter().rfind(|s| !s.broken).map(|s| s.id) }
+    fn from(&self, i: usize) -> Option<u64> { self.songs.iter().skip(i).find(|s| !s.broken).map(|s| s.id) }
+    fn up_to(&self, i: usize) -> Option<u64> { self.songs[..i].iter().rfind(|s| !s.broken).map(|s| s.id) }
+
+    pub fn next(&self) -> Option<u64> { self.from(self.at + self.playing as usize) }
+    pub fn previous(&self) -> Option<u64> { self.up_to(self.at) }
+
+    /// Like `next` and `previous`, but of this song.
+    pub fn after(&self, id: u64) -> Option<u64> { self.from(self.index(id)? + 1) }
+    pub fn before(&self, id: u64) -> Option<u64> { self.up_to(self.index(id)?) }
 
     /// If none of them plays, go on with this one.
     pub fn aim(&mut self, id: u64) {
@@ -270,6 +277,13 @@ mod tests {
         assert_eq!(q.previous(), Some(id[0]));
         q.started(id[1]);
         assert!(!q.songs()[1].broken);
+    }
+
+    #[test]
+    fn neighbours_of_any_song() {
+        let (mut q, id) = q(4);
+        q.failed(id[1]);
+        assert_eq!((q.after(id[0]), q.after(id[3]), q.before(id[2]), q.before(id[0]), q.after(99)), (Some(id[2]), None, Some(id[0]), None, None));
     }
 
     #[test]

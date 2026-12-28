@@ -2,6 +2,7 @@
 
 use crate::{gpu, AppState, PlayerCommand, Settings};
 use eframe::{egui::{self, pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect}, egui_wgpu, wgpu, App};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +11,8 @@ pub struct Hand {
     pub app: AppState,
     /// What would have gone to the player's thread.
     pub sent: crossbeam_channel::Receiver<PlayerCommand>,
+    /// What the player's thread would tell the interface.
+    pub telemetry: crate::player::Latest<crate::PlayerTelemetry>,
     frame: eframe::Frame,
     size: egui::Vec2,
     scale: f32,
@@ -27,16 +30,20 @@ impl Hand {
         cfg.ui_theme.apply(&ctx);
         let (cmd_tx, sent) = crossbeam_channel::unbounded();
         let outputs = ["KDMAPI (OmniMIDI.dll)", "Microsoft GS Wavetable Synth"].map(|n| (crate::output::OutputChoice::Kdmapi, n.to_owned())).to_vec();
-        let app = AppState::new(cfg, outputs, 0, crate::player::latest().1, cmd_tx, Default::default(), Arc::new(crate::PlaybackClock::new()));
-        let mut hand = Self { ctx, app, sent, frame: eframe::Frame::_new_kittest(), size: size.into(), scale, time: 0.0, mouse: pos2(-9.0, -9.0),
+        let (telemetry, told) = crate::player::latest();
+        let app = AppState::new(cfg, outputs, 0, told, cmd_tx, Default::default(), Arc::new(crate::PlaybackClock::new()));
+        let mut hand = Self { ctx, app, sent, telemetry, frame: eframe::Frame::_new_kittest(), size: size.into(), scale, time: 0.0, mouse: pos2(-9.0, -9.0),
             shapes: vec![], textures: Default::default() };
         for _ in 0..3 { hand.run(vec![]); }
         hand
     }
 
-    pub fn run(&mut self, events: Vec<Event>) {
+    pub fn run(&mut self, events: Vec<Event>) { self.frame(egui::RawInput { events, ..Default::default() }); }
+
+    /// A frame with `input`, which needs no time and no window.
+    fn frame(&mut self, input: egui::RawInput) {
         self.time += 1.0 / 60.0;
-        let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)), time: Some(self.time), events, ..Default::default() };
+        let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)), time: Some(self.time), ..input };
         input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(self.scale);
         let out = self.ctx.run(input, |ctx| self.app.update(ctx, &mut self.frame));
         self.textures.append(out.textures_delta);
@@ -44,6 +51,24 @@ impl Hand {
     }
 
     fn rest(&mut self) { for _ in 0..12 { self.run(vec![]); } }
+
+    /// So many seconds go by for the interface, not for what it waits for.
+    pub fn seconds(&mut self, s: f32) { for _ in 0..(s * 60.0).round() as usize { self.run(vec![]); } }
+
+    pub fn until(&mut self, done: impl Fn(&AppState) -> bool) {
+        for _ in 0..3000 {
+            if done(&self.app) { return; }
+            self.run(vec![]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("it never happens");
+    }
+
+    /// Files and folders let go over the window.
+    pub fn drop_files(&mut self, paths: &[&std::path::Path]) {
+        let dropped_files = paths.iter().map(|p| egui::DroppedFile { path: Some(p.to_path_buf()), ..Default::default() }).collect();
+        self.frame(egui::RawInput { dropped_files, ..Default::default() });
+    }
 
     pub fn press(&mut self, key: Key, modifiers: Modifiers) {
         for pressed in [true, false] { self.run(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]); }
@@ -151,7 +176,7 @@ impl Hand {
             }
             "size" => { self.size = vec2(n[0], n[1]); self.rest(); }
             "open" => {
-                self.app.start_loading(rest.into());
+                self.app.open_paths(vec![rest.into()], false);
                 for _ in 0..3000 { self.run(vec![]); if self.app.loading.is_none() { break; } std::thread::sleep(Duration::from_millis(10)); }
             }
             "wait" => for _ in 0..(n[0] * 60.0) as usize { self.run(vec![]); std::thread::sleep(Duration::from_millis(16)); },
@@ -238,6 +263,246 @@ impl Shots {
         hand.run(vec![]); // (its shapes are gone)
         (w, h, data)
     }
+}
+
+/// A MIDI of so many notes, one after the other.
+pub fn song_file(dir: &Path, name: &str, notes: u8) -> PathBuf {
+    let mut midi = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk".to_vec();
+    let mut body = Vec::new();
+    for k in 0..notes { body.extend_from_slice(&[0, 0x90, 40 + k, 100, 0x81, 0x70, 0x80, 40 + k, 0]); }
+    body.extend_from_slice(&[0, 0xff, 0x2f, 0]);
+    midi.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    midi.extend_from_slice(&body);
+    let path = dir.join(name);
+    std::fs::write(&path, midi).unwrap();
+    path
+}
+
+/// A folder of songs that goes when the test is over.
+pub struct Songs(pub PathBuf);
+
+impl Songs {
+    pub fn new(test: &str, names: &[&str]) -> Self {
+        let dir = std::env::temp_dir().join(format!("kimrashi_{test}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (k, name) in names.iter().enumerate() { song_file(&dir, name, 10 + k as u8); }
+        Self(dir)
+    }
+
+    /// Drops these on a new window and waits until one of them plays.
+    pub fn play(&self, names: &[&str]) -> Hand {
+        let mut hand = Hand::new(Settings::default(), (1280.0, 760.0), 1.0);
+        self.drop_on(&mut hand, names);
+        hand.until(|app| app.current_song.is_some());
+        hand
+    }
+
+    pub fn drop_on(&self, hand: &mut Hand, names: &[&str]) {
+        let paths: Vec<PathBuf> = names.iter().map(|n| self.0.join(n)).collect();
+        hand.drop_files(&paths.iter().map(|p| p.as_path()).collect::<Vec<_>>());
+    }
+}
+
+impl Drop for Songs { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+/// The file name of what plays.
+pub fn playing(app: &AppState) -> String {
+    app.current_song.as_ref().map_or(String::new(), |s| Path::new(&s.data.path).file_name().unwrap().to_string_lossy().into_owned())
+}
+
+fn at_the_end(path: String, duration_us: u64) -> crate::PlayerTelemetry {
+    crate::PlayerTelemetry { midi_path: path, duration_us, playback_time_us: duration_us, is_playing: false, ..Default::default() }
+}
+
+/// The player says that the song has played to its end; the frame that hears of it.
+pub fn end(hand: &mut Hand) {
+    let song = hand.app.current_song.as_ref().unwrap().data.clone();
+    hand.telemetry.send(at_the_end(song.path.clone(), song.tempo.duration_us())).unwrap();
+    drop(song);
+    hand.run(vec![]);
+}
+
+#[test]
+fn dropped_files_play_one_after_another() {
+    let songs = Songs::new("one_after_another", &["10.mid", "2.mid"]);
+    let mut hand = songs.play(&["10.mid", "2.mid"]);
+    assert_eq!((playing(&hand.app), hand.app.queue.current()), ("2.mid".into(), Some(0)));
+    assert_eq!(hand.app.queue.songs()[0].facts.map(|f| f.0), Some(11));
+    let first = Arc::downgrade(&hand.app.current_song.as_ref().unwrap().data);
+    end(&mut hand);
+    assert!(hand.app.current_song.is_none() && hand.app.loading.is_some(), "the finished song goes before the next is read");
+    while hand.sent.try_recv().is_ok() {} // (what was sent to the player holds it here)
+    assert!(first.upgrade().is_none());
+    assert!(hand.find("Drop a MIDI file here").is_none());
+    hand.until(|app| app.current_song.is_some());
+    assert_eq!((playing(&hand.app), hand.app.queue.current()), ("10.mid".into(), Some(1)));
+    end(&mut hand);
+    hand.seconds(5.0);
+    assert!(playing(&hand.app) == "10.mid" && hand.app.loading.is_none());
+}
+
+#[test]
+fn a_late_end_of_another_song_skips_nothing() {
+    let songs = Songs::new("late_end", &["1.mid", "2.mid"]);
+    let mut hand = songs.play(&["1.mid", "2.mid"]);
+    hand.telemetry.send(at_the_end("old.mid".into(), 1_000_000)).unwrap();
+    hand.run(vec![]);
+    assert!(playing(&hand.app) == "1.mid" && hand.app.loading.is_none());
+}
+
+#[test]
+fn a_pause_at_the_end_is_not_an_end() {
+    let songs = Songs::new("pause", &["1.mid"]);
+    let song = songs.play(&["1.mid"]).app.current_song.take().unwrap().data;
+    let us = song.tempo.duration_us();
+    let t = at_the_end(song.path.clone(), us);
+    assert!(crate::has_ended(true, &t, &song));
+    assert!(!crate::has_ended(false, &t, &song));
+    assert!(!crate::has_ended(true, &crate::PlayerTelemetry { playback_time_us: us - 1, ..t.clone() }, &song));
+    assert!(!crate::has_ended(true, &crate::PlayerTelemetry { is_playing: true, ..t }, &song));
+}
+
+#[test]
+fn a_broken_song_is_shown_and_passed_over() {
+    let songs = Songs::new("broken", &["2.mid"]);
+    std::fs::write(songs.0.join("1.mid"), b"nonsense").unwrap();
+    let mut hand = Hand::new(Settings::default(), (1280.0, 760.0), 1.0);
+    songs.drop_on(&mut hand, &["1.mid", "2.mid"]);
+    hand.until(|app| app.message.is_some());
+    assert!(hand.app.message.as_ref().unwrap().text.contains("1.mid") && hand.app.queue.songs()[0].broken);
+    hand.seconds(2.9);
+    assert!(hand.app.loading.is_none() && hand.app.message.is_some() && hand.find("Drop a MIDI file here").is_none());
+    hand.seconds(0.2);
+    hand.until(|app| playing(app) == "2.mid");
+    assert!(hand.app.message.is_none());
+}
+
+#[test]
+fn a_song_deleted_since_is_passed_over() {
+    let songs = Songs::new("deleted", &["1.mid", "2.mid", "3.mid"]);
+    let mut hand = songs.play(&["1.mid", "2.mid", "3.mid"]);
+    std::fs::remove_file(songs.0.join("2.mid")).unwrap();
+    end(&mut hand);
+    hand.until(|app| app.message.is_some());
+    hand.seconds(3.1);
+    hand.until(|app| playing(app) == "3.mid");
+}
+
+#[test]
+fn a_new_drop_ends_the_wait() {
+    let songs = Songs::new("new_drop", &["2.mid", "9.mid"]);
+    std::fs::write(songs.0.join("1.mid"), b"nonsense").unwrap();
+    let mut hand = Hand::new(Settings::default(), (1280.0, 760.0), 1.0);
+    songs.drop_on(&mut hand, &["1.mid", "2.mid"]);
+    hand.until(|app| app.message.is_some());
+    hand.seconds(1.0);
+    songs.drop_on(&mut hand, &["9.mid"]);
+    hand.until(|app| playing(app) == "9.mid");
+    hand.seconds(5.0);
+    assert!(playing(&hand.app) == "9.mid" && hand.app.loading.is_none() && hand.app.queue.songs().len() == 1);
+}
+
+#[test]
+fn a_new_drop_ends_a_search() {
+    let songs = Songs::new("end_search", &["9.mid"]);
+    let mut hand = Hand::new(Settings::default(), (1280.0, 760.0), 1.0);
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    hand.app.looking.push(crate::Looking { rx, stop: stop.clone(), add: false });
+    hand.rest();
+    assert!(hand.find("Looking for songs…").is_some() && hand.find("Drop a MIDI file here").is_none());
+    songs.drop_on(&mut hand, &["9.mid"]);
+    assert!(stop.load(std::sync::atomic::Ordering::Relaxed) && tx.send(vec![]).is_err());
+    hand.until(|app| playing(app) == "9.mid");
+}
+
+#[test]
+fn a_click_on_a_broken_song_leaves_the_music() {
+    let songs = Songs::new("leave_music", &["2.mid", "3.mid"]);
+    std::fs::write(songs.0.join("1.mid"), b"nonsense").unwrap();
+    let mut hand = songs.play(&["2.mid", "3.mid"]);
+    let broken = hand.app.queue.add(vec![crate::queue::Song::new(songs.0.join("1.mid"), None)]).unwrap();
+    hand.app.play_song(broken);
+    hand.until(|app| app.message.is_some());
+    hand.seconds(5.0);
+    assert!(playing(&hand.app) == "2.mid" && hand.app.loading.is_none() && hand.app.skip_at.is_none() && hand.app.message.is_some());
+}
+
+#[test]
+fn a_folder_is_searched_and_played() {
+    let songs = Songs::new("folder", &["1.mid", "2.mid", "3.mid"]);
+    let mut hand = songs.play(&[""]);
+    assert_eq!((playing(&hand.app), hand.app.queue.songs().len()), ("1.mid".into(), 3));
+    let empty = songs.0.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    hand.drop_files(&[&empty]);
+    hand.until(|app| app.message.is_some());
+    assert_eq!(hand.app.message.as_ref().unwrap().text, "No MIDI files in that folder.");
+    assert_eq!((playing(&hand.app), hand.app.queue.songs().len()), ("1.mid".into(), 3));
+}
+
+#[test]
+fn control_and_arrows_change_the_song() {
+    let songs = Songs::new("control_arrows", &["1.mid", "2.mid", "3.mid"]);
+    let mut hand = songs.play(&["1.mid", "2.mid", "3.mid"]);
+    hand.press(Key::ArrowRight, Modifiers::COMMAND);
+    hand.until(|app| playing(app) == "2.mid");
+    hand.press(Key::ArrowLeft, Modifiers::COMMAND);
+    hand.until(|app| playing(app) == "1.mid");
+    hand.app.seek(4_000_000);
+    while hand.sent.try_recv().is_ok() {}
+    hand.press(Key::ArrowLeft, Modifiers::COMMAND);
+    assert!(hand.sent.try_iter().any(|c| matches!(c, PlayerCommand::Seek(0))) && hand.app.loading.is_none());
+}
+
+/// Next while the next one still loads goes one further, and Previous then stays with what plays.
+#[test]
+fn next_goes_on_from_what_loads() {
+    let songs = Songs::new("next_twice", &["1.mid", "2.mid", "3.mid"]);
+    let mut hand = songs.play(&["1.mid", "2.mid", "3.mid"]);
+    let id: Vec<u64> = hand.app.queue.songs().iter().map(|s| s.id).collect();
+    hand.app.next_song();
+    hand.app.next_song();
+    assert_eq!(hand.app.loading_id, Some(id[2]));
+    hand.app.previous_song(9_000_000);
+    assert_eq!(hand.app.loading_id, Some(id[1]));
+    hand.app.previous_song(9_000_000);
+    assert!(hand.app.loading.is_none() && hand.app.loading_id.is_none() && playing(&hand.app) == "1.mid");
+}
+
+#[test]
+fn unload_and_cancel_stop_the_queue() {
+    let songs = Songs::new("unload_cancel", &["1.mid", "2.mid"]);
+    let mut hand = songs.play(&["1.mid", "2.mid"]);
+    hand.app.unload();
+    hand.seconds(5.0);
+    assert!(hand.app.loading.is_none() && hand.app.current_song.is_none() && hand.find("Drop a MIDI file here").is_some());
+    let mut hand = songs.play(&["1.mid", "2.mid"]);
+    end(&mut hand);
+    hand.app.cancel_loading();
+    hand.seconds(5.0);
+    assert!(hand.app.loading.is_none() && hand.app.current_song.is_none());
+    assert_eq!(hand.app.queue.next(), Some(hand.app.queue.songs()[1].id));
+}
+
+#[test]
+fn a_dropped_archive_of_several_asks_unless_it_is_one_of_many() {
+    use std::io::Write;
+    let songs = Songs::new("several", &["1.mid"]);
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(songs.0.join("2.zip")).unwrap());
+    for name in ["a.mid", "b.mid"] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&std::fs::read(songs.0.join("1.mid")).unwrap()).unwrap();
+    }
+    zip.finish().unwrap();
+    let mut hand = Hand::new(Settings::default(), (1280.0, 760.0), 1.0);
+    songs.drop_on(&mut hand, &["2.zip"]);
+    hand.rest();
+    hand.click_on("b.mid");
+    hand.until(|app| app.current_song.is_some());
+    assert_eq!(hand.app.queue.songs()[0].name(), "2.zip › b.mid");
+    songs.drop_on(&mut hand, &["2.zip", "1.mid"]);
+    assert!(hand.app.choosing.is_none() && hand.app.queue.songs().len() == 2);
 }
 
 #[test]
@@ -340,14 +605,7 @@ fn escape_cancels_a_load_before_it_closes_a_dialog() {
 fn a_lost_frame_is_rendered_by_the_next() {
     if gpu::Offscreen::new(64, 64).is_err() { eprintln!("no GPU, skipped"); return; }
     let _alone = gpu::GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut midi = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk".to_vec();
-    let mut body = Vec::new();
-    for k in 0..40u8 { body.extend_from_slice(&[0, 0x90, 40 + k, 100, 0x81, 0x70, 0x80, 40 + k, 0]); }
-    body.extend_from_slice(&[0, 0xff, 0x2f, 0]);
-    midi.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    midi.extend_from_slice(&body);
-    let path = std::env::temp_dir().join(format!("kimrashi-lost-frame-{}.mid", std::process::id()));
-    std::fs::write(&path, midi).unwrap();
+    let path = song_file(&std::env::temp_dir(), &format!("kimrashi-lost-frame-{}.mid", std::process::id()), 40);
     let picture = |lose: bool| {
         let shots = Shots::new(&std::env::temp_dir().to_string_lossy());
         let cfg = Settings { view: crate::settings::ViewMode::Perspective, note_speed: 5.0, ..Settings::default() };

@@ -230,11 +230,11 @@ pub fn seek(ui: &mut Ui, now_us: u64, duration_us: u64, enabled: bool) -> Seek {
     out
 }
 
-pub enum Notice<'a> { Loading(&'a Loading), Problem { text: &'a str, damaged: bool } }
+pub enum Notice<'a> { Loading(&'a Loading), Looking, Problem { text: &'a str, damaged: bool } }
 
-/// What to show at the top of the notes; a running load comes first.
-pub fn notice<'a>(loading: Option<&'a Loading>, message: Option<&'a Message>) -> Option<Notice<'a>> {
-    loading.map(Notice::Loading).or(message.map(|m| Notice::Problem { text: &m.text, damaged: m.damaged }))
+/// What to show at the top of the notes; a running load comes first, then a search for songs.
+pub fn notice<'a>(loading: Option<&'a Loading>, looking: bool, message: Option<&'a Message>) -> Option<Notice<'a>> {
+    loading.map(Notice::Loading).or(looking.then_some(Notice::Looking)).or(message.map(|m| Notice::Problem { text: &m.text, damaged: m.damaged }))
 }
 
 /// Draws a notice at the top centre of `notes`; true: Cancel or Dismiss was pressed.
@@ -243,12 +243,14 @@ fn show_notice(ui: &mut Ui, notes: Rect, n: &Notice, details: bool) -> bool {
     let room = notes.width() - 28.0;
     let (icon, tint, what) = match n {
         Notice::Loading(_) => (None, c.text, "Cancel"),
+        Notice::Looking => (Some(Icon::Search), c.quiet, "Cancel"),
         Notice::Problem { damaged, .. } => (Some(Icon::Warning), if *damaged { c.warn } else { c.bad }, "Dismiss"),
     };
     let side = ui.painter().layout_no_wrap(what.to_owned(), bold(15.0), c.text).size().x + 24.0 + 12.0;
+    let text = match n { Notice::Problem { text, .. } => text, _ => "Looking for songs…" };
     let inside = match n {
         Notice::Loading(_) => 520.0,
-        Notice::Problem { text, .. } => ui.painter().layout_no_wrap((*text).to_owned(), regular(15.0), c.text).size().x.min(560.0) + 30.0 + side,
+        _ => ui.painter().layout_no_wrap(text.to_owned(), regular(15.0), c.text).size().x.min(560.0) + 30.0 + side,
     }.min(room - 28.0).max(120.0);
     let at = Rect::from_min_size(pos2(notes.center().x - inside / 2.0 - 14.0, notes.top() + 14.0), vec2(inside + 28.0, notes.height() - 28.0));
     let mut done = false;
@@ -265,9 +267,9 @@ fn show_notice(ui: &mut Ui, notes: Rect, n: &Notice, details: bool) -> bool {
             ui.allocate_ui_with_layout(vec2(wide, widgets::HEIGHT), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(wide);
                 match n {
-                    Notice::Problem { text, .. } => {
+                    Notice::Problem { .. } | Notice::Looking => {
                         // One line stands in the middle of the button's height.
-                        let text = ui.painter().layout((*text).to_owned(), regular(15.0), c.text, wide);
+                        let text = ui.painter().layout(text.to_owned(), regular(15.0), c.text, wide);
                         ui.add_space(((widgets::HEIGHT - text.size().y) / 2.0).max(0.0));
                         ui.label(text);
                     }
@@ -281,7 +283,7 @@ fn show_notice(ui: &mut Ui, notes: Rect, n: &Notice, details: bool) -> bool {
                 }
             });
             let r = button(ui, None, what, Kind::Normal);
-            done = if matches!(n, Notice::Loading(_)) { r.on_hover_text("Esc") } else { r }.clicked();
+            done = if !matches!(n, Notice::Problem { .. }) { r.on_hover_text("Esc") } else { r }.clicked();
         });
         if let Notice::Loading(l) = n {
             if details { ui.add_space(6.0); loading_details(ui, l); }
@@ -418,7 +420,7 @@ impl AppState {
 
     /// The empty screen, loading and problems. They never change the size of the notes.
     pub(crate) fn over_notes(&mut self, ui: &mut Ui, notes: Rect) {
-        if self.current_song.is_none() {
+        if self.idle() {
             // The notes' ground is dark in every theme.
             let c = UiTheme::Dark.colors();
             let at = invitation(ui.painter(), notes, &c, c.ctl);
@@ -426,8 +428,8 @@ impl AppState {
             let mut ui = ui.new_child(UiBuilder::new().id_salt("empty").max_rect(place).layout(Layout::centered_and_justified(egui::Direction::TopDown)));
             if button(&mut ui, Some(Icon::Open), "Open MIDI", Kind::Main).on_hover_text("Ctrl+O").clicked() { self.open_file(); }
         }
-        let Some(n) = notice(self.loading.as_ref(), self.message.as_ref()) else { return };
-        let loading = matches!(n, Notice::Loading(_));
+        let Some(n) = notice(self.loading.as_ref(), !self.looking.is_empty(), self.message.as_ref()) else { return };
+        let problem = matches!(n, Notice::Problem { .. });
         let details = self.cfg.loading_details;
         // Settings that lie over the notes leave the notice what they don't cover, or, where that is too little, lie under it.
         let covered = if self.show_settings && settings_ui::over_notes(ui.ctx().screen_rect().width()) { settings_ui::WIDTH } else { 0.0 };
@@ -437,7 +439,7 @@ impl AppState {
                 .show(ui.ctx(), |ui| show_notice(ui, notes, &n, details)).inner
         };
         if done {
-            if loading { self.cancel_loading() } else { self.message = None }
+            if problem { self.message = None } else { self.cancel_loading() }
         }
     }
 
@@ -446,6 +448,8 @@ impl AppState {
         self.playback_time_us = 0;
         self.last_telemetry.is_playing = false;
         self.current_song = None;
+        self.queue.unloaded();
+        self.skip_at = None;
         self.reset_visible_indices();
         self.clock.reset();
         let _ = self.cmd_tx.send(PlayerCommand::Stop);
@@ -556,9 +560,10 @@ mod tests {
         let (_tx, rx) = crossbeam_channel::bounded(1);
         let l = Loading { name: String::new(), path: String::new(), rx, progress: Default::default(), total: 1, started: std::time::Instant::now() };
         let m = Message { text: "x".into(), damaged: false };
-        assert!(matches!(notice(Some(&l), Some(&m)), Some(Notice::Loading(_))));
-        assert!(matches!(notice(None, Some(&m)), Some(Notice::Problem { damaged: false, .. })));
-        assert!(notice(None, None).is_none());
+        assert!(matches!(notice(Some(&l), true, Some(&m)), Some(Notice::Loading(_))));
+        assert!(matches!(notice(None, true, Some(&m)), Some(Notice::Looking)));
+        assert!(matches!(notice(None, false, Some(&m)), Some(Notice::Problem { damaged: false, .. })));
+        assert!(notice(None, false, None).is_none());
     }
 
     #[test]
