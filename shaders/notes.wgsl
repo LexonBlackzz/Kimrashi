@@ -278,9 +278,10 @@ fn fs_notes(input: VertexOutput) -> @location(0) vec4<f32> {
     // each; side borders are measured in screen pixels instead (uv.x per pixel, in this triangle).
     let perspective = globals.perspective_far > 0.0 && globals.horizontal == 0u;
     let uv_x_per_px = max(fwidth(input.uv.x), 1e-6);
-    // Perspective: a far note under 8 px wide fades to its border colour (all of it under 5.5 px). Its inside would be a
-    // pixel or two that comes and goes with alignment, drawing moire swirls across the distance.
-    let narrow = select(1.0, smoothstep(5.5, 8.0, input.width_px), perspective);
+    // Perspective: a far note under 8 px wide fades to one even colour (all of it under 5.5 px), about the average of its
+    // inside and border. Its inside would be a pixel or two that comes and goes with alignment, drawing moire swirls
+    // across the distance; its border's colour alone made the distance nearly black. Short notes get the same colour.
+    let narrow = select(1.0, smoothstep(5.5, 8.0, input.width_px) * (1.0 - f32(input.thin)), perspective);
 
     if (globals.flat_mode == 0u) {
         let srgb = input.color * input.color;
@@ -301,7 +302,7 @@ fn fs_notes(input: VertexOutput) -> @location(0) vec4<f32> {
         } else {
             color = srgb;
         }
-        color = mix(dark, color, narrow);
+        color = mix(srgb * 0.7, color, narrow);
     }
 
     // Piano From Above: a border of the color at 20% brightness (key-width scaled, 1-3 px),
@@ -318,7 +319,7 @@ fn fs_notes(input: VertexOutput) -> @location(0) vec4<f32> {
             ((input.edges & 1u) != 0u && p.y < d) ||
             ((input.edges & 2u) != 0u && p.y > size_px.y - d);
         color = select(input.color * mix(1.0, 0.6, input.uv.x), input.color * 0.2, border || input.thin != 0u);
-        color = mix(input.color * 0.2, color, narrow);
+        color = mix(input.color * 0.6, color, narrow);
     }
 
     // Blocks: the near end and side are the base colour, darkened.

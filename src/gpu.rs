@@ -1774,14 +1774,26 @@ mod tests {
     }
 
     #[test]
-    fn perspective_keeps_narrow_far_notes_dark() {
+    fn perspective_keeps_narrow_far_notes_even_and_bright() {
         let Ok(mut gpu) = Offscreen::new(64, 64) else { eprintln!("no GPU, skipped"); return };
-        // Near the far edge (rows 1..3) this note is about 5 px wide: a 1 px PFA border leaves a
-        // 1..3 px inside that comes and goes with pixel alignment (moire). It should be border colour (20 %).
+        // Near the far edge (rows 1..3) this note is about 5 px wide: a 1 px PFA border leaves a 1..3 px inside that
+        // comes and goes with pixel alignment (moire). It is one colour there, between the border's (20 %) and the inside's.
         let view = NoteView { flat_mode: 2, ..persp() };
         let px = draw(&mut gpu, &[LayerDraw { instances: one_note(0.8, 0.2, [255, 0, 0]), view }]);
-        let brightest = (1..4).flat_map(|y| (24..40).map(move |x| (x, y))).map(|(x, y)| px(x, y)[0]).max().unwrap();
-        assert!((40..=60).contains(&brightest), "brightest {brightest}");
+        let lit: Vec<u8> = (1..4).flat_map(|y| (24..40).map(move |x| (x, y))).map(|(x, y)| px(x, y)[0]).filter(|&r| r > 0).collect();
+        let (least, most) = (*lit.iter().min().unwrap(), *lit.iter().max().unwrap());
+        assert!(least >= 140 && most <= 165, "{least} to {most}");
+    }
+
+    #[test]
+    fn perspective_keeps_short_notes_bright() {
+        let Ok(mut gpu) = Offscreen::new(64, 64) else { eprintln!("no GPU, skipped"); return };
+        // About 2 px tall just above the keyboard: all border in flat views, as in Piano From Above.
+        for flat_mode in [0, 2] {
+            let px = draw(&mut gpu, &[LayerDraw { instances: one_note(0.0, 0.01, [255, 0, 0]), view: NoteView { flat_mode, ..persp() } }]);
+            let most = (56..64).map(|y| px(24, y)[0]).max().unwrap();
+            assert!((140..=200).contains(&most), "style {flat_mode}: {most}");
+        }
     }
 
     #[test]
