@@ -492,11 +492,11 @@ impl Strips {
         self.shown.as_ref().map_or(0.0, |s| ((s.head as f64 - (self.row + view as u64) as f64) * s.grid.px / 1e3) as f32)
     }
 
-    /// The keys lit at the keyboard line, and their colours: by the newest note that began since the last
-    /// frame (one shorter than a frame would be missed otherwise), else by the one there.
-    pub fn lit(&self) -> ([bool; KEYS], [Color32; KEYS]) {
+    /// The keys lit at the keyboard line, those struck (a note began on them since the last frame), and the
+    /// colours: of the newest note that began (one shorter than a frame would be missed otherwise), else of the one there.
+    pub fn lit(&self) -> ([bool; KEYS], [bool; KEYS], [Color32; KEYS]) {
         let (mut lit, mut colors) = ([false; KEYS], [Color32::TRANSPARENT; KEYS]);
-        let Some(strip) = &self.shown else { return (lit, colors) };
+        let Some(strip) = &self.shown else { return (lit, lit, colors) };
         let mut light = |key: usize, c: &[u8; 4]| (lit[key], colors[key]) = (true, Color32::from_rgb(c[0], c[1], c[2]));
         let (from, mut began) = (self.row + 1 - self.passed, [false; KEYS]);
         for rows in strip.rows.iter().rev().filter(|r| r.first <= self.row && r.end() >= from) {
@@ -511,7 +511,7 @@ impl Strips {
                 }
             }
         }
-        (lit, colors)
+        (lit, began, colors)
     }
 }
 
@@ -747,11 +747,13 @@ mod tests {
 
     /// Frames until the view is painted (the painter runs on its own time).
     fn settled(strips: &mut Strips, song: &VisualSong, grid: RowGrid, now: u64, view: usize, ring: usize) -> gpu::Film {
+        let last = strips.row;
         for _ in 0..5000 {
             let film = strips.frame(song, grid, now, view, ring);
             let ready = |f: &gpu::Film| f.scale == 1.0 && f.row == grid.row_at(now) && f.rows.last().is_some_and(|r| r.end() >= f.row + view as u64);
             if let Some(film) = film.filter(ready) { return film; }
             std::thread::sleep(Duration::from_millis(1));
+            strips.row = last; // (asked again it is still the same frame: what passed the line in it stays)
         }
         panic!("the strip never covered the view at {now}");
     }
@@ -766,7 +768,7 @@ mod tests {
             Self { visible, instances: Arc::default() }
         }
 
-        fn frame(&mut self, song: &VisualSong, now: u64, speed: f32, view: u32) -> (gpu::NoteView, [bool; KEYS], [Color32; KEYS]) {
+        fn frame(&mut self, song: &VisualSong, now: u64, speed: f32, view: u32) -> (gpu::NoteView, [bool; KEYS], [bool; KEYS], [Color32; KEYS]) {
             let now = crate::snap_to_row(now, speed, view);
             // (a little past the view: notes come in a whole tick at a time)
             let end = now + (speed as f64 * 1e6) as u64 + 5_000;
@@ -777,8 +779,8 @@ mod tests {
                 if v.through >= end || v.worker.as_ref().is_some_and(|w| w.pending.is_some()) { break; }
                 std::thread::sleep(Duration::from_millis(1));
             }
-            let (lit, colors) = crate::build_note_instances(song, v, now, end, speed, view, true, crate::Perspective::OFF, &mut self.instances);
-            (gpu::NoteView { row_mode: v.row_mode, ..gpu::NoteView::vertical(speed, now, -1.0, 2) }, lit, colors)
+            let (lit, struck, colors) = crate::build_note_instances(song, v, now, end, speed, view, true, crate::Perspective::OFF, &mut self.instances);
+            (gpu::NoteView { row_mode: v.row_mode, ..gpu::NoteView::vertical(speed, now, -1.0, 2) }, lit, struck, colors)
         }
     }
 
@@ -799,16 +801,16 @@ mod tests {
 
     #[test]
     fn the_strip_shows_what_drawing_the_notes_shows() {
-        let mut compared = 0;
+        let (mut compared, mut again) = (0, 0);
         for (mode, speed, view, tracks, notes, seed) in [(1, 0.5, 300, 3, 250, 5), (2, 0.5, 100, 8, 400, 9), (1, 2.0, 200, 12, 900, 77), (2, 3.0, 64, 16, 1500, 3), (1, 0.05, 256, 4, 300, 21), (1, 4.0, 3000, 6, 700, 13)] {
             let song = overlapping_song(tracks, notes, seed);
             let grid = RowGrid::new(speed, view as u32, mode);
             let (mut strips, mut old) = (Strips::default(), Reference::new(mode));
             let mut now = 0u64;
-            let mut jumped = false;
+            let (mut jumped, mut was) = (false, [false; KEYS]);
             while now < 5_000_000 {
                 let film = settled(&mut strips, &song, grid, now, view, view * 4 + 300);
-                let (picture, lit, colors) = old.frame(&song, now, speed, view as u32);
+                let (picture, lit, struck, colors) = old.frame(&song, now, speed, view as u32);
                 let (mut got, mut want) = (cells(&film, view), gpu::grid_cells(&old.instances, picture, 100, view));
                 // The one difference meant: drawing the notes ends one that comes in over the far edge there.
                 for (i, c) in got.iter_mut().chain(&mut want).enumerate() { if i % view + 3 >= view { c[3] &= !(FAR << 2); } }
@@ -817,13 +819,17 @@ mod tests {
                     panic!("mode {mode} speed {speed} now {now}: key {} row {}\n got {:?}\nwant {:?}", i / view, i % view, near(&got), near(&want));
                 }
                 compared += want.iter().filter(|c| c[3] & NOTE != 0).count();
-                let (l, c) = strips.lit();
+                let (l, s, c) = strips.lit();
                 for key in 0..KEYS { assert_eq!((l[key], c[key]), (lit[key], colors[key]), "mode {mode} speed {speed} now {now} key {key}"); }
+                for key in 0..KEYS { assert_eq!(s[key], struck[key], "struck: mode {mode} speed {speed} now {now} key {key}"); }
+                again += (0..KEYS).filter(|&key| s[key] && was[key]).count();
+                was = l;
                 // A stall or a seek ahead in the middle; otherwise uneven frames.
                 now += if now > 1_000_000 && !jumped { jumped = true; 1_700_000 } else { 11_000 + now % 29_000 };
             }
         }
         assert!(compared > 100_000, "{compared} cells had notes");
+        assert!(again > 1000, "{again} times a lit key was struck again");
     }
 
     /// The same pixels as the notes drawn as they were, with the ring going round several times, both

@@ -354,6 +354,7 @@ pub(crate) fn draw_piano_roll(
     let pitch_span_i = (pitch_max as i32 - pitch_min as i32 + 1).max(1);
 
     let mut active_keys = [false; crate::KEYS];
+    let mut struck = [false; crate::KEYS];
     let mut active_colors = [Color32::TRANSPARENT; crate::KEYS];
     let mut gpu_key_positions = [gpu::KeyPosition {
         left: 0.0,
@@ -442,7 +443,7 @@ pub(crate) fn draw_piano_roll(
             let t0 = Instant::now();
             let grid = crate::RowGrid::new(speed, time_px as u32, visible.row_mode);
             if let Some(film) = strips.frame(song, grid, now_us, time_px as usize, ring) {
-                (active_keys, active_colors) = strips.lit();
+                (active_keys, struck, active_colors) = strips.lit();
                 if !gpu::no_notes() {
                     painter.add(gpu::NotesCallback::film(note_area, state.target_format, 0, film, gpu_key_positions,
                         gpu::NoteView { horizontal: side.is_some(), row_mode: visible.row_mode, ..gpu::NoteView::vertical(speed, now_us, match side {
@@ -465,7 +466,7 @@ pub(crate) fn draw_piano_roll(
             times.decoded = visible.last_batch;
             let t0 = Instant::now();
 
-            (active_keys, active_colors) = build_note_instances(
+            (active_keys, struck, active_colors) = build_note_instances(
                 song, visible, now_us, window_end, speed, time_px as u32, piano_layout, persp, instances,
             );
 
@@ -541,7 +542,7 @@ pub(crate) fn draw_piano_roll(
     }
     match confetti_look.filter(|_| along_bottom && song.is_some()) {
         Some(look) => {
-            confetti.update(now_us, &active_keys, &active_colors, &columns, &look);
+            confetti.update(now_us, &active_keys, &struck, &active_colors, &columns, &look);
             let quads = confetti.quads(note_area.left(), note_area.width(), note_area.bottom(), note_area.height(), &look);
             paint_quads(&painter.with_clip_rect(note_area.union(keyboard_rect)), &quads);
         }

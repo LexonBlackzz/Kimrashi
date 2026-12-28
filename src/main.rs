@@ -2846,7 +2846,7 @@ fn build_note_instances(
     // Rows at the perspective view's times (see `row_times`); `Perspective::OFF` = even rows.
     perspective: Perspective,
     instances: &mut Arc<gpu::InstanceRing>,
-) -> ([bool; crate::KEYS], [Color32; crate::KEYS]) {
+) -> ([bool; crate::KEYS], [bool; crate::KEYS], [Color32; crate::KEYS]) {
     if visible.instance_ring_id != instances.id() {
         *instances = Arc::new(gpu::InstanceRing::default());
         visible.instance_ring_id = instances.id();
@@ -2862,6 +2862,7 @@ fn build_note_instances(
     }
     visible.build_profile[4] = t_retire.elapsed();
     let mut active_keys = [false; crate::KEYS];
+    let mut struck = [false; crate::KEYS];
     let mut active_colors = [Color32::TRANSPARENT; crate::KEYS];
     // A key lights for a note sounding now or started since the last frame: notes shorter than a
     // frame would otherwise light it only when one happens to span a frame's instant.
@@ -2870,6 +2871,9 @@ fn build_note_instances(
     // Flat views draw notes on whole rows: one reaches the keyboard line once its rounded start does,
     // up to half a row before its own (see `RowGrid`).
     let lit_us = if perspective.is_on() { now_us } else { now_us + (height_time as f64 * 5e5 / height_px.max(1) as f64) as u64 };
+    // A key is struck by each note that reached the line since the last frame, not by what shows again of an older one.
+    let line = since + (lit_us - now_us);
+    let strikes = |n: &NoteSegment| n.start_us > line && n.start_us <= lit_us && n.channel & NO_START_BORDER == 0;
     let dense = visible.dense(height_time, height_px);
     let style = (piano_layout, dense);
     if !dense {
@@ -2889,6 +2893,7 @@ fn build_note_instances(
             for i in indices {
                 let note = visible.window[i];
                 let color = song.color_for(&note);
+                struck[note.pitch as usize] |= strikes(&note);
                 if note.start_us <= lit_us && (note.end_us > lit_us || note.start_us > since) && !active_keys[note.pitch as usize] {
                     active_keys[note.pitch as usize] = true;
                     active_colors[note.pitch as usize] = color;
@@ -2902,6 +2907,7 @@ fn build_note_instances(
             visible.instance_expiry = expiry;
         } else {
             for note in visible.window.iter().rev() {
+                struck[note.pitch as usize] |= strikes(note);
                 if note.start_us <= lit_us && (note.end_us > lit_us || note.start_us > since) && !active_keys[note.pitch as usize] {
                     active_keys[note.pitch as usize] = true;
                     active_colors[note.pitch as usize] = song.color_for(note);
@@ -2915,12 +2921,13 @@ fn build_note_instances(
             Arc::make_mut(instances).cap(visible.max_instances, now_us, piano_layout);
         }
         visible.instance_dirty = false;
-        return (active_keys, active_colors);
+        return (active_keys, struck, active_colors);
     }
     // Keyboard state includes sounding notes too short to cover a raster sample.
     let t0 = Instant::now();
     for (pitch, key) in visible.keys.iter().enumerate() {
         let mut before = key.starts.partition_point(|&start| start <= lit_us);
+        struck[pitch] = (0..before).rev().take_while(|&p| key.starts[p] > line).any(|p| visible.window.get(key.indices[p]).is_some_and(&strikes));
         // The newest note started since the last frame, however short.
         if before > 0 && key.starts[before - 1] > since {
             if let Some(note) = visible.window.get(key.indices[before - 1]) {
@@ -2971,7 +2978,7 @@ fn build_note_instances(
         Arc::make_mut(instances).cap(visible.max_instances, now_us, piano_layout);
     }
     visible.build_profile[5] = t0.elapsed();
-    (active_keys, active_colors)
+    (active_keys, struck, active_colors)
 }
 
 fn color_from_hsv(h: f32, s: f32, v: f32) -> Color32 {
@@ -3781,9 +3788,31 @@ mod tests {
         let old_colour = instances[0].key_color;
         song.set_palette(theme::NotePalette::Pitch, &[], 7);
         visible.instance_ring_id = u64::MAX; // what the UI does on a palette change
-        let (active, colours) = build_note_instances(&song, &mut visible, 6000, 16_000, 0.01, 100, false, crate::Perspective::OFF, &mut instances);
+        let (active, _, colours) = build_note_instances(&song, &mut visible, 6000, 16_000, 0.01, 100, false, crate::Perspective::OFF, &mut instances);
         assert_ne!(old_colour, instances[0].key_color);
         assert!(active[60]);
         assert_eq!(colours[60], song.color_for(&visible.window[1]));
+    }
+
+    /// Notes that follow each other without a gap keep a key lit, and still each strike it, once.
+    #[test]
+    fn every_note_strikes_its_key_once() {
+        let song = test_song();
+        for height in [100, 4000] { // (few rows: queried row by row; many: note by note)
+            let note = |i: u64, pitch| NoteSegment { source: 0, start_us: i * 20_000, end_us: (i + 1) * 20_000, track: 1, channel: 2, pitch };
+            let mut visible = indexed((0..50).flat_map(|i| [note(i, 60), note(i, 61)]).collect(), false);
+            let mut instances = Arc::new(gpu::InstanceRing::default());
+            let (mut strikes, mut dark) = (0, 0);
+            for f in 0..200u64 {
+                let now = 1000 + f * 4000;
+                let (active, struck, _) = build_note_instances(&song, &mut visible, now, now + 500_000, 0.5, height, false, crate::Perspective::OFF, &mut instances);
+                strikes += struck[60] as usize;
+                dark += !active[60] as usize;
+                assert!(!struck[62] && struck[60] == struck[61]);
+                // The same moment again (paused): no new strike.
+                assert!(!build_note_instances(&song, &mut visible, now, now + 500_000, 0.5, height, false, crate::Perspective::OFF, &mut instances).1[60]);
+            }
+            assert_eq!((strikes, dark), (39, 0), "{height} rows"); // (those from 20 to 780 ms)
+        }
     }
 }

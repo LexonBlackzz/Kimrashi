@@ -282,7 +282,7 @@ pub fn run(cfg: &Settings, mut on_frame: impl FnMut(&Report) -> bool) -> Result<
         let deficit = (-t).max(0.0) as f32;
         let window_end = (now_us + future_us).saturating_sub((deficit * 1e6) as u64).max(now_us).min(duration_us.max(now_us));
         let mut frame = free_rx.try_recv().unwrap_or_default();
-        let (mut active, colors) = if matrix {
+        let (mut active, mut struck, colors) = if matrix {
             gpu.render(&[], &keys, note_rect, [20, 20, 24], &mut frame);
             cells.advance(&visual.data, visual.data.tempo.time_to_tick(now_us));
             let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
@@ -290,13 +290,13 @@ pub fn run(cfg: &Settings, mut on_frame: impl FnMut(&Report) -> bool) -> Result<
                 let col = crate::matrix::color(&visual, k, c, a);
                 fill_rect(&mut frame, width, crate::matrix::cell_rect(area, k, v), [col.r(), col.g(), col.b()]);
             }
-            ([false; crate::KEYS], [egui::Color32::TRANSPARENT; crate::KEYS])
+            ([false; crate::KEYS], [false; crate::KEYS], [egui::Color32::TRANSPARENT; crate::KEYS])
         } else if parallax {
             let mut draws = layers.frame(&visual, now_us, duration_us, speed, look.parallax_far, time_px, look.note_mode(),
                 look.collapse_overlaps, look.row_mode(), look.max_instances, piano);
             for d in &mut draws { d.view.time_shift += deficit; }
             gpu.render(&draws, &keys, note_rect, [20, 20, 24], &mut frame);
-            ([false; crate::KEYS], [egui::Color32::TRANSPARENT; crate::KEYS])
+            ([false; crate::KEYS], [false; crate::KEYS], [egui::Color32::TRANSPARENT; crate::KEYS])
         } else {
             visible.set_snap((!persp.is_on()).then(|| crate::RowGrid::new(speed, time_px, look.row_mode())), true);
             visible.advance(&visual.data, now_us, window_end, future_us / time_px as u64);
@@ -306,7 +306,7 @@ pub fn run(cfg: &Settings, mut on_frame: impl FnMut(&Report) -> bool) -> Result<
             gpu.render(&[gpu::LayerDraw { instances: instances.clone(), view }], &keys, note_rect, [20, 20, 24], &mut frame);
             lit
         };
-        if deficit > 0.0 { active = [false; crate::KEYS]; }
+        if deficit > 0.0 { (active, struck) = ([false; crate::KEYS], [false; crate::KEYS]); }
         if cfg.title && cfg.lead >= 1.0 {
             // Half-dark band behind the title, fading with it (the text itself is drawn by ffmpeg).
             let dim = 1.0 - 0.5 * intro_fade(f as f64 / cfg.fps as f64, cfg.lead as f64);
@@ -383,7 +383,7 @@ pub fn run(cfg: &Settings, mut on_frame: impl FnMut(&Report) -> bool) -> Result<
                 }
             }
             if let Some(cl) = &confetti_look {
-                confetti.update(now_us, &active, &colors, &columns, cl);
+                confetti.update(now_us, &active, &struck, &colors, &columns, cl);
                 crate::pfa::fill(&mut frame, width, &confetti.quads(0.0, width as f32, note_h as f32, note_h as f32, cl));
             }
         }
