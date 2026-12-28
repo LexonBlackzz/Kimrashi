@@ -27,7 +27,7 @@ pub enum Panel { #[default] Closed, Settings, Queue }
 
 /// What was pressed in the top bar.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Press { Previous, Next, Queue, Open, Play, Stop, Unload, Export, Diagnose, Update, Settings, Tempo(f64), NoteSpeed(f64), Drag, Minimize, Maximize, Close }
+pub enum Press { Fullscreen, Previous, Next, Queue, Open, Play, Stop, Unload, Export, Diagnose, Update, Settings, Tempo(f64), NoteSpeed(f64), Drag, Minimize, Maximize, Close }
 
 pub struct SongLine<'a> { pub name: String, pub path: String, pub summary: String, pub details: &'a dyn Fn() -> String }
 
@@ -39,6 +39,8 @@ pub struct Bar<'a> {
     pub queue_open: bool,
     /// More than one song in the queue: with Previous and Next.
     pub several: bool,
+    /// In watch mode.
+    pub watching: bool,
     /// The words of the update button, if there is an update.
     pub update: Option<&'a str>,
     pub tempo: f64,
@@ -72,12 +74,28 @@ fn note_speed(ui: &mut Ui, v: &mut f64) -> bool {
 const STEPPER: f32 = 60.0;
 const WHOLE_STEPPER: f32 = STEPPER + 54.0;
 
+/// A bar along the top or the bottom of the window: with room of its own or, in watch mode, `over` the notes.
+fn along<R>(ctx: &egui::Context, side: egui::panel::TopBottomSide, height: f32, over: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let top = side == egui::panel::TopBottomSide::Top;
+    let (id, fill) = (egui::Id::new(if top { "bar" } else { "seek" }), colors(ctx).bar);
+    if !over {
+        return egui::TopBottomPanel::new(side, id).exact_height(height).show_separator_line(false).frame(Frame::new().fill(fill)).show(ctx, add).inner;
+    }
+    let all = ctx.screen_rect();
+    let rect = if top { all.with_max_y(all.top() + height) } else { all.with_min_y(all.bottom() - height) };
+    // (at once: it is there for two seconds)
+    egui::Area::new(id.with("over")).fixed_pos(rect.min).constrain(false).fade_in(false).show(ctx, |ui| {
+        ui.allocate_rect(rect, Sense::hover());
+        ui.painter().rect_filled(rect, 0, fill);
+        add(&mut ui.new_child(UiBuilder::new().max_rect(rect)))
+    }).inner
+}
+
 /// Draws the top bar; returns what was pressed in it, and where it is.
-pub fn bar(ctx: &egui::Context, b: &Bar) -> (Option<Press>, Rect) {
+pub fn bar(ctx: &egui::Context, b: &Bar, over: bool) -> (Option<Press>, Rect) {
     let c = colors(ctx);
     let mut press = None;
-    let panel = egui::TopBottomPanel::top("bar").exact_height(BAR_HEIGHT).show_separator_line(false).frame(Frame::new().fill(c.bar));
-    let rect = panel.show(ctx, |ui| {
+    let rect = along(ctx, egui::panel::TopBottomSide::Top, BAR_HEIGHT, over, |ui| {
         let rect = ui.max_rect();
         let mut hit = |p: Press| press = Some(p);
         ui.style_mut().interaction.selectable_labels = false; // (a word would take the drag)
@@ -150,6 +168,8 @@ pub fn bar(ctx: &egui::Context, b: &Bar) -> (Option<Press>, Rect) {
                         });
                     }
                 }
+                let (icon, name) = if b.watching { (Icon::Restore, "Leave fullscreen") } else { (Icon::Maximize, "Fullscreen") };
+                if menu_item(ui, Some(icon), name, false).on_hover_text("F11. The bars hide while the mouse is still").clicked() { hit(Press::Fullscreen); }
                 ui.add_enabled_ui(has_song, |ui| {
                     if menu_item(ui, Some(Icon::Film), "Export video", false).on_hover_text("Render the song to an MP4 with ffmpeg").clicked() { hit(Press::Export); }
                 });
@@ -184,7 +204,7 @@ pub fn bar(ctx: &egui::Context, b: &Bar) -> (Option<Press>, Rect) {
             ui.interact(at, ui.id().with("summary"), Sense::hover()).on_hover_ui(|ui| { ui.label((song.details)()); });
         }
         rect
-    }).inner;
+    });
     (press, rect)
 }
 
@@ -366,10 +386,11 @@ impl AppState {
             settings_open: self.panel == Panel::Settings,
             queue_open: self.panel == Panel::Queue,
             several: self.queue.songs().len() > 1,
+            watching: self.watch.on,
             update: update.as_deref(),
             tempo: self.tempo,
             note_speed: self.cfg.note_speed as f64,
-            window: OWN_TITLE_BAR.then_some(maximized),
+            window: OWN_TITLE_BAR.then_some(maximized || self.watch.on),
         };
         let window = |c| ctx.send_viewport_cmd(c);
         // Pulled down while maximized: where the mouse is on the screen, and where it held the bar (x: of its width).
@@ -381,8 +402,11 @@ impl AppState {
                 if ctx.input(|i| i.pointer.primary_down()) { window(ViewportCommand::StartDrag); }
             }
         }
-        match bar(ctx, &b).0 {
+        match bar(ctx, &b, self.watch.on).0 {
             None => {}
+            Some(Press::Fullscreen) => self.toggle_watch(ctx),
+            Some(Press::Maximize) if self.watch.on => self.toggle_watch(ctx),
+            Some(Press::Drag) if self.watch.on => {}
             Some(Press::Open) => self.open_file(false),
             Some(Press::Previous) => self.previous_song(now_us),
             Some(Press::Next) => self.next_song(),
@@ -422,10 +446,9 @@ impl AppState {
 
     /// Puts the time under the mouse into `now_us` while the bar is held.
     pub(crate) fn seek_bar(&mut self, ctx: &egui::Context, now_us: &mut u64, duration_us: u64) {
-        let frame = Frame::new().fill(colors(ctx).bar);
         let has_song = self.current_song.is_some();
-        let out = egui::TopBottomPanel::bottom("seek").exact_height(SEEK_HEIGHT).show_separator_line(false).frame(frame)
-            .show(ctx, |ui| seek(ui, *now_us, if has_song { duration_us } else { 0 }, has_song)).inner;
+        let out = along(ctx, egui::panel::TopBottomSide::Bottom, SEEK_HEIGHT, self.watch.on,
+            |ui| seek(ui, *now_us, if has_song { duration_us } else { 0 }, has_song));
         self.slider_override_us = None;
         match out {
             Seek::No => {}
@@ -454,7 +477,9 @@ impl AppState {
         let problem = matches!(n, Notice::Problem { .. });
         let details = self.cfg.loading_details;
         // A panel that lies over the notes leaves the notice what it doesn't cover, or, where that is too little, lies under it.
-        let covered = if self.panel != Panel::Closed && settings_ui::over_notes(ui.ctx().screen_rect().width()) { settings_ui::WIDTH } else { 0.0 };
+        let over = self.watch.on || settings_ui::over_notes(ui.ctx().screen_rect().width());
+        let covered = if self.panel != Panel::Closed && over { settings_ui::WIDTH } else { 0.0 };
+        let notes = if self.watch.on && self.watch.shown { notes.with_min_y(notes.top() + BAR_HEIGHT) } else { notes };
         let free = notes.with_max_x(notes.right() - covered);
         let done = if free.width() >= 400.0 { show_notice(ui, free, &n, details) } else {
             egui::Area::new(egui::Id::new("notice")).order(egui::Order::Foreground).fixed_pos(notes.min).constrain(false)
@@ -463,6 +488,36 @@ impl AppState {
         if done {
             if problem { self.message = None } else { self.cancel_loading() }
         }
+    }
+
+    /// F11: fullscreen, with the bars over the notes while the mouse moves.
+    pub(crate) fn toggle_watch(&mut self, ctx: &egui::Context) {
+        let on = !self.watch.on;
+        self.watch.set(on, ctx.input(|i| i.time));
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(on));
+    }
+
+    fn dialog_open(&self) -> bool {
+        self.export.open || self.benchmark.is_some() || self.diagnose.is_some() || self.choosing.is_some() || self.updater.is_open()
+    }
+
+    /// Before anything is drawn: the keys of watch mode, and whether the bars show.
+    pub(crate) fn watch_frame(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(fullscreen) = ctx.input(|i| i.viewport().fullscreen) { self.watch.window(fullscreen); }
+        let esc = |i: &mut egui::InputState| i.consume_key(egui::Modifiers::NONE, Key::Escape);
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F11)) || self.watch.on && !self.watch.busy && ctx.input_mut(esc) { self.toggle_watch(ctx); }
+        let (now, mouse, stirred) = ctx.input(|i| (i.time, i.pointer.latest_pos(), i.pointer.any_pressed() || i.raw_scroll_delta != Vec2::ZERO));
+        let all = ctx.screen_rect();
+        let on_bar = self.watch.shown && mouse.is_some_and(|m| all.contains(m) && (m.y < all.top() + BAR_HEIGHT || m.y > all.bottom() - SEEK_HEIGHT));
+        let held = on_bar || self.panel != Panel::Closed || egui::Popup::is_any_open(ctx) || self.dialog_open() || self.idle()
+            || self.slider_override_us.is_some() || ctx.wants_keyboard_input();
+        self.watch.bars(now, mouse, stirred, held)
+    }
+
+    /// After everything is drawn.
+    pub(crate) fn watch_end(&mut self, ctx: &egui::Context) {
+        self.watch.busy = self.loading.is_some() || !self.looking.is_empty() || self.dialog_open() || egui::Popup::is_any_open(ctx) || ctx.wants_keyboard_input();
+        if self.watch.on && !self.watch.shown { ctx.set_cursor_icon(egui::CursorIcon::None); }
     }
 
     pub(crate) fn unload(&mut self) {
@@ -535,19 +590,22 @@ mod tests {
     }
 
     /// What a click at every tenth point of the bar does, and whether one opened the menu.
-    fn sweep(width: f32, name: &str, update: Option<&str>, several: bool) -> (Vec<Press>, bool) {
+    fn sweep(width: f32, name: &str, update: Option<&str>, several: bool) -> (Vec<Press>, bool) { sweep_over(width, name, update, several, false) }
+
+    fn sweep_over(width: f32, name: &str, update: Option<&str>, several: bool, over: bool) -> (Vec<Press>, bool) {
         let song = SongLine { name: name.into(), path: String::new(), summary: "529.4M notes · 35.9 MB".into(), details: &|| String::new() };
-        let b = Bar { song: Some(song), playing: false, settings_open: false, queue_open: false, several, update, tempo: 1.0, note_speed: 0.3, window: Some(false) };
+        let b = Bar { song: Some(song), playing: false, settings_open: false, queue_open: false, several, watching: over, update, tempo: 1.0, note_speed: 0.3, window: Some(false) };
         let (mut presses, mut menu) = (vec![], false);
         for x in (5..width as i32).step_by(10) {
             let ctx = egui::Context::default();
             ctx.set_fonts(crate::cjk::definitions(false));
             let pos = pos2(x as f32, 23.0);
             let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-            for events in [vec![Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![]] {
+            // (the first frame of what lies over something only measures it)
+            for events in [vec![], vec![Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![]] {
                 let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 360.0))), events, ..Default::default() };
                 let _ = ctx.run(input, |ctx| {
-                    let (press, rect) = bar(ctx, &b);
+                    let (press, rect) = bar(ctx, &b, over);
                     assert_eq!((rect.width(), rect.height()), (width, 46.0));
                     presses.extend(press);
                 });
@@ -575,6 +633,13 @@ mod tests {
         let (presses, _) = sweep(1280.0, "Song.mid", None, false);
         assert!(presses.contains(&Press::Tempo(1.1)) && presses.contains(&Press::Tempo(0.95)), "{presses:?}");
         assert!(presses.contains(&Press::NoteSpeed(0.32)) && presses.contains(&Press::NoteSpeed(0.28)));
+    }
+
+    #[test]
+    fn the_bar_over_the_notes_is_the_same_bar() {
+        for width in [560.0, 1280.0] {
+            assert_eq!(sweep_over(width, "Song.mid", None, true, true), sweep(width, "Song.mid", None, true));
+        }
     }
 
     #[test]
@@ -617,14 +682,14 @@ mod tests {
 
     /// What pressing at `from`, and letting go at `to`, does to an 800 x 600 window without a song.
     fn grab(from: Pos2, to: Pos2) -> (Vec<Press>, Vec<ViewportCommand>) {
-        let b = Bar { song: None, playing: false, settings_open: false, queue_open: false, several: false, update: None, tempo: 1.0, note_speed: 0.3, window: Some(false) };
+        let b = Bar { song: None, playing: false, settings_open: false, queue_open: false, several: false, watching: false, update: None, tempo: 1.0, note_speed: 0.3, window: Some(false) };
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::cjk::definitions(false));
         let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
         let (mut presses, mut commands) = (vec![], vec![]);
         for events in [vec![Event::PointerMoved(from)], vec![], vec![button(from, true)], vec![Event::PointerMoved(to)], vec![button(to, false)], vec![]] {
             let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))), events, ..Default::default() };
-            let out = ctx.run(input, |ctx| { presses.extend(bar(ctx, &b).0); resize_edges(ctx); });
+            let out = ctx.run(input, |ctx| { presses.extend(bar(ctx, &b, false).0); resize_edges(ctx); });
             commands.extend(out.viewport_output.into_values().flat_map(|v| v.commands));
         }
         (presses, commands)

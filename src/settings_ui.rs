@@ -1,6 +1,6 @@
 //! The settings panel: docked beside the notes, so that a change shows at once.
 
-use crate::chrome::Panel;
+use crate::chrome::{Panel, BAR_HEIGHT, SEEK_HEIGHT};
 use crate::chrome::Message;
 use crate::icons::Icon;
 use crate::settings::{EffectsPreset, Graphics, KeyboardSide, Settings, StatsMode, ViewMode};
@@ -267,11 +267,13 @@ fn swatch(ui: &mut Ui, rgb: &mut [u8; 3]) {
     ui.color_edit_button_srgb(rgb);
 }
 
-/// What is open at the right, beside the notes or over them.
-fn side_panel(ctx: &egui::Context, id: &'static str, add: impl FnOnce(&mut Ui)) {
+/// What is open at the right, beside the notes or over them (always over them when `watching`).
+fn side_panel(ctx: &egui::Context, id: &'static str, watching: bool, add: impl FnOnce(&mut Ui)) {
     let frame = Frame::new().fill(colors(ctx).bg).inner_margin(Margin { left: 12, right: 6, top: 10, bottom: 0 });
-    if over_notes(ctx.screen_rect().width()) {
-        let room = ctx.available_rect();
+    if watching || over_notes(ctx.screen_rect().width()) {
+        // (the bars over the notes take no room of their own)
+        let all = ctx.available_rect();
+        let room = if watching { Rect::from_min_max(all.min + vec2(0.0, BAR_HEIGHT), all.max - vec2(0.0, SEEK_HEIGHT)) } else { all };
         let room = room.with_min_x((room.right() - WIDTH).max(room.left()));
         egui::Area::new(egui::Id::new(id)).fixed_pos(room.min).constrain(false).show(ctx, |ui| {
             frame.show(ui, |ui| {
@@ -299,10 +301,11 @@ impl AppState {
         for (key, which) in [(Key::Comma, Panel::Settings), (Key::L, Panel::Queue)] {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key)) { self.toggle_panel(which); }
         }
+        let watching = self.watch.on;
         match self.panel {
             Panel::Closed => {}
-            Panel::Settings => side_panel(ctx, "settings", |ui| self.settings(ui)),
-            Panel::Queue => side_panel(ctx, "queue", |ui| self.queue_list(ui)),
+            Panel::Settings => side_panel(ctx, "settings", watching, |ui| self.settings(ui)),
+            Panel::Queue => side_panel(ctx, "queue", watching, |ui| self.queue_list(ui)),
         }
     }
 

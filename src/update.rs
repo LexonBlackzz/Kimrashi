@@ -383,6 +383,7 @@ impl Updater {
     }
 
     pub fn open_window(&mut self) { self.window = true; }
+    pub fn is_open(&self) -> bool { self.window }
 
     /// The settings card: the switch, a check by hand and its result, or this version.
     pub fn settings(&mut self, ui: &mut egui::Ui, i: &Info) {

@@ -13,6 +13,11 @@ pub struct Hand {
     pub sent: crossbeam_channel::Receiver<PlayerCommand>,
     /// What the player's thread would tell the interface.
     pub telemetry: crate::player::Latest<crate::PlayerTelemetry>,
+    /// What the interface told the window, and the mouse's cursor after the last frame.
+    pub commands: Vec<egui::ViewportCommand>,
+    pub cursor: egui::CursorIcon,
+    /// What the window says of itself.
+    pub fullscreen: Option<bool>,
     frame: eframe::Frame,
     size: egui::Vec2,
     scale: f32,
@@ -32,7 +37,7 @@ impl Hand {
         let outputs = ["KDMAPI (OmniMIDI.dll)", "Microsoft GS Wavetable Synth"].map(|n| (crate::output::OutputChoice::Kdmapi, n.to_owned())).to_vec();
         let (telemetry, told) = crate::player::latest();
         let app = AppState::new(cfg, outputs, 0, told, cmd_tx, Default::default(), Arc::new(crate::PlaybackClock::new()));
-        let mut hand = Self { ctx, app, sent, telemetry, frame: eframe::Frame::_new_kittest(), size: size.into(), scale, time: 0.0, mouse: pos2(-9.0, -9.0),
+        let mut hand = Self { ctx, app, sent, telemetry, commands: vec![], cursor: Default::default(), fullscreen: None, frame: eframe::Frame::_new_kittest(), size: size.into(), scale, time: 0.0, mouse: pos2(-9.0, -9.0),
             shapes: vec![], textures: Default::default() };
         for _ in 0..3 { hand.run(vec![]); }
         hand
@@ -44,10 +49,13 @@ impl Hand {
     fn frame(&mut self, input: egui::RawInput) {
         self.time += 1.0 / 60.0;
         let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)), time: Some(self.time), ..input };
-        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(self.scale);
+        let window = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        (window.native_pixels_per_point, window.fullscreen) = (Some(self.scale), self.fullscreen);
         let out = self.ctx.run(input, |ctx| self.app.update(ctx, &mut self.frame));
         self.textures.append(out.textures_delta);
         self.shapes = out.shapes;
+        self.cursor = out.platform_output.cursor_icon;
+        self.commands.extend(out.viewport_output.into_values().flat_map(|v| v.commands));
     }
 
     fn rest(&mut self) { for _ in 0..12 { self.run(vec![]); } }
@@ -607,11 +615,178 @@ fn a_number_left_half_typed_is_gone() {
     assert!(hand.app.panel == crate::chrome::Panel::Settings && hand.find("Unlimited").is_some());
 }
 
+fn endless_load() -> crate::Loading {
+    crate::Loading { name: "song.mid".into(), path: "song.mid".into(), rx: crossbeam_channel::never(), progress: Default::default(), total: 1, started: std::time::Instant::now() }
+}
+
+/// Whether the top bar shows.
+fn bars(hand: &Hand) -> bool { hand.find("Tempo").is_some() }
+
+/// Watching these songs, with the bars gone.
+fn watching(songs: &Songs, names: &[&str]) -> Hand {
+    let mut hand = songs.play(names);
+    hand.press(Key::F11, Modifiers::NONE);
+    hand.seconds(2.1);
+    assert!(hand.app.watch.on && !bars(&hand));
+    hand
+}
+
+#[test]
+fn watching_hides_the_bars_and_keeps_the_notes() {
+    let songs = Songs::new("watching", &["1.mid"]);
+    let mut hand = songs.play(&["1.mid"]);
+    let before = hand.app.notes;
+    hand.press(Key::F11, Modifiers::NONE);
+    assert!(hand.commands.contains(&egui::ViewportCommand::Fullscreen(true)));
+    let all = hand.app.notes;
+    assert!(bars(&hand) && hand.cursor != egui::CursorIcon::None && all.height() > before.height() + 60.0 && all.width() == 1280.0);
+    hand.seconds(2.1);
+    assert!(!bars(&hand) && hand.cursor == egui::CursorIcon::None && hand.app.notes == all);
+    while hand.sent.try_recv().is_ok() {}
+    hand.press(Key::Space, Modifiers::NONE);
+    hand.press(Key::ArrowRight, Modifiers::NONE);
+    let sent: Vec<PlayerCommand> = hand.sent.try_iter().collect();
+    assert!(matches!(sent[..], [PlayerCommand::Pause, PlayerCommand::Seek(5_000_000..)]) && !bars(&hand));
+    hand.to(600.0, 300.0);
+    hand.seconds(0.1);
+    assert!(bars(&hand) && hand.cursor != egui::CursorIcon::None && hand.app.notes == all);
+    hand.press(Key::L, Modifiers::COMMAND);
+    assert!(hand.find("Queue").is_some() && hand.app.notes == all);
+    hand.press(Key::F11, Modifiers::NONE);
+    hand.press(Key::L, Modifiers::COMMAND);
+    assert!(!hand.app.watch.on && hand.app.notes == before && hand.commands.contains(&egui::ViewportCommand::Fullscreen(false)));
+}
+
+#[test]
+fn an_open_panel_or_menu_keeps_the_bars() {
+    let songs = Songs::new("keeps_bars", &["1.mid"]);
+    let mut hand = watching(&songs, &["1.mid"]);
+    hand.press(Key::L, Modifiers::COMMAND);
+    hand.seconds(5.0);
+    assert!(bars(&hand));
+    hand.press(Key::L, Modifiers::COMMAND);
+    hand.seconds(0.1);
+    assert!(!bars(&hand));
+    let more = hand.more();
+    hand.to(more.x, more.y + 200.0);
+    hand.seconds(0.1);
+    hand.click(more.x, more.y);
+    hand.to(more.x + 10.0, more.y + 60.0);
+    hand.seconds(5.0);
+    assert!(bars(&hand) && hand.find("Leave fullscreen").is_some());
+    hand.click(300.0, 300.0);
+    hand.seconds(2.1);
+    assert!(!bars(&hand));
+    for y in [20.0, 750.0] {
+        hand.to(420.0, y);
+        hand.seconds(5.0);
+        assert!(bars(&hand), "the mouse is on a bar");
+        hand.to(420.0, 300.0);
+        hand.seconds(2.1);
+        assert!(!bars(&hand));
+    }
+}
+
+#[test]
+fn the_menu_and_the_window_button_leave() {
+    let songs = Songs::new("menu_leaves", &["1.mid"]);
+    let mut hand = songs.play(&["1.mid"]);
+    let more = hand.more();
+    hand.click(more.x, more.y);
+    hand.click_on("Fullscreen");
+    assert!(hand.app.watch.on);
+    hand.click(more.x, more.y);
+    hand.click_on("Leave fullscreen");
+    assert!(!hand.app.watch.on);
+    if !crate::chrome::OWN_TITLE_BAR { return; }
+    hand.press(Key::F11, Modifiers::NONE);
+    hand.commands.clear();
+    hand.drag(pos2(550.0, 23.0), pos2(600.0, 90.0));
+    assert!(hand.app.watch.on && hand.commands.is_empty(), "the bar moves no fullscreen window: {:?}", hand.commands);
+    hand.click(1280.0 - 66.0, 23.0);
+    assert!(!hand.app.watch.on && hand.commands == [egui::ViewportCommand::Fullscreen(false)]);
+}
+
+#[test]
+fn escape_leaves_last() {
+    let songs = Songs::new("escape_last", &["1.mid"]);
+    let mut hand = watching(&songs, &["1.mid"]);
+    hand.press(Key::Comma, Modifiers::COMMAND);
+    hand.seconds(0.1);
+    hand.click_on("Search settings");
+    hand.show("update", "");
+    hand.app.loading = Some(endless_load());
+    hand.rest();
+    let state = |hand: &Hand| (hand.app.loading.is_some(), hand.find("Update").is_some(), hand.ctx.wants_keyboard_input(), hand.app.watch.on);
+    assert_eq!(state(&hand), (true, true, true, true));
+    let mut seen = vec![];
+    for _ in 0..4 {
+        hand.press(Key::Escape, Modifiers::NONE);
+        seen.push(hand.app.watch.on);
+    }
+    assert!(seen[0] && seen[1] && !seen[3], "{seen:?}");
+    assert_eq!(state(&hand), (false, false, false, false));
+}
+
+#[test]
+fn the_bars_stay_away_between_songs() {
+    let songs = Songs::new("between", &["1.mid", "3.mid"]);
+    std::fs::write(songs.0.join("2.mid"), b"nonsense").unwrap();
+    for names in [&["1.mid", "3.mid"][..], &["1.mid", "2.mid", "3.mid"][..]] {
+        let mut hand = watching(&songs, names);
+        end(&mut hand);
+        for _ in 0..3000 {
+            assert!(!bars(&hand) && hand.cursor == egui::CursorIcon::None);
+            if playing(&hand.app) == "3.mid" { break; }
+            hand.run(vec![]);
+            if hand.app.loading.is_some() { std::thread::sleep(Duration::from_millis(5)); }
+        }
+        assert_eq!(playing(&hand.app), "3.mid");
+        for _ in 0..60 { hand.run(vec![]); assert!(!bars(&hand)); }
+    }
+}
+
+#[test]
+fn without_a_song_the_bars_stay() {
+    let mut hand = Hand::new(Settings::default(), (1280.0, 760.0), 1.0);
+    hand.press(Key::F11, Modifiers::NONE);
+    hand.seconds(5.0);
+    assert!(bars(&hand) && hand.find("Open MIDI").is_some());
+}
+
+/// The system can take a window out of fullscreen too.
+#[test]
+fn a_window_that_leaves_fullscreen_ends_it() {
+    let songs = Songs::new("system_leaves", &["1.mid"]);
+    let mut hand = watching(&songs, &["1.mid"]);
+    hand.fullscreen = Some(false); // (not there yet)
+    hand.seconds(0.1);
+    hand.fullscreen = Some(true);
+    hand.seconds(0.1);
+    assert!(hand.app.watch.on);
+    hand.fullscreen = Some(false);
+    hand.seconds(0.1);
+    assert!(!hand.app.watch.on && bars(&hand));
+}
+
+/// A problem shows below the top bar, and can be dismissed there.
+#[test]
+fn a_notice_is_not_under_the_bar() {
+    let songs = Songs::new("notice_bar", &["1.mid"]);
+    let mut hand = watching(&songs, &["1.mid"]);
+    hand.app.message = Some(crate::chrome::Message { text: "Something is wrong".into(), damaged: false });
+    hand.to(600.0, 400.0);
+    hand.rest();
+    assert!(bars(&hand) && hand.find("Dismiss").unwrap().y > 60.0);
+    hand.click_on("Dismiss");
+    assert!(hand.app.message.is_none());
+}
+
 #[test]
 fn escape_cancels_a_load_before_it_closes_a_dialog() {
     let mut hand = Hand::new(Settings::default(), (1280.0, 760.0), 1.0);
     hand.show("update", "");
-    hand.app.loading = Some(crate::Loading { name: "song.mid".into(), path: "song.mid".into(), rx: crossbeam_channel::never(), progress: Default::default(), total: 1, started: std::time::Instant::now() });
+    hand.app.loading = Some(endless_load());
     hand.press(Key::Escape, Modifiers::NONE);
     assert!(hand.app.loading.is_none() && hand.find("Update").is_some());
 }

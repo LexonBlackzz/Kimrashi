@@ -35,6 +35,7 @@ mod svms;
 mod sig;
 mod update;
 mod vsync;
+mod watch;
 mod icons;
 mod chrome;
 mod stats;
@@ -2149,6 +2150,7 @@ struct AppState {
     choosing: Option<(std::path::PathBuf, Vec<(String, u64)>)>,
     panel: chrome::Panel,
     queue_view: queue_ui::View,
+    watch: watch::Watch,
     /// Where the notes were drawn last.
     #[cfg(test)]
     notes: egui::Rect,
@@ -2213,6 +2215,7 @@ impl AppState {
             choosing: None,
             panel: Default::default(),
             queue_view: Default::default(),
+            watch: Default::default(),
             #[cfg(test)]
             notes: egui::Rect::NOTHING,
             settings_tab: settings_ui::SettingsTab::Look,
@@ -2338,6 +2341,8 @@ impl eframe::App for AppState {
         };
         current_time_us = current_time_us.min(duration_us);
 
+        let bars = self.watch_frame(ctx);
+
         // Consumed before the widgets run, so a focused button doesn't also react to it.
         if self.current_song.is_some()
             && !ctx.wants_keyboard_input()
@@ -2383,8 +2388,10 @@ impl eframe::App for AppState {
         self.updater.window(ctx);
         self.choose_entry(ctx);
 
-        self.top_bar(ctx, current_time_us);
-        self.seek_bar(ctx, &mut current_time_us, duration_us);
+        if bars {
+            self.top_bar(ctx, current_time_us);
+            self.seek_bar(ctx, &mut current_time_us, duration_us);
+        }
         self.panels(ctx);
 
         let look = (self.cfg.ui_theme, self.cfg.note_palette, self.cfg.custom_colors.clone(), self.cfg.rainbow_size);
@@ -2436,7 +2443,8 @@ impl eframe::App for AppState {
         self.export.window(ctx);
         self.benchmark_window(ctx);
         self.diagnose_window(ctx);
-        chrome::resize_edges(ctx);
+        if !self.watch.on { chrome::resize_edges(ctx); }
+        self.watch_end(ctx);
 
         if let Some(log) = &mut self.frame_log {
             let t = &mut self.frame_times;
