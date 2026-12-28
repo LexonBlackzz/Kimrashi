@@ -181,7 +181,8 @@ fn main() {
                 height: 64,
             })
             .with_inner_size([1280.0, 720.0])
-            .with_min_inner_size([560.0, 360.0]),
+            .with_min_inner_size([560.0, 360.0])
+            .with_decorations(!chrome::OWN_TITLE_BAR),
         depth_buffer: gpu::DEPTH_BITS,
         // Real swap-chain VSync (fixed at startup). Waiting for the blank by hand and then
         // presenting uncapped tears wherever the scanout happens to be when the frame lands.
@@ -2385,6 +2386,7 @@ impl eframe::App for AppState {
         self.export.window(ctx);
         self.benchmark_window(ctx);
         self.diagnose_window(ctx);
+        chrome::resize_edges(ctx);
 
         if let Some(log) = &mut self.frame_log {
             let t = &mut self.frame_times;

@@ -6,6 +6,7 @@ use crate::theme::{colors, Colors, UiTheme};
 use crate::ui::{loading_details, secs, short_time};
 use crate::widgets::{self, bold, button, heavy, icon_button, menu_item, regular, Kind, Stepper};
 use crate::{AppState, Loading, PlayerCommand};
+use eframe::egui::viewport::ResizeDirection;
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, Frame, Key, Layout, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui,
     UiBuilder, Vec2, ViewportCommand, WidgetInfo, WidgetType};
 use std::sync::atomic::Ordering::Relaxed;
@@ -71,6 +72,7 @@ pub fn bar(ctx: &egui::Context, b: &Bar) -> (Option<Press>, Rect) {
     let rect = panel.show(ctx, |ui| {
         let rect = ui.max_rect();
         let mut hit = |p: Press| press = Some(p);
+        ui.style_mut().interaction.selectable_labels = false; // (a word would take the drag)
         // First, so that everything else lies over it.
         if b.window.is_some() {
             let empty = ui.interact(rect, ui.id().with("drag"), Sense::click_and_drag());
@@ -347,6 +349,15 @@ impl AppState {
             window: OWN_TITLE_BAR.then_some(maximized),
         };
         let window = |c| ctx.send_viewport_cmd(c);
+        // Pulled down while maximized: where the mouse is on the screen, and where it held the bar (x: of its width).
+        let pulled = egui::Id::new("pulled down");
+        if let Some((mouse, held)) = ctx.data(|d| d.get_temp::<(Pos2, Vec2)>(pulled)).filter(|_| !maximized) {
+            ctx.data_mut(|d| d.remove_temp::<(Pos2, Vec2)>(pulled));
+            if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+                window(ViewportCommand::OuterPosition(mouse - vec2(held.x * outer.width(), held.y)));
+                if ctx.input(|i| i.pointer.primary_down()) { window(ViewportCommand::StartDrag); }
+            }
+        }
         match bar(ctx, &b).0 {
             None => {}
             Some(Press::Open) => self.open_file(),
@@ -362,7 +373,21 @@ impl AppState {
                 self.clock.set_speed(t);
             }
             Some(Press::NoteSpeed(s)) => self.cfg.note_speed = s as f32,
-            Some(Press::Drag) => window(ViewportCommand::StartDrag),
+            Some(Press::Drag) => {
+                let (inner, outer, by) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect, i.pointer.press_origin().zip(i.pointer.latest_pos())));
+                if let (Some(inner), Some(outer), Some((from, to))) = (inner, outer, by) {
+                    if maximized {
+                        // Windows restores a window that is pulled down only while its snapping is on. Off, it doesn't
+                        // answer, and winit then waits for that drag's end and starts no other.
+                        window(ViewportCommand::Maximized(false));
+                        ctx.data_mut(|d| d.insert_temp(pulled, (inner.min + to.to_vec2(), vec2(from.x / inner.width(), from.y))));
+                    } else {
+                        // The mouse has moved a little by the time it counts as a drag: the window catches up first.
+                        window(ViewportCommand::OuterPosition(outer.min + (to - from)));
+                        window(ViewportCommand::StartDrag);
+                    }
+                }
+            }
             Some(Press::Minimize) => window(ViewportCommand::Minimized(true)),
             Some(Press::Maximize) => window(ViewportCommand::Maximized(!maximized)),
             Some(Press::Close) => window(ViewportCommand::Close),
@@ -417,8 +442,48 @@ impl AppState {
     }
 }
 
-/// Whether the top bar is the window's title bar.
-pub const OWN_TITLE_BAR: bool = false;
+/// Whether the top bar is the window's title bar. Not on Linux: what a window without one can do differs too much there.
+pub const OWN_TITLE_BAR: bool = cfg!(windows);
+
+/// How far in from its edges a window without the system's frame is resized.
+const GRIP: f32 = 5.0;
+
+pub fn edge(pos: Pos2, window: Rect, grip: f32) -> Option<ResizeDirection> {
+    use ResizeDirection::*;
+    let (left, right) = (pos.x < window.left() + grip, pos.x > window.right() - grip);
+    let (top, bottom) = (pos.y < window.top() + grip, pos.y > window.bottom() - grip);
+    Some(match (left, right, top, bottom) {
+        (true, _, true, _) => NorthWest,
+        (_, true, true, _) => NorthEast,
+        (true, _, _, true) => SouthWest,
+        (_, true, _, true) => SouthEast,
+        (true, ..) => West,
+        (_, true, ..) => East,
+        (_, _, true, _) => North,
+        (_, _, _, true) => South,
+        _ => return None,
+    })
+}
+
+/// Lets the edges resize the window. Last in the frame, so that their cursor wins.
+pub fn resize_edges(ctx: &egui::Context) {
+    use egui::CursorIcon as C;
+    if !OWN_TITLE_BAR || ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)) { return; }
+    // Over everything else, or a press in the corner would close the window too.
+    let w = ctx.screen_rect();
+    for (i, side) in [w.with_max_x(w.left() + GRIP), w.with_min_x(w.right() - GRIP), w.with_max_y(w.top() + GRIP), w.with_min_y(w.bottom() - GRIP)].into_iter().enumerate() {
+        egui::Area::new(egui::Id::new(("edge", i))).order(egui::Order::Tooltip).fixed_pos(side.min).constrain(false)
+            .show(ctx, |ui| { ui.allocate_rect(side, Sense::DRAG); });
+    }
+    let (pos, pressed, held) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_pressed(), i.pointer.any_down()));
+    let Some(dir) = pos.and_then(|p| edge(p, w, GRIP)).filter(|_| pressed || !held) else { return };
+    use ResizeDirection::*;
+    ctx.set_cursor_icon(match dir {
+        North => C::ResizeNorth, South => C::ResizeSouth, East => C::ResizeEast, West => C::ResizeWest,
+        NorthEast => C::ResizeNorthEast, SouthEast => C::ResizeSouthEast, NorthWest => C::ResizeNorthWest, SouthWest => C::ResizeSouthWest,
+    });
+    if pressed { ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir)); }
+}
 
 #[cfg(test)]
 mod tests {
@@ -503,5 +568,46 @@ mod tests {
         assert!(a > 15_000_000 && a < 35_000_000 && b > 60_000_000 && b < 80_000_000, "{a} {b}");
         assert_eq!(run(vec![button(700.0, false)]), Seek::To(b));
         assert_eq!(run(vec![]), Seek::No);
+    }
+
+    /// What pressing at `from`, and letting go at `to`, does to an 800 x 600 window without a song.
+    fn grab(from: Pos2, to: Pos2) -> (Vec<Press>, Vec<ViewportCommand>) {
+        let b = Bar { song: None, playing: false, settings_open: false, update: None, tempo: 1.0, note_speed: 0.3, window: Some(false) };
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::cjk::definitions(false));
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let (mut presses, mut commands) = (vec![], vec![]);
+        for events in [vec![Event::PointerMoved(from)], vec![], vec![button(from, true)], vec![Event::PointerMoved(to)], vec![button(to, false)], vec![]] {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))), events, ..Default::default() };
+            let out = ctx.run(input, |ctx| { presses.extend(bar(ctx, &b).0); resize_edges(ctx); });
+            commands.extend(out.viewport_output.into_values().flat_map(|v| v.commands));
+        }
+        (presses, commands)
+    }
+
+    #[test]
+    fn the_edge_beside_a_button_only_resizes() {
+        for at in [pos2(997.0, 2.0), pos2(997.0, 23.0), pos2(978.0, 2.0)] {
+            let (presses, commands) = grab(at, at);
+            assert!(presses.is_empty() && matches!(commands[..], [ViewportCommand::BeginResize(_)]), "{at}: {presses:?} {commands:?}");
+        }
+        assert_eq!(grab(pos2(978.0, 23.0), pos2(978.0, 23.0)).0, [Press::Close]);
+    }
+
+    #[test]
+    fn the_words_in_the_bar_move_the_window_too() {
+        for x in [300.0, 440.0, 630.0] {
+            assert_eq!(grab(pos2(x, 23.0), pos2(x + 30.0, 40.0)).0, [Press::Drag], "{x}");
+        }
+    }
+
+    #[test]
+    fn edges_and_corners_resize() {
+        use egui::viewport::ResizeDirection::*;
+        let w = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        for (x, y, want) in [(1.0, 300.0, Some(West)), (799.0, 300.0, Some(East)), (400.0, 1.0, Some(North)), (400.0, 599.0, Some(South)),
+            (2.0, 2.0, Some(NorthWest)), (798.0, 2.0, Some(NorthEast)), (2.0, 598.0, Some(SouthWest)), (798.0, 598.0, Some(SouthEast)), (400.0, 300.0, None)] {
+            assert_eq!(edge(pos2(x, y), w, 5.0), want, "{x},{y}");
+        }
     }
 }
