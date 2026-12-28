@@ -244,6 +244,7 @@ fn main() {
         native_options,
         Box::new(move |cc| {
             cjk::install(&cc.egui_ctx);
+            cfg.ui_theme.apply(&cc.egui_ctx);
             draw_threads();
             if let Some(rs) = &cc.wgpu_render_state {
                 let (info, limits) = (rs.adapter.get_info(), rs.device.limits());
