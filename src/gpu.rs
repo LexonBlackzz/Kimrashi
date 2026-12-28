@@ -1927,7 +1927,7 @@ mod tests {
     fn the_directx_device_outlives_its_users() {
         use winapi::um::unknwnbase::IUnknown;
         // (keeps d3d12.dll loaded, not a device)
-        let _library = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::DX12, ..Default::default() });
+        let library = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::DX12, ..Default::default() });
         let Ok(gpu) = Offscreen::new(64, 64) else { eprintln!("no GPU, skipped"); return };
         // SAFETY: `raw_device` is a COM pointer; `AddRef` keeps it valid until the `Release` below.
         let device = unsafe { gpu.device.as_hal::<wgpu::hal::api::Dx12, _, _>(|device| device.map(|device| {
@@ -1936,8 +1936,11 @@ mod tests {
             device
         })) };
         let Some(device) = device else { eprintln!("not DirectX, skipped"); return };
+        let software = library.enumerate_adapters(wgpu::Backends::DX12).iter().all(|a| a.get_info().device_type == wgpu::DeviceType::Cpu);
         drop(gpu);
-        assert!(unsafe { (*device).Release() } > 0, "this was the last use of the device");
+        let uses = unsafe { (*device).Release() };
+        if software { eprintln!("no GPU, skipped"); return; } // (Windows' own renderer may be released)
+        assert!(uses > 0, "this was the last use of the device");
     }
 
     #[test]
