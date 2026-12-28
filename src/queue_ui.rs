@@ -149,10 +149,10 @@ impl AppState {
         match act {
             None => {}
             Some(Act::Play(id)) => self.play_song(id),
-            Some(Act::Remove(id)) => self.queue.remove(id),
+            Some(Act::Remove(id)) => { self.queue.remove(id); self.forget_removed(); }
             Some(Act::Move(id, to)) => self.queue.move_to(id, to),
             Some(Act::Add) => self.open_file(true),
-            Some(Act::Clear) => self.queue.clear(),
+            Some(Act::Clear) => { self.queue.clear(); self.forget_removed(); }
         }
     }
 }
@@ -222,6 +222,41 @@ mod tests {
         assert!(hand.app.loading.is_none());
         hand.click_on("Clear");
         assert_eq!((order(&hand).as_str(), playing(&hand.app).as_str()), ("1", THREE[0]));
+    }
+
+    /// Clicks the button that removes a song.
+    fn remove(hand: &mut Hand, name: &str) { let y = row(hand, name).y; hand.click(1280.0 - 26.0, y); }
+
+    #[test]
+    fn a_song_removed_while_it_loads_does_not_play() {
+        let (_songs, mut hand) = open("list_remove_loading");
+        hand.app.next_song();
+        hand.app.loading.as_mut().unwrap().rx = crossbeam_channel::never();
+        remove(&mut hand, THREE[1]);
+        assert!(hand.app.loading.is_none() && playing(&hand.app) == THREE[0]);
+        // Between two songs the one after it is next.
+        let (_songs, mut hand) = open("list_remove_between");
+        crate::shots::end(&mut hand);
+        hand.app.loading.as_mut().unwrap().rx = crossbeam_channel::never();
+        remove(&mut hand, THREE[1]);
+        hand.until(|app| playing(app) == THREE[2]);
+        // And with none left, nothing is.
+        let (_songs, mut hand) = open("list_clear_between");
+        crate::shots::end(&mut hand);
+        hand.app.loading.as_mut().unwrap().rx = crossbeam_channel::never();
+        hand.click_on("Clear");
+        assert!(hand.app.idle() && hand.app.queue.songs().is_empty());
+    }
+
+    #[test]
+    fn removing_an_opening_keeps_its_rest_coming() {
+        let (_songs, mut hand) = open("list_remove_opening");
+        let id = hand.app.queue.songs()[0].id;
+        hand.app.next_song();
+        hand.app.loading.as_mut().unwrap().rx = crossbeam_channel::never();
+        (hand.app.loading_id, hand.app.quick) = (Some(id), Some((60_000_000, false)));
+        remove(&mut hand, THREE[0]);
+        assert!(hand.app.loading.is_some() && hand.app.quick.is_some());
     }
 
     #[test]

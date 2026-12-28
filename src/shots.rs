@@ -619,6 +619,119 @@ fn endless_load() -> crate::Loading {
     crate::Loading { name: "song.mid".into(), path: "song.mid".into(), rx: crossbeam_channel::never(), progress: Default::default(), total: 1, started: std::time::Instant::now() }
 }
 
+/// Puts a load in the place of the real one: it ends when the sender says so.
+fn load_by_hand(hand: &mut Hand) -> crossbeam_channel::Sender<Result<Arc<crate::song::SongData>, String>> {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    hand.app.loading = Some(crate::Loading { rx, ..endless_load() });
+    tx
+}
+
+#[test]
+fn a_song_that_ends_while_a_broken_one_loads_goes_on() {
+    let songs = Songs::new("ends_while_loading", &["1.mid", "2.mid", "3.mid"]);
+    let mut hand = songs.play(&["1.mid", "2.mid", "3.mid"]);
+    hand.app.next_song();
+    let load = load_by_hand(&mut hand);
+    end(&mut hand);
+    assert!(playing(&hand.app) == "1.mid" && hand.app.loading.is_some());
+    load.send(Err("broken".into())).unwrap();
+    hand.run(vec![]);
+    assert!(hand.app.message.is_some() && hand.app.queue.songs()[1].broken);
+    hand.seconds(2.9);
+    assert!(hand.app.loading.is_none());
+    for _ in 0..20 { if hand.app.loading.is_none() { hand.run(vec![]); } }
+    assert!(hand.app.loading.is_some() && hand.app.current_song.is_none(), "never two in memory");
+    hand.until(|app| playing(app) == "3.mid");
+}
+
+/// The end is forgotten when the song is played again from somewhere.
+#[test]
+fn a_song_sought_back_after_its_end_plays_on() {
+    let songs = Songs::new("sought_back", &["1.mid", "2.mid", "3.mid"]);
+    let mut hand = songs.play(&["1.mid", "2.mid", "3.mid"]);
+    hand.app.next_song();
+    let load = load_by_hand(&mut hand);
+    end(&mut hand);
+    hand.app.seek(0);
+    hand.app.toggle_play(0);
+    load.send(Err("broken".into())).unwrap();
+    hand.seconds(5.0);
+    assert!(playing(&hand.app) == "1.mid" && hand.app.loading.is_none());
+}
+
+/// An FL project's opening waits at its end for the rest; without a rest it plays on.
+#[test]
+fn an_opening_whose_rest_never_comes_plays_on() {
+    let songs = Songs::new("opening", &["1.mid", "2.mid"]);
+    for cancel in [true, false] {
+        let mut hand = songs.play(&["1.mid", "2.mid"]);
+        let load = load_by_hand(&mut hand);
+        hand.app.loading_id = Some(hand.app.queue.songs()[0].id);
+        hand.app.quick = Some((0, false));
+        hand.run(vec![]);
+        assert!(!hand.app.last_telemetry.is_playing && hand.app.quick == Some((0, true)), "it waits");
+        if cancel { hand.press(Key::Escape, Modifiers::NONE); } else { load.send(Err("broken".into())).unwrap(); }
+        hand.seconds(0.1);
+        assert!(hand.app.last_telemetry.is_playing && hand.app.quick.is_none() && hand.app.loading.is_none(), "cancel: {cancel}");
+        end(&mut hand);
+        hand.until(|app| playing(app) == "2.mid");
+    }
+}
+
+/// Next and then Previous during an opening: its rest is loaded after all.
+#[test]
+fn going_back_to_an_opening_loads_its_rest() {
+    let songs = Songs::new("back_to_opening", &["1.mid", "2.mid"]);
+    let mut hand = songs.play(&["1.mid", "2.mid"]);
+    let id = hand.app.queue.songs()[0].id;
+    let first = crate::queue::Song { facts: None, ..hand.app.queue.songs()[0].clone() };
+    let second = hand.app.queue.songs()[1].clone();
+    hand.app.queue.replace(vec![first, second]); // (as while only its opening is known)
+    let ids: Vec<u64> = hand.app.queue.songs().iter().map(|s| s.id).collect();
+    assert_ne!(ids[0], id);
+    hand.app.queue.started(ids[0]);
+    hand.app.next_song();
+    hand.app.previous_song(0);
+    assert_eq!(hand.app.loading_id, Some(ids[0]));
+}
+
+#[test]
+fn songs_added_during_a_search_come_after_it() {
+    let songs = Songs::new("added_during", &["1.mid", "9.mid"]);
+    let mut hand = Hand::new(Settings::default(), (1280.0, 760.0), 1.0);
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    hand.app.looking.push(crate::Looking { rx, stop: Default::default(), add: false });
+    hand.press(Key::L, Modifiers::COMMAND);
+    songs.drop_on(&mut hand, &["9.mid"]);
+    for _ in 0..20 { hand.run(vec![]); std::thread::sleep(Duration::from_millis(5)); }
+    assert!(hand.app.current_song.is_none() && hand.app.loading.is_none() && hand.app.queue.songs().is_empty(), "it waits for the folder");
+    tx.send(vec![crate::queue::Song::new(songs.0.join("1.mid"), None)]).unwrap();
+    hand.until(|app| playing(app) == "1.mid" && app.looking.is_empty());
+    hand.seconds(1.0);
+    let names: Vec<_> = hand.app.queue.songs().iter().map(|s| s.name()).collect();
+    assert!(names == ["1.mid", "9.mid"] && playing(&hand.app) == "1.mid" && hand.app.loading.is_none(), "{names:?}");
+}
+
+/// The screen would go dark while nobody touches the mouse.
+#[test]
+fn the_screen_stays_on_while_a_watched_song_plays() {
+    let songs = Songs::new("screen_on", &["1.mid", "2.mid"]);
+    let mut hand = songs.play(&["1.mid", "2.mid"]);
+    hand.run(vec![]);
+    assert!(!hand.app.watch.keeps_screen);
+    hand.press(Key::F11, Modifiers::NONE);
+    assert!(hand.app.watch.keeps_screen);
+    end(&mut hand);
+    assert!(hand.app.loading.is_some() && hand.app.watch.keeps_screen, "and between two songs");
+    hand.until(|app| app.current_song.is_some());
+    hand.press(Key::Space, Modifiers::NONE);
+    assert!(!hand.app.watch.keeps_screen, "not while paused");
+    hand.press(Key::Space, Modifiers::NONE);
+    assert!(hand.app.watch.keeps_screen);
+    hand.press(Key::F11, Modifiers::NONE);
+    assert!(!hand.app.watch.keeps_screen);
+}
+
 /// Whether the top bar shows.
 fn bars(hand: &Hand) -> bool { hand.find("Tempo").is_some() }
 

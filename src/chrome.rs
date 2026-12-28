@@ -517,6 +517,7 @@ impl AppState {
     /// After everything is drawn.
     pub(crate) fn watch_end(&mut self, ctx: &egui::Context) {
         self.watch.busy = self.loading.is_some() || !self.looking.is_empty() || self.dialog_open() || egui::Popup::is_any_open(ctx) || ctx.wants_keyboard_input();
+        self.watch.keep_screen(self.watch.on && (self.last_telemetry.is_playing || self.loading.is_some() || self.skip_at.is_some()));
         if self.watch.on && !self.watch.shown { ctx.set_cursor_icon(egui::CursorIcon::None); }
     }
 
@@ -526,7 +527,7 @@ impl AppState {
         self.last_telemetry.is_playing = false;
         self.current_song = None;
         self.queue.unloaded();
-        self.skip_at = None;
+        (self.skip_at, self.over) = (None, false);
         self.reset_visible_indices();
         self.clock.reset();
         let _ = self.cmd_tx.send(PlayerCommand::Stop);

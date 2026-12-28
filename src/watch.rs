@@ -14,6 +14,8 @@ pub struct Watch {
     pub busy: bool,
     /// Whether the bars showed in the last frame.
     pub shown: bool,
+    /// Whether the screen is asked to stay on.
+    pub keeps_screen: bool,
     awake_until: f64,
     /// Where the mouse was when it last counted as moved.
     mouse: Option<Pos2>,
@@ -24,6 +26,19 @@ impl Watch {
     pub fn set(&mut self, on: bool, now: f64) {
         self.on = on;
         self.awake_until = now + STAY;
+    }
+
+    /// Asks the system to keep the screen on, or no longer: nobody touches the mouse while watching.
+    // ponytail: Windows only; elsewhere the screen goes dark as the system is set. D-Bus's idle inhibitor when Linux users miss it.
+    pub fn keep_screen(&mut self, on: bool) {
+        if self.keeps_screen == on { return; }
+        self.keeps_screen = on;
+        #[cfg(windows)]
+        {
+            use winapi::um::winnt::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
+            // SAFETY: takes only flags. It holds for this thread until told otherwise, or until the thread ends.
+            unsafe { winapi::um::winbase::SetThreadExecutionState(if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS }); }
+        }
     }
 
     /// What the window says of itself: one that is taken out of fullscreen by the system is no longer watched.

@@ -2141,6 +2141,8 @@ struct AppState {
     loading_id: Option<u64>,
     /// When the next song loads after one that couldn't be opened, in egui's time.
     skip_at: Option<f64>,
+    /// The song has played to its end, and only what loads kept the next one from following.
+    over: bool,
     looking: Vec<Looking>,
     /// Playing an FL project's opening while the whole song loads (see
     /// `Settings::flp_quick_start`): where that opening ends, and whether playback was
@@ -2210,6 +2212,7 @@ impl AppState {
             queue: Default::default(),
             loading_id: None,
             skip_at: None,
+            over: false,
             looking: Vec::new(),
             quick: None,
             choosing: None,
@@ -2474,6 +2477,7 @@ impl AppState {
     /// Jump to `target_us`, keeping the clock running or paused as it was.
     fn seek(&mut self, target_us: u64) {
         let _ = self.cmd_tx.send(PlayerCommand::Seek(target_us));
+        self.over = false;
         self.playback_time_us = target_us;
         if self.last_telemetry.is_playing {
             self.clock.set_running(target_us);
@@ -2485,6 +2489,7 @@ impl AppState {
     /// Stop playing, silence every note and go back to the start; the song stays loaded.
     fn stop(&mut self) {
         let _ = self.cmd_tx.send(PlayerCommand::Halt);
+        self.over = false;
         self.last_telemetry.is_playing = false;
         self.playback_time_us = 0;
         self.slider_override_us = None;
@@ -2499,6 +2504,7 @@ impl AppState {
             self.clock.set_paused(current_time_us);
         } else {
             let _ = self.cmd_tx.send(PlayerCommand::Resume);
+            self.over = false;
             self.last_telemetry.is_playing = true;
             self.clock.set_running(current_time_us);
         }
@@ -2531,6 +2537,13 @@ impl AppState {
         if let Some(l) = self.loading.take() {
             l.progress.cancel();
         }
+        self.release_opening();
+    }
+
+    /// The rest of an FL project won't come: its opening plays on, should it have been waiting.
+    fn release_opening(&mut self) {
+        let waited = matches!(self.quick.take(), Some((_, true)));
+        if waited && !self.last_telemetry.is_playing { self.toggle_play(self.playback_time_us); }
     }
 
     /// Stop what the notice over the notes shows: the load or, without one, the searches.
@@ -2554,7 +2567,8 @@ impl AppState {
             }
         }
         let stop = Arc::new(AtomicBool::new(false));
-        if !paths.iter().any(|p| p.is_dir()) {
+        // (what is added while a folder is searched comes after it)
+        if self.looking.is_empty() && !paths.iter().any(|p| p.is_dir()) {
             return self.enqueue(queue::collect(paths, &stop), add);
         }
         // (a folder on a slow drive can take a while)
@@ -2587,9 +2601,10 @@ impl AppState {
         self.loading_id = Some(id);
     }
 
-    /// Next and Previous, counted from the song that loads if one does. Back to what plays, only that load ends.
+    /// Next and Previous, counted from the song that loads if one does. Back to what plays, only that load ends (unless
+    /// just an FL project's opening of it is there).
     fn go_to(&mut self, id: u64) {
-        if self.queue.current().is_some_and(|i| self.queue.songs()[i].id == id) { self.drop_load() } else { self.play_song(id) }
+        if self.queue.current().is_some_and(|i| self.queue.songs()[i].id == id && self.queue.songs()[i].facts.is_some()) { self.drop_load() } else { self.play_song(id) }
     }
 
     fn next_song(&mut self) {
@@ -2609,27 +2624,43 @@ impl AppState {
         }
     }
 
-    /// The song has played to its end: on to the next, if there is one.
     fn song_ended(&mut self) {
+        self.over = true;
+        self.go_on();
+    }
+
+    /// On to the next song, if there is one and none loads already.
+    fn go_on(&mut self) {
         let Some(id) = self.queue.next().filter(|_| self.loading.is_none()) else { return };
-        self.queue.ended();
-        self.unload(); // (first: two songs would take twice the memory)
+        if self.over {
+            self.queue.ended();
+            self.unload(); // (first: two songs would take twice the memory)
+        }
         self.play_song(id);
+    }
+
+    /// Songs were removed from the queue: if the one that loads was, that ends, and the next has its turn.
+    fn forget_removed(&mut self) {
+        // (the rest of an FL project that plays is still wanted, as a song that plays is)
+        if self.quick.is_some() || self.loading_id.is_none_or(|id| self.queue.get(id).is_some()) { return; }
+        self.drop_load();
+        if self.current_song.is_none() || self.over { self.go_on(); }
     }
 
     /// Folder searches that are done, and the end of the wait after a song that couldn't be opened.
     fn poll_queue(&mut self, now: f64) {
-        while let Some((i, songs)) = self.looking.iter().enumerate().find_map(|(i, l)| match l.rx.try_recv() {
-            Ok(songs) => Some((i, songs)),
-            Err(crossbeam_channel::TryRecvError::Empty) => None,
-            Err(crossbeam_channel::TryRecvError::Disconnected) => Some((i, Vec::new())),
-        }) {
-            let add = self.looking.remove(i).add;
+        // (one after the other, as they were opened)
+        while let Some(first) = self.looking.first() {
+            let songs = match first.rx.try_recv() {
+                Err(crossbeam_channel::TryRecvError::Empty) => break,
+                songs => songs.unwrap_or_default(),
+            };
+            let add = self.looking.remove(0).add;
             self.enqueue(songs, add);
         }
         if self.skip_at.is_some_and(|t| now >= t) {
             self.skip_at = None;
-            if let Some(id) = self.queue.next().filter(|_| self.loading.is_none()) { self.play_song(id); }
+            self.go_on();
         }
     }
 
@@ -2739,7 +2770,8 @@ impl AppState {
                 self.message = Some(chrome::Message { text: format!("Couldn't open {name}: {e}"), damaged: false });
                 self.open_at_us = None; // (`--from` is for that song)
                 if let Some(id) = id { self.queue.failed(id); }
-                if self.queue.current().is_none() && self.queue.next().is_some() { self.skip_at = Some(now + SKIP_AFTER); }
+                if quick.is_some_and(|q| q.1) && !self.last_telemetry.is_playing { self.toggle_play(self.playback_time_us); }
+                if (self.queue.current().is_none() || self.over) && self.queue.next().is_some() { self.skip_at = Some(now + SKIP_AFTER); }
             }
         }
     }
@@ -2756,6 +2788,7 @@ impl AppState {
             let _ = self.cmd_tx.send(PlayerCommand::Seek(us));
         }
 
+        self.over = false;
         self.last_telemetry.midi_path = song.path.clone();
         self.last_telemetry.duration_us = duration;
         self.last_telemetry.playback_time_us = 0;
