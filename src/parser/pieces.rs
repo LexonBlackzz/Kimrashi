@@ -137,6 +137,8 @@ struct State<'a> {
     next: usize,
     at: u64,
     start: Box<Start>,
+    /// The track ended in the last piece added up: it is damaged there. Those behind it are empty.
+    over: bool,
     /// Threads asleep until their piece has its start.
     asleep: usize,
     /// The first piece that wasn't joined, and for each channel and key the pieces its held notes are in,
@@ -273,7 +275,7 @@ impl<'a> Crew<'a> {
     }
 
     /// Hand over a track whose bytes come from `r`: `len` of them, or all there are. It is packed as they come.
-    /// Returns how many there were.
+    /// Returns how many there were. (Fewer than `len`: the file is cut off.)
     pub fn stream(&self, feed: &Feed<'_, '_, 'a>, no: usize, len: Option<usize>, r: &mut dyn Read, budget: &'a super::ByteBudget, spare: (&'a Sender<Vec<u8>>, &Receiver<Vec<u8>>)) -> Result<usize, ParseError> {
         let size = self.sizes.piece;
         let need = self.sizes.reach().div_ceil(size);
@@ -296,9 +298,6 @@ impl<'a> Crew<'a> {
             }
             bytes.truncate(have);
             budget.release((want - have) as u64);
-            if have < want && len.is_some() {
-                return Err("Truncated MIDI file".into());
-            }
             got += have;
             if have > 0 {
                 buffers.push_back(Held::Buffer(Arc::new(Buffer { bytes, budget, free: Some(spare.0) })));
@@ -317,8 +316,7 @@ impl<'a> Crew<'a> {
             }
             let track = track.as_ref().unwrap();
             if over {
-                track.state.lock().unwrap().all = self.sizes.pieces(got);
-                track.len.store(got, Relaxed);
+                track.cut(got, self.sizes);
             }
             while buffers.len() >= need || over && !buffers.is_empty() {
                 feed.piece(track, k, Bytes::Held(buffers.iter().take(need).cloned().collect(), k * size));
@@ -332,16 +330,19 @@ impl<'a> Crew<'a> {
     }
 
     /// Hand over a track of `len` bytes that comes as units of a midz archive: `first`, and what `next`
-    /// gives. Whoever packs a piece of it reads the unpacked blocks.
-    pub fn units(&self, feed: &Feed<'_, '_, 'a>, no: usize, len: usize, first: midz::Piece, next: &mut dyn FnMut() -> Result<midz::Piece, ParseError>) -> Result<(), ParseError> {
-        let pieces = self.sizes.pieces(len);
+    /// gives. Whoever packs a piece of it reads the unpacked blocks. If `next` fails, the track ends there: how
+    /// many bytes it has, and why.
+    pub fn units(&self, feed: &Feed<'_, '_, 'a>, no: usize, mut len: usize, first: midz::Piece, next: &mut dyn FnMut() -> Result<midz::Piece, ParseError>) -> (usize, Option<ParseError>) {
+        let mut failed = None;
+        let mut pieces = self.sizes.pieces(len);
         let track = (pieces > 1).then(|| self.big(no, len));
         // What the next piece needs: from byte `from` of the track on, up to `got`.
         let (mut held, mut from, mut got) = (vec![Held::Block(first)], 0, 0);
         got += held[0].len();
-        for k in 0..pieces {
+        let mut k = 0;
+        while k < pieces {
             let begin = k * self.sizes.piece;
-            let end = if pieces == 1 { len } else { len.min(begin + self.sizes.reach()) };
+            let mut end = if pieces == 1 { len } else { len.min(begin + self.sizes.reach()) };
             while got < end {
                 // The next unit may be in a block that only comes when the ones before are dropped.
                 let mut rest = Vec::with_capacity(end - begin);
@@ -352,9 +353,20 @@ impl<'a> Crew<'a> {
                 }
                 from = got - rest.len();
                 held.push(Held::Copy(rest.into()));
-                let unit = next()?;
-                got += unit.len();
-                held.push(Held::Block(unit));
+                match next() {
+                    Ok(unit) => {
+                        got += unit.len();
+                        held.push(Held::Block(unit));
+                    }
+                    Err(e) => {
+                        // (`got` is behind `begin`: the piece before this one needed more than that)
+                        (failed, len, end) = (Some(e), got, got);
+                        if let Some(track) = &track {
+                            track.cut(len, self.sizes);
+                            pieces = len.div_ceil(self.sizes.piece).max(1);
+                        }
+                    }
+                }
             }
             let bytes = Bytes::Held(held.clone(), from);
             match &track {
@@ -364,8 +376,9 @@ impl<'a> Crew<'a> {
             while held.len() > 1 && from + held[0].len() <= begin + self.sizes.piece {
                 from += held.remove(0).len();
             }
+            k += 1;
         }
-        Ok(())
+        (len, failed)
     }
 
     fn big(&self, no: usize, len: usize) -> Arc<Big<'a>> {
@@ -374,6 +387,7 @@ impl<'a> Crew<'a> {
             next: 0,
             at: 0,
             start: Box::default(),
+            over: false,
             asleep: 0,
             joined: 0,
             held: vec![VecDeque::new(); SLOTS],
@@ -466,9 +480,9 @@ impl<'a> Crew<'a> {
         if let Bytes::OnDisk(_) = bytes {
             self.progress.add(len as u64)?;
         }
-        me.pairer.track(w, len)?;
+        me.pairer.track(w, len);
         let (count, tick, tempos) = me.pairer.found();
-        let mut track = PackedTrack { end_tick: tick, note_count: count, tempos: tempos.drain(..).collect(), refs: std::mem::take(&mut me.pairer.out.refs), ..Default::default() };
+        let mut track = PackedTrack { end_tick: tick, note_count: count, tempos: tempos.drain(..).collect(), refs: std::mem::take(&mut me.pairer.out.refs), damaged: me.pairer.damaged, ..Default::default() };
         track.add(&me.pairer.out);
         self.done(no, len, track);
         Ok(())
@@ -497,9 +511,9 @@ impl<'a> Crew<'a> {
         // until that is known.
         let mut look = (!begin.blind).then(|| {
             let mut look = self.spare_looks.lock().unwrap().pop().unwrap_or_default();
-            let sense = look.at(w, have, after, begin.at, begin.running.unwrap_or(0), end).is_ok();
+            look.at(w, have, after, begin.at, begin.running.unwrap_or(0), end);
             look.assumed = begin.running;
-            sense.then_some(look)
+            (!look.damaged).then_some(look)
         }).flatten();
         let (start, from, to) = loop {
             let mut state = track.state.lock().unwrap();
@@ -514,6 +528,9 @@ impl<'a> Crew<'a> {
             let again = loop {
                 if let Some(start) = state.piece(k).start.take() {
                     break Err(start);
+                }
+                if state.over && k >= state.next {
+                    break Err((state.start.clone(), boundary as u64, boundary as u64));
                 }
                 if state.next == k {
                     break Ok((state.at as usize, state.start.running));
@@ -540,12 +557,13 @@ impl<'a> Crew<'a> {
                 Ok((from, running)) => {
                     self.progress.wrong_cuts.fetch_add(1, Relaxed);
                     let mut again = self.spare_looks.lock().unwrap().pop().unwrap_or_default();
-                    again.at(w, have, after, from - boundary, running, end)?;
+                    again.at(w, have, after, from - boundary, running, end);
                     look = Some(again);
                 }
             }
         };
-        let (from, mut to) = (from as usize - boundary, to as usize - boundary);
+        // (If the track turned out shorter than it said, the last payload may end behind it.)
+        let (from, mut to) = (from as usize - boundary, (to as usize - boundary).min(len - boundary));
         if to > have {
             // Its last event goes on: a SysEx that is kept is needed whole. Other payloads are not.
             let more = to.min(have + MAX_SYSEX + 64);
@@ -555,7 +573,7 @@ impl<'a> Crew<'a> {
         let after = len - boundary - to;
         let mut parked = self.spare_parked.lock().unwrap().pop().unwrap_or_else(|| Box::new(Parked::new(self.dedup)));
         parked.releases = self.spare_releases.lock().unwrap().pop().unwrap_or_default();
-        me.pairer.piece(w, from.min(to), to, after, &start, &mut parked)?;
+        me.pairer.piece(w, from.min(to), to, after, &start, &mut parked);
         self.spare_starts.lock().unwrap().push(start);
         self.progress.live_notes.fetch_add(parked.count, Relaxed);
         self.progress.live_bytes.fetch_add(own as u64, Relaxed);
@@ -608,6 +626,14 @@ impl<'a> Crew<'a> {
     }
 }
 
+impl Big<'_> {
+    /// Its bytes end here, not where it said. (More than one piece of them, some of which nobody has yet.)
+    fn cut(&self, len: usize, sizes: Sizes) {
+        self.state.lock().unwrap().all = len.div_ceil(sizes.piece).max(1);
+        self.len.store(len, Relaxed);
+    }
+}
+
 impl<'a> State<'a> {
     fn piece(&mut self, k: usize) -> &mut Piece<'a> {
         if k >= self.pieces.len() {
@@ -640,7 +666,7 @@ impl<'a> State<'a> {
 
     /// Add up the looks whose turn it is.
     fn add_up(&mut self, size: usize, crew: &Crew<'a>) {
-        while let Some(look) = self.looks.remove(&self.next) {
+        while let Some(look) = self.looks.remove(&self.next).filter(|_| !self.over) {
             let boundary = (self.next * size) as u64;
             let wrong = boundary + look.from as u64 != self.at || look.assumed.is_some_and(|r| r != self.start.running);
             if !wrong {
@@ -656,6 +682,7 @@ impl<'a> State<'a> {
                 s.last = look.last.map_or(s.last, |t| s.tick + t);
                 (s.tick, s.running) = (s.tick + look.ticks, look.running);
                 (self.at, self.next) = (to, self.next + 1);
+                (self.over, self.track.damaged) = (look.damaged, look.damaged);
             }
             crew.spare_looks.lock().unwrap().push(look);
             if wrong {

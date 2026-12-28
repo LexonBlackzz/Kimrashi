@@ -21,6 +21,8 @@ pub struct Report {
     pub max_nps: u64,
     /// Most notes sounding at once.
     pub max_polyphony: u64,
+    /// See `MidiFile::damage`.
+    pub damage: Option<String>,
 }
 
 fn bpm(us_per_quarter: u32) -> f64 {
@@ -83,5 +85,6 @@ pub fn run(song: &SongData) -> Report {
         tempo_changes: midi.tempos.events() as usize,
         max_nps,
         max_polyphony,
+        damage: midi.damage.clone(),
     }
 }

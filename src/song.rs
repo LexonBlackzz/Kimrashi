@@ -24,6 +24,9 @@ impl SongData {
         let start = std::time::Instant::now();
         let path_ref = path.as_ref();
         let midi = MidiFile::open_and_parse(path_ref, vel_levels, progress)?;
+        if let Some(damage) = &midi.damage {
+            eprintln!("{}: damaged file, playing what is there: {damage}", path_ref.display());
+        }
         let song = Self::from_midi(path_ref.to_string_lossy().into_owned(), midi, start.elapsed());
         if song.midi.note_count >= crate::seek::MIN_NOTES && std::env::var_os("KIM_NO_SEEK_INDEX").is_none() {
             let song = song.clone();

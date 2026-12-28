@@ -2699,6 +2699,7 @@ impl AppState {
     /// Start playing `song` from the beginning (or where `--from` said).
     fn start_song(&mut self, song: Arc<SongData>) {
         let duration = song.tempo.duration_us();
+        let damage = song.midi.damage.as_ref().map(|d| format!("This file is damaged, playing what is there: {d}"));
         // Reset the clock before Play so it can't override the player's start.
         self.clock.set_paused(0);
         let _ = self.cmd_tx.send(PlayerCommand::Play(song.clone()));
@@ -2715,7 +2716,7 @@ impl AppState {
         self.playback_time_us = 0;
         self.slider_override_us = None;
         self.slider_grabbed = false;
-        self.status_message = None;
+        self.status_message = damage;
         self.reset_visible_indices();
     }
 }

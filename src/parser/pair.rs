@@ -31,7 +31,8 @@ pub(super) enum Event {
 }
 
 /// The event at `p` of `w`: the ticks before it, and where the next one is. The track goes on for
-/// `after` bytes behind `w`, where a payload may end. (Only channel events set the running status.)
+/// `after` bytes behind `w`, where a payload may end. (Only channel events set the running status.) If the next one
+/// is behind the end of the track, this one's payload is cut off: then it is `Skipped`, unless it is a tempo.
 pub(super) fn event(w: &[u8], p: usize, after: usize, running: &mut u8) -> Result<(u64, Event, usize), ParseError> {
     let (delta, used) = number(&w[p..])?;
     let mut at = p + used;
@@ -44,22 +45,23 @@ pub(super) fn event(w: &[u8], p: usize, after: usize, running: &mut u8) -> Resul
         }
         at += 1;
     }
-    let (event, next, part) = match status {
+    let (event, next) = match status {
         0x80..=0xBF | 0xE0..=0xEF => {
             let Some(&[d1, d2]) = w.get(at..at + 2) else { return Err("Unexpected end of track in 2-byte MIDI event".into()) };
             // A note's key keeps all 8 bits: 256-key files have keys 128..255 there (behind a
             // status byte of their own). All other data has 7.
             let d1 = if status & 0xE0 == 0x80 { d1 } else { d1 & 0x7F };
-            (Event::Channel { status, d1, d2: d2 & 0x7F }, at + 2, "")
+            (Event::Channel { status, d1, d2: d2 & 0x7F }, at + 2)
         }
         0xC0..=0xDF => {
             let &d1 = w.get(at).ok_or("Unexpected end of track in 1-byte MIDI event")?;
-            (Event::Channel { status, d1: d1 & 0x7F, d2: 0 }, at + 1, "")
+            (Event::Channel { status, d1: d1 & 0x7F, d2: 0 }, at + 1)
         }
         0xF0 | 0xF7 => {
             let (len, used) = number(&w[at..])?;
             let (at, len) = (at + used, len as usize);
-            (if (1..=MAX_SYSEX).contains(&len) { Event::SysEx { status, at, len } } else { Event::Skipped }, at + len, "sysex")
+            let all_there = at + len <= w.len() + after;
+            (if (1..=MAX_SYSEX).contains(&len) && all_there { Event::SysEx { status, at, len } } else { Event::Skipped }, at + len)
         }
         0xFF => {
             let kind = *w.get(at).ok_or("Unexpected end of track in meta type")?;
@@ -71,13 +73,10 @@ pub(super) fn event(w: &[u8], p: usize, after: usize, running: &mut u8) -> Resul
             } else {
                 Event::Skipped
             };
-            (event, at + len, "meta data")
+            (event, at + len)
         }
         _ => return Err(format!("Unknown MIDI status byte: 0x{status:X}").into()),
     };
-    if next > w.len() + after {
-        return Err(format!("Unexpected end of track in {part}").into());
-    }
     Ok((delta, event, next))
 }
 
@@ -324,6 +323,8 @@ pub(super) struct Pairer<'a> {
     alike: usize,
     /// What came before this byte is taken in.
     p: usize,
+    /// The track ended at a byte that is no event, or in the middle of one.
+    pub damaged: bool,
     /// Notes of passages taken over.
     pub taken: u64,
     /// The channels and keys up to the last mark.
@@ -370,6 +371,7 @@ impl<'a> Pairer<'a> {
             trace: Trace::default(),
             mark_from: 0,
             p: 0,
+            damaged: false,
             alike: 0,
             marked: false,
             taken: 0,
@@ -391,16 +393,15 @@ impl<'a> Pairer<'a> {
     }
 
     /// Pack a whole track, the first `len` bytes of `w` (which has `BEHIND` more).
-    pub fn track(&mut self, w: &[u8], len: usize) -> Result<(), ParseError> {
+    pub fn track(&mut self, w: &[u8], len: usize) {
         self.held.fill(0);
         self.begin(0, 0, 0);
         (self.mark_from, self.alike) = (0, 0);
-        self.read(w, 0, len, 0)?;
+        self.read(w, 0, len, 0);
         self.end_trace(w, len);
         self.drain(true);
         self.out.flush();
         self.add_carry();
-        Ok(())
     }
 
     /// After `track` or `piece`: how many notes began, the tick it ended at, and its tempo changes.
@@ -413,7 +414,7 @@ impl<'a> Pairer<'a> {
         self.held_all = self.held.iter().map(|&h| h as u64).sum();
         self.open.fill([NONE; 2]);
         (self.n, self.done, self.closed, self.spot) = (0, 0, 0, 0);
-        (self.tick, self.running) = (tick, running);
+        (self.tick, self.running, self.damaged) = (tick, running, false);
         self.spots.clear();
         self.spots.push(Spot { tick, first: 0, what: 0 });
         self.releases.clear();
@@ -631,22 +632,21 @@ impl<'a> Pairer<'a> {
         len
     }
 
-    /// Take in the events from `p` up to `end`, where one ends. What is complete is written.
-    fn read(&mut self, w: &[u8], mut p: usize, end: usize, after: usize) -> Result<(), ParseError> {
+    /// Take in the events from `p` up to `end`, where one ends, or up to what is none. What is complete is written.
+    fn read(&mut self, w: &[u8], mut p: usize, end: usize, after: usize) {
         while p < end {
             let to = (p + SLICE).min(end);
             // (an event has at least 3 bytes, or 2 behind which no note can be)
             while self.mask + 1 - (self.n - self.done) < SLICE as u32 / 3 + 8 {
                 self.grow();
             }
-            p = if self.held_all > 0 { self.walk::<true>(w, p, to, end, after)? } else { self.walk::<false>(w, p, to, end, after)? };
+            p = if self.held_all > 0 { self.walk::<true>(w, p, to, end, after) } else { self.walk::<false>(w, p, to, end, after) };
             self.p = p;
             self.drain(false);
             if std::mem::take(&mut self.marked) {
                 p = self.mark(w, p, end);
             }
         }
-        Ok(())
     }
 
     fn grow(&mut self) {
@@ -658,9 +658,9 @@ impl<'a> Pairer<'a> {
         (self.notes, self.mask) = (notes, new);
     }
 
-    /// Take in the events that begin before `limit`; where the next one is. `end` is the end of the
-    /// last one, or of the track. `HELD`: notes from before the piece may be held.
-    fn walk<const HELD: bool>(&mut self, w: &[u8], mut p: usize, limit: usize, end: usize, after: usize) -> Result<usize, ParseError> {
+    /// Take in the events that begin before `limit`; where the next one is (`end` if the track is damaged here:
+    /// it is over). `end` is the end of the last one, or of the track. `HELD`: notes from before the piece may be held.
+    fn walk<const HELD: bool>(&mut self, w: &[u8], mut p: usize, limit: usize, end: usize, after: usize) -> usize {
         assert!(limit <= end && end + BEHIND <= w.len());
         assert!(self.notes.len() == self.mask as usize + 2);
         let base = w.as_ptr();
@@ -748,7 +748,10 @@ impl<'a> Pairer<'a> {
                 p += 4;
                 continue;
             }
-            let (delta, event, next) = event(&w[..end], p, after, &mut running)?;
+            let Ok((delta, event, next)) = event(&w[..end], p, after, &mut running) else {
+                (self.damaged, p) = (true, end);
+                break;
+            };
             wait!(delta);
             let what = match event {
                 Event::Channel { status, d1, d2 } if status & 0xE0 == 0x80 => {
@@ -772,9 +775,12 @@ impl<'a> Pairer<'a> {
                 self.spots.extend([Spot { tick, first: n, what }, Spot { tick, first: n, what: 0 }]);
             }
             p = next;
+            if p > end + after {
+                (self.damaged, p) = (true, end);
+            }
         }
         (self.n, self.tick, self.running) = (n, tick, running);
-        Ok(p)
+        p
     }
 
     /// Everything before the first note still open is complete: write it. (`all`: the track is over,
@@ -1040,7 +1046,7 @@ fn plausible(w: &[u8], mut p: usize) -> bool {
         }
         let before = p;
         let Ok((_, event, next)) = event(w, p, 0, &mut running) else { return false };
-        if n == 0 && running == 0 {
+        if n == 0 && running == 0 || next > w.len() {
             return false;
         }
         // Data bytes have no upper bit, but for the keys of 256-key files.
@@ -1065,8 +1071,8 @@ pub(super) fn find_cut(w: &[u8]) -> Cut {
     let (mut p, mut running) = (guess, 0);
     while p < guess + TAIL && !waits(w, p) {
         match event(w, p, 0, &mut running) {
-            Ok((.., next)) => p = next,
-            Err(_) => break,
+            Ok((.., next)) if next <= w.len() => p = next,
+            _ => break,
         }
     }
     let own = w[p.min(w.len())..].iter().skip_while(|&&b| b >= 0x80).nth(1).is_none_or(|&status| status >= 0x80);
@@ -1087,20 +1093,22 @@ pub(super) struct Look {
     /// Releases of notes from before it, and notes still held at its end.
     pub need: [u32; SLOTS],
     pub left: [u32; SLOTS],
+    /// It ends at a byte that is no event, or in the middle of one: if it began at the right place, the track is over.
+    pub damaged: bool,
 }
 
 impl Default for Look {
     fn default() -> Self {
-        Look { from: 0, to: 0, assumed: None, running: 0, ticks: 0, last: None, need: [0; SLOTS], left: [0; SLOTS] }
+        Look { from: 0, to: 0, assumed: None, running: 0, ticks: 0, last: None, need: [0; SLOTS], left: [0; SLOTS], damaged: false }
     }
 }
 
 impl Look {
     /// Look through the events of `w[..have]` from `from` to the cut `to`. If no event begins right there, the cut
     /// was wrong: on to the first one behind it that waits. The track goes on for `after` bytes behind `have`.
-    pub fn at(&mut self, w: &[u8], have: usize, after: usize, from: usize, running: u8, to: usize) -> Result<(), ParseError> {
+    pub fn at(&mut self, w: &[u8], have: usize, after: usize, from: usize, running: u8, to: usize) {
         assert!(have + BEHIND <= w.len());
-        (self.from, self.assumed) = (from, None);
+        (self.from, self.assumed, self.damaged) = (from, None, false);
         self.need.fill(0);
         self.left.fill(0);
         let (mut p, mut tick, mut last, mut running) = (from, 0u64, None, running);
@@ -1137,7 +1145,10 @@ impl Look {
                 p += 4;
                 continue;
             }
-            let (delta, event, next) = event(&w[..have], p, after, &mut running)?;
+            let Ok((delta, event, next)) = event(&w[..have], p, after, &mut running) else {
+                self.damaged = true;
+                break;
+            };
             tick += delta;
             match event {
                 Event::Channel { status, d1, d2 } if status & 0xE0 == 0x80 => note!((status as u32) << 8 | (d1 as u32) << 16 | (d2 as u32) << 24),
@@ -1145,9 +1156,12 @@ impl Look {
                 Event::Tempo(_) | Event::Skipped => {}
             }
             p = next;
+            if p > have + after {
+                (self.damaged, p) = (true, have + after);
+                break;
+            }
         }
         (self.to, self.running, self.ticks, self.last) = (p, running, tick, last);
-        Ok(())
     }
 }
 
@@ -1229,11 +1243,11 @@ impl<'a> Parked<'a> {
 impl<'a> Pairer<'a> {
     /// Pack the piece whose events are `w[from..to]`. What can't be written yet goes to `parked`, whatever that
     /// had before. The first chunk and the last one are loose, see `Writer::loose`.
-    pub fn piece(&mut self, w: &[u8], from: usize, to: usize, after: usize, start: &Start, parked: &mut Parked<'a>) -> Result<(), ParseError> {
+    pub fn piece(&mut self, w: &[u8], from: usize, to: usize, after: usize, start: &Start, parked: &mut Parked<'a>) {
         self.held.copy_from_slice(&start.held);
         self.begin(start.tick, start.running, start.last);
         self.out.loose = true;
-        self.read(w, from, to, after)?;
+        self.read(w, from, to, after);
         let k = parked;
         (k.count, k.tick) = (self.n as u64, self.tick);
         k.waiting.clear();
@@ -1272,7 +1286,6 @@ impl<'a> Pairer<'a> {
             k.waiting.push(Waiting { notes: to - spot.first, ..item });
         }
         std::mem::swap(&mut self.out, &mut k.out);
-        Ok(())
     }
 
     /// Write the rest of a piece whose open notes have their ends now. (Those that don't are never

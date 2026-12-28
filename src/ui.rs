@@ -205,6 +205,9 @@ impl AppState {
                     ("Max NPS", format!("{} ({})", commas(r.max_nps), si(r.max_nps as f64))),
                     ("Max polyphony", format!("{} ({})", commas(r.max_polyphony), si(r.max_polyphony as f64))),
                 ];
+                if let Some(damage) = &r.damage {
+                    ui.colored_label(Color32::from_rgb(255, 110, 100), format!("⚠ Damaged file, these are for what is there: {damage}"));
+                }
                 egui::Grid::new("diagnose_results").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
                     for (k, v) in &rows {
                         ui.label(*k);

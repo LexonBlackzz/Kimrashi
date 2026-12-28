@@ -312,9 +312,9 @@ fn file_stream_and_big_tracks_load_the_same() {
             let what = format!("hot_max {hot_max}, {sizes:?}, {held_max} bytes held");
             let progress = Progress::default();
             check(MidiFile::parse_stream_with(Plain(&file[..]), 127, sizes, hot_max, held_max, threads, &progress).expect(&what), &progress, &what);
-            // Broken off in the middle of any track: an error, and it does end.
-            for len in (20..file.len()).step_by(997) {
-                assert!(MidiFile::parse_stream_with(Plain(&file[..len]), 127, sizes, hot_max, held_max, threads, &Progress::default()).is_err());
+            // Broken off in the middle of any track: what is there loads, and it does end.
+            for len in (22..file.len()).step_by(997) {
+                assert!(MidiFile::parse_stream_with(Plain(&file[..len]), 127, sizes, hot_max, held_max, threads, &Progress::default()).unwrap().damage.is_some());
             }
         }
     }
@@ -414,7 +414,7 @@ fn notes_ring_over_many_pieces() {
 #[test]
 fn a_damaged_track_is_read_the_same_in_pieces() {
     let mut rng = Rng(0x0DDB_1A5E_5BAD_5EED);
-    let mut errors = std::collections::HashMap::<String, u32>::new();
+    let mut damaged = 0;
     for seed in 0..400 {
         let events = 50 + rng.below(400) as usize;
         let (mut raw, _) = random_track(&mut rng, events);
@@ -431,17 +431,105 @@ fn a_damaged_track_is_read_the_same_in_pieces() {
                 Record::Sysex { status, at, len } => (tick, Record::Sysex { status, at: m.sysex(at, len).iter().map(|&b| b as usize).sum(), len }),
                 r => (tick, r),
             }).collect();
-            (in_order(records), m.end_tick, m.note_count)
+            (in_order(records), m.end_tick, m.note_count, m.damage)
         });
         let want = read(SIZES, 1);
         for (sizes, threads) in [(pieces_of(40), 2), (pieces_of(500), 3)] {
             assert_eq!(read(sizes, threads), want, "seed {seed}, {sizes:?}");
         }
-        if let Err(e) = want {
-            *errors.entry(e).or_default() += 1;
+        damaged += want.unwrap().3.is_some() as u32;
+    }
+    assert!((100..350).contains(&damaged), "{damaged}");
+}
+
+/// A file that ends too early plays as far as it goes, however it is read.
+#[test]
+fn a_file_cut_off_anywhere_loads_what_is_there() {
+    let mut rng = Rng(0xC07_0FF);
+    let path = std::env::temp_dir().join(format!("fmp_cut_test_{}.mid", std::process::id()));
+    let mut cut_tracks = 0;
+    for round in 0..60 {
+        let tracks: Vec<_> = (0..4).map(|_| { let n = 20 + rng.below(300) as usize; random_track(&mut rng, n).0 }).collect();
+        let raw: Vec<&[u8]> = [0, 1, 0, 2, 3].iter().map(|&t: &usize| &tracks[t][..]).collect();
+        let file = file_of(&raw);
+        // (some of them between two tracks, or in the 8 bytes a track begins with)
+        let ends: Vec<usize> = raw.iter().scan(14, |at, t| { *at += 8 + t.len(); Some(*at) }).collect();
+        let at = match round % 6 {
+            0 => ends[rng.below(4) as usize],
+            1 => ends[rng.below(4) as usize] + 1 + rng.below(8) as usize,
+            _ => 22 + rng.below(file.len() as u64 - 22) as usize,
+        };
+        let whole = ends.iter().filter(|&&e| e <= at).count();
+        let start = if whole == 0 { 14 } else { ends[whole - 1] };
+        let part = (at >= start + 8).then(|| &raw[whole][..at - start - 8]);
+        cut_tracks += part.is_some() as usize;
+        let there: Vec<&[u8]> = raw[..whole].iter().copied().chain(part).collect();
+        // The same tracks in a file that promises no more than that.
+        let want = load(&file_of(&there), SIZES, HOT_MAX, 1).unwrap();
+        let says = match (part.is_some(), 5 - there.len()) {
+            (true, 0) => "1 track cut short".to_string(),
+            (true, n) => format!("1 track cut short, {n} of 5 tracks missing"),
+            (false, n) => format!("{n} of 5 tracks missing"),
+        };
+        let short = &file[..at];
+        let check = |m: Result<MidiFile, ParseError>, what: &str| {
+            let m = m.unwrap_or_else(|e| panic!("round {round}, {what}: {e}"));
+            assert_eq!((m.tracks.len(), m.source_tracks), (there.len(), there.len()), "round {round}, {what}");
+            assert_eq!(m.damage.as_deref(), Some(&says[..]), "round {round}, {what}");
+            assert_eq!((m.note_count, m.end_tick, &m.tempos), (want.note_count, want.end_tick, &want.tempos), "round {round}, {what}");
+            for i in 0..there.len() {
+                same(&decode(&m, i), &decode(&want, i), &format!("round {round}, {what}, track {i}"));
+            }
+        };
+        std::fs::write(&path, short).unwrap();
+        for (sizes, threads) in [(SIZES, 2), (pieces_of(40), 3), (pieces_of(700), 2)] {
+            check(MidiFile::open_and_parse_with(&path, 127, sizes, threads, &Progress::default()), &format!("file, {sizes:?}"));
+            check(load(short, sizes, HOT_MAX, threads), &format!("stream looked at for copies, {sizes:?}"));
+            check(load(short, sizes, 0, threads), &format!("stream, {sizes:?}"));
+            check(load_midz(short, 1500, 2, sizes, threads), &format!("midz, {sizes:?}"));
         }
     }
-    assert!(errors.len() > 5, "{errors:?}");
+    let _ = std::fs::remove_file(&path);
+    assert!(cut_tracks > 30);
+    // Nothing to load is still an error.
+    assert_eq!(load(&file_of(&[&[0, 0x90, 60, 1]])[..14], SIZES, HOT_MAX, 1).err().unwrap().0, "Truncated MIDI file");
+}
+
+/// A stream that breaks (a damaged archive) ends there, and says why.
+#[test]
+fn a_stream_that_breaks_loads_what_came_before() {
+    let track = [1, 0x90, 60, 100, 1, 0x80, 60, 0].repeat(5000);
+    let file = file_of(&[&track[..]; 3]);
+    struct Broken<'a>(&'a [u8]);
+    impl Read for Broken<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() { return Err(std::io::Error::other("bad checksum")) }
+            self.0.read(buf)
+        }
+    }
+    let at = 14 + 40_008 + 8 + 20_000;
+    for hot_max in [HOT_MAX, 0] {
+        let read = |to: usize| MidiFile::parse_stream_with(Plain(Broken(&file[..to])), 127, pieces_of(3000), hot_max, 1 << 20, 3, &Progress::default());
+        let m = read(at).unwrap();
+        assert_eq!((m.note_count, m.damage.as_deref()), (7500, Some("1 track cut short, 1 of 3 tracks missing (bad checksum)")));
+        assert_eq!(read(file.len()).unwrap().damage.as_deref(), Some("bad checksum"));
+        assert_eq!(read(14).err().unwrap().0, "bad checksum");
+    }
+    // The archive itself is what's broken: its first blocks are good.
+    let mut packed = Vec::new();
+    let tracks: Vec<Vec<u8>> = (0..6u8).map(|t| (0..20_000u32).flat_map(|i| [1, 0x90, (i * i % 97) as u8 + t, 1 + (i % 89) as u8, 1, 0x80, (i * i % 97) as u8 + t, 0]).collect()).collect();
+    let file = file_of(&tracks.iter().map(|t| &t[..]).collect::<Vec<_>>());
+    midz::pack(vec![("a.mid".into(), Box::new(&file[..]) as Box<dyn Read>)], &mut packed, 50_000, 4, true, &|_| ()).unwrap();
+    for sizes in [SIZES, pieces_of(20_000), pieces_of(100)] {
+        for keep in [packed.len() / 3, packed.len() / 2, packed.len() - 1] {
+            let (mut r, index) = midz::Reader::unique(std::io::Cursor::new(packed[..keep].to_vec()), 0, 2).unwrap();
+            let head = r.unit().unwrap().unwrap().to_vec();
+            let m = MidiFile::parse_midz_with(&head, r, &index, packed.len() as u64, 127, sizes, 3, &Progress::default()).unwrap();
+            assert!(m.note_count > 10_000 && m.note_count < 120_000, "{} notes", m.note_count);
+            assert_eq!(m.tracks.len(), m.source_tracks);
+            assert!(m.damage.is_some());
+        }
+    }
 }
 
 /// Calls `each` with how many bytes were read before every read.
@@ -456,29 +544,25 @@ impl<F: FnMut(u64)> Read for Watched<'_, F> {
     }
 }
 
+/// A byte that is no event ends its track, giant or not, and the tracks behind it are all there.
 #[test]
-fn a_damaged_giant_track_ends_the_load_and_says_why() {
-    let giant = [&[0, 0x90, 60, 100].repeat(20_000)[..], &[0, 0xF5, 1, 2]].concat();
+fn a_damaged_giant_track_ends_where_the_damage_is() {
+    let good = [0, 0x90, 60, 100].repeat(20_000);
+    let giant = [&good[..], &[5, 0xF5, 1, 2], &good].concat();
     let small = [0, 0x90, 60, 100, 9, 60, 0];
-    // Copies follow, which nobody packs: they are not all read first (it would take 4 s).
-    let file = file_of(&[&[&small[..], &giant[..]][..], &vec![&small[..]; 2000][..]].concat());
-    let read = std::cell::Cell::new(0);
-    let slow = Watched(&file, 0, |n| {
-        read.set(n);
-        if n > giant.len() as u64 + 100 {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+    let mut file = file_of(&[&small, &giant, &small, &giant, &small]);
+    for sizes in [SIZES, pieces_of(5000)] {
+        for hot_max in [HOT_MAX, 1000] {
+            let m = load(&file, sizes, hot_max, 4).unwrap();
+            assert_eq!((m.note_count, m.end_tick, m.damage.as_deref()), (40_003, 9, Some("2 tracks cut short")));
         }
-    });
-    let e = MidiFile::parse_stream_with(Plain(slow), 127, pieces_of(5000), 1000, 1 << 20, 4, &Progress::default()).err().unwrap();
-    assert_eq!(e.0, "Unknown MIDI status byte: 0xF5");
-    assert!(read.get() < file.len() as u64 * 9 / 10, "read {} of {}", read.get(), file.len());
-    // What follows makes no sense either: the first damage is the reason.
-    let mut file = file_of(&[&small, &giant, &small]);
+        assert_eq!(load_midz(&file, 7000, 2, sizes, 4).unwrap().note_count, 40_003);
+    }
+    // What isn't a track ends the file.
     let at = file.len() - small.len() - 8;
     file[at] = b'X';
-    for _ in 0..50 {
-        assert_eq!(load(&file, pieces_of(5000), 1000, 4).err().unwrap().0, "Unknown MIDI status byte: 0xF5");
-    }
+    let m = load(&file, pieces_of(5000), 1000, 4).unwrap();
+    assert_eq!((m.note_count, m.damage.as_deref()), (40_002, Some("2 tracks cut short, 1 of 5 tracks missing")));
 }
 
 #[test]
@@ -611,19 +695,6 @@ fn tracks_are_read_from_midz_blocks_however_they_are_cut() {
     }
 }
 
-#[test]
-fn a_damaged_track_in_a_midz_ends_the_load() {
-    let good = [0, 0x90, 60, 64, 1, 0x80, 60, 0].repeat(20_000);
-    let mut bad = good.clone();
-    bad[80_000] = 0;
-    bad[80_001] = 0xF5;
-    let (file, short) = (file_of(&[&good, &bad, &good[8..]]), file_of(&[&good, &good[8..]]));
-    for (block, unpackers) in [(5000, 1), (1 << 20, 2)] {
-        assert_eq!(load_midz(&file, block, unpackers, pieces_of(5000), 4).err().unwrap().0, "Unknown MIDI status byte: 0xF5");
-        assert_eq!(load_midz(&short[..short.len() - 9], block, unpackers, SIZES, 4).err().unwrap().0, "Truncated MIDI file");
-    }
-}
-
 /// A midz can say anything about its tracks, with checksums that fit: that ends in an error or in some song.
 #[test]
 fn a_midz_whose_index_is_nonsense_does_no_harm() {
@@ -734,7 +805,7 @@ fn passages_that_come_again_are_taken_over_exactly() {
         let dedup = Dedup::new();
         let mut pairer = pair::Pairer::new(&dedup, 127);
         for t in &tracks {
-            pairer.track(&[&t[..], &[0; 64]].concat(), t.len()).unwrap();
+            pairer.track(&[&t[..], &[0; 64]].concat(), t.len());
             (notes, again) = (notes + pairer.found().0, again + pairer.taken);
         }
     }

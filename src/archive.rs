@@ -1189,6 +1189,65 @@ pub fn open(path: &Path, vel_levels: u8, progress: &Progress) -> Result<MidiFile
     Ok(midi)
 }
 
+/// The first MIDI in a zip that is cut off, so that the list of its files is gone (it is at the end): each file also
+/// has a header, right before its data. `wanted`: the one of this name.
+// ponytail: only stored and deflated files (what everybody makes), and the first, not the largest: nothing says how
+// large those behind it are.
+fn zip_front<'a>(mut r: impl BufRead + 'a, wanted: Option<&str>) -> std::io::Result<Box<dyn Read + 'a>> {
+    loop {
+        // (what may be between two files isn't worth knowing)
+        let mut last = [0; 4];
+        while last != *b"PK\x03\x04" {
+            last.rotate_left(1);
+            r.read_exact(&mut last[3..])?;
+        }
+        let mut h = [0; 26];
+        r.read_exact(&mut h)?;
+        let short = |at: usize| u16::from_le_bytes([h[at], h[at + 1]]);
+        let (flags, method) = (short(2), short(4));
+        let packed = u32::from_le_bytes([h[14], h[15], h[16], h[17]]) as u64;
+        let mut name = vec![0; short(22) as usize];
+        r.read_exact(&mut name)?;
+        std::io::copy(&mut r.by_ref().take(short(24) as u64), &mut std::io::sink())?;
+        // Its size is not in the header if whoever made it didn't know it yet, or if it is huge.
+        let size = if flags & 8 != 0 || packed == u32::MAX as u64 { u64::MAX } else { packed };
+        let name = String::from_utf8_lossy(&name);
+        if flags & 1 == 0 && matches!(method, 0 | 8) && wanted.map_or_else(|| is_candidate(&name), |w| w == name) {
+            return Ok(if method == 0 { Box::new(r.take(size)) } else { Box::new(flate2::bufread::DeflateDecoder::new(r)) });
+        }
+        if size != u64::MAX {
+            std::io::copy(&mut r.by_ref().take(size), &mut std::io::sink())?;
+        } else if method == 8 && flags & 1 == 0 {
+            std::io::copy(&mut flate2::bufread::DeflateDecoder::new(&mut r), &mut std::io::sink())?;
+        }
+    }
+}
+
+/// Where the data of a 7z begins.
+const SEVENZ_DATA: u64 = 32;
+
+/// Largest distance to a repeat taken for possible when a 7z can't say (7-Zip has 16 MB to 256 MB unless told
+/// otherwise). So much memory is used at most.
+const SEVENZ_DICT: u32 = 1 << 30;
+
+/// Ways to read the data of a 7z that is cut off, so that what says how it is packed is gone (it is at the end): with
+/// LZMA2, with LZMA as everybody has it, and as it is (which may be zstd). `None`: there are no more.
+fn sevenz_guess<'a>(r: impl BufRead + 'a, way: usize) -> Option<std::io::Result<Box<dyn Read + 'a>>> {
+    use liblzma::stream::{Filters, LzmaOptions, Stream};
+    let unpack = |lzma2: bool| {
+        let mut opts = LzmaOptions::new_preset(6)?; // (3 literal context bits, 0 literal position bits, 2 position bits)
+        opts.dict_size(SEVENZ_DICT);
+        let mut filters = Filters::new();
+        if lzma2 { filters.lzma2(&opts) } else { filters.lzma1(&opts) };
+        Stream::new_raw_decoder(&filters).map_err(std::io::Error::from)
+    };
+    Some(match way {
+        0 | 1 => unpack(way == 0).map(|s| Box::new(liblzma::bufread::XzDecoder::new_stream(r, s)) as Box<dyn Read>),
+        2 => Ok(Box::new(r)),
+        _ => return None,
+    })
+}
+
 struct Ctx<'a> {
     vel_levels: u8,
     progress: &'a Progress,
@@ -1256,7 +1315,16 @@ impl<'a> Ctx<'a> {
             }
             Kind::Zip => {
                 self.layer("zip");
-                let mut zip = zip::ZipArchive::new(self.reader(path)?).map_err(err)?;
+                let mut zip = match zip::ZipArchive::new(self.reader(path)?) {
+                    Ok(zip) => zip,
+                    Err(e) => {
+                        // (what was read on the way there doesn't count for the progress bar)
+                        self.progress.bytes.store(0, Ordering::Relaxed);
+                        let wanted = self.wanted(depth);
+                        let front = zip_front(BufReader::new(self.reader(path)?), wanted.as_deref()).map_err(|_| err(e))?;
+                        return self.stream(plain(front), depth + 1);
+                    }
+                };
                 let mut entries = Vec::new();
                 for i in 0..zip.len() {
                     let f = zip.by_index_raw(i).map_err(err)?;
@@ -1270,11 +1338,25 @@ impl<'a> Ctx<'a> {
             }
             Kind::SevenZ => {
                 self.layer("7z");
-                let mut archive = sevenz_rust2::ArchiveReader::new(
-                    self.reader(path)?,
-                    sevenz_rust2::Password::empty(),
-                )
-                .map_err(err)?;
+                let mut archive = match sevenz_rust2::ArchiveReader::new(self.reader(path)?, sevenz_rust2::Password::empty()) {
+                    Ok(archive) => archive,
+                    Err(e) => {
+                        for way in 0.. {
+                            self.progress.bytes.store(0, Ordering::Relaxed);
+                            let mut r = self.reader(path)?;
+                            r.seek(SeekFrom::Start(SEVENZ_DATA))?;
+                            let Some(r) = sevenz_guess(BufReader::new(r), way) else { break };
+                            let Ok(mut r) = r else { continue };
+                            // The right way gives something known.
+                            let mut head = Vec::new();
+                            let _ = r.by_ref().take(512).read_to_end(&mut head);
+                            if Kind::sniff(&head).is_some() {
+                                return self.stream(plain(Cursor::new(head).chain(r)), depth + 1);
+                            }
+                        }
+                        return Err(err(e));
+                    }
+                };
                 // The multi-threaded LZMA2 decoder holds each independent unit's whole
                 // output in memory, and a stream with few resets is one unit: a 7z of
                 // tightly compressed MIDI then needs gigabytes (tens of GB for the 10
@@ -1699,6 +1781,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What says which files are in a zip and a 7z is at the end. If that is gone, the MIDI is still there up to the cut.
+    #[test]
+    fn a_zip_or_7z_that_is_cut_off_loads_what_is_there() {
+        use sevenz_rust2::{encoder_options::*, ArchiveEntry, ArchiveWriter, EncoderConfiguration};
+        // (nothing repeats, so half the archive is half the notes)
+        let mut random = 1u32;
+        let mut body = |_| -> Vec<u8> {
+            (0..60_000u32).flat_map(|i| {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let k = (random >> 24) as u8 & 0x7F;
+                [1, 0x90, k, 1 + (i % 90) as u8, 1, 0x80, k, 0]
+            }).collect()
+        };
+        let mut song = b"MThd\0\0\0\x06\0\x01\0\x03\0\x60".to_vec();
+        for t in 0..3 {
+            let body = body(t);
+            song.extend(b"MTrk");
+            song.extend((body.len() as u32).to_be_bytes());
+            song.extend(body);
+        }
+        let plain = MidiFile::parse_stream(Plain(&song[..]), 127, &Progress::default()).unwrap();
+        let text: Vec<u8> = (0..50_000u32).map(|i| (i.wrapping_mul(i) >> 7) as u8).collect();
+
+        // A zip with something else first: its sizes in the headers, or behind the data (as when written to a pipe).
+        let zip = |method, stream: bool| {
+            let opts = zip::write::SimpleFileOptions::default().compression_method(method);
+            let files = [("cover.jpg", &text[..]), ("a song.mid", &song[..])];
+            if stream {
+                let mut zip = zip::ZipWriter::new_stream(Vec::new());
+                for (name, data) in files {
+                    zip.start_file(name, opts).unwrap();
+                    zip.write_all(data).unwrap();
+                }
+                zip.finish().unwrap().into_inner()
+            } else {
+                let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+                for (name, data) in files {
+                    zip.start_file(name, opts).unwrap();
+                    zip.write_all(data).unwrap();
+                }
+                zip.finish().unwrap().into_inner()
+            }
+        };
+        let sevenz = |method: EncoderConfiguration| {
+            let mut sz = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+            sz.set_content_methods(vec![method]);
+            sz.push_archive_entry(ArchiveEntry::new_file("song.mid"), Some(&song[..])).unwrap();
+            sz.finish().unwrap().into_inner()
+        };
+        let path = std::env::temp_dir().join(format!("fmp_cut_archive_test_{}", std::process::id()));
+        let load = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            MidiFile::open_and_parse(&path, 127, &Progress::default())
+        };
+        for (name, layer, file) in [
+            ("deflated", "zip", zip(zip::CompressionMethod::Deflated, false)),
+            ("deflated to a pipe", "zip", zip(zip::CompressionMethod::Deflated, true)),
+            ("stored", "zip", zip(zip::CompressionMethod::Stored, false)),
+            ("lzma2", "7z", sevenz(Lzma2Options::from_level(5).into())),
+            ("lzma", "7z", sevenz(LzmaOptions::from_level(5).into())),
+            ("zstd", "7z", sevenz(ZstandardOptions::default().into())),
+        ] {
+            assert_eq!(load(&file).unwrap().note_count, plain.note_count, "{name}");
+            let m = load(&file[..file.len() * 3 / 4]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(m.note_count > plain.note_count / 2 && m.note_count < plain.note_count, "{name}: {} notes", m.note_count);
+            assert!(m.damage.is_some(), "{name}");
+            assert!(m.source.unwrap().0.starts_with(layer), "{name}");
+            // Only the end of the list is gone: every note is there.
+            let m = load(&file[..file.len() - 9]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(m.note_count, plain.note_count, "{name}");
+            // Nothing of the song is there.
+            assert!(load(&file[..40]).is_err(), "{name}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn a_rar_entry_streams_into_the_parser() {
         // Solid: a_small.mid (the first 14 bytes of the song), then b_song.mid, 12 MB, so it
@@ -1746,7 +1904,7 @@ mod tests {
         let mut bad = rar.to_vec();
         bad[30_000] ^= 0x10;
         std::fs::write(&path, bad).unwrap();
-        assert!(MidiFile::open_and_parse(&path, 127, &Progress::default()).is_err());
+        assert!(MidiFile::open_and_parse(&path, 127, &Progress::default()).unwrap().damage.is_some());
 
         assert_eq!(TEMP_FILES.load(Ordering::Relaxed), temp_files, "unpacked to disk");
 

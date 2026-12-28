@@ -215,6 +215,51 @@ pub struct MidiFile {
     /// `chords`; copies of a track count once).
     pub chords: u64,
     pub moments: u64,
+    /// What is wrong with the file, if anything: then this is what could be read of it.
+    pub damage: Option<String>,
+}
+
+/// Where a file ended too early.
+#[derive(Default)]
+struct Broken {
+    /// The track it ended in, and how many more there should be.
+    cut: Option<usize>,
+    missing: usize,
+    /// What the archive it is in says about it.
+    why: Option<String>,
+}
+
+/// A source that ends where it fails, and keeps why.
+struct UntilError<S>(S, Option<String>);
+
+impl<S: Read> Read for UntilError<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.1.is_some() {
+            return Ok(0);
+        }
+        match self.0.read(buf) {
+            Err(e) if e.kind() != std::io::ErrorKind::Interrupted => {
+                self.1 = Some(e.to_string());
+                Ok(0)
+            }
+            r => r,
+        }
+    }
+}
+
+/// Fill `buf` as far as `r` goes; how many bytes that is.
+fn read_most(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let len = buf.len();
+    let mut left = buf;
+    while !left.is_empty() {
+        match r.read(left) {
+            Ok(0) => break,
+            Ok(n) => left = &mut left[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(len - left.len())
 }
 
 impl MidiFile {
@@ -259,6 +304,8 @@ impl MidiFile {
     /// `vel_levels` (1..=127) quantizes velocities: 127 keeps them exact, with fewer levels more
     /// notes are alike.
     /// `progress` is increased by the bytes read (for a progress bar).
+    /// Of a damaged file, what makes sense is loaded: a track ends at the first byte that is no event, and the
+    /// song where the file does, or where there should be a track and is none (see `MidiFile::damage`).
     pub fn open_and_parse<P: AsRef<Path>>(
         path: P,
         vel_levels: u8,
@@ -285,24 +332,25 @@ impl MidiFile {
         // The header's count is a minimum: giant files have more tracks than its 16 bits
         // can say, so tracks are read to the end of the file. What follows is ignored
         // if it isn't a track.
-        let mut n = 0;
-        while n < num_tracks as usize || pos < file_bytes {
-            let extra = n >= num_tracks as usize;
-            n += 1;
+        let mut broken = Broken::default();
+        while chunks.len() < num_tracks as usize || pos < file_bytes {
             let mut h = [0u8; 8];
-            if read_at(&file, pos, &mut h).is_err() {
-                if extra { break } else { return Err("Truncated MIDI file".into()) }
-            }
-            if &h[..4] != b"MTrk" {
-                if extra { break } else { return Err("Invalid MTrk header".into()) }
+            let there = read_at(&file, pos, &mut h).is_ok();
+            if &h[..4] != b"MTrk" || !there {
+                if chunks.is_empty() && num_tracks > 0 {
+                    return Err(if there { "Invalid MTrk header" } else { "Truncated MIDI file" }.into());
+                }
+                break;
             }
             let len = u32::from_be_bytes([h[4], h[5], h[6], h[7]]) as u64;
-            if pos + 8 + len > file_bytes {
-                return Err("Truncated MIDI file".into());
+            let have = len.min(file_bytes.saturating_sub(pos + 8));
+            if have < len {
+                broken.cut = Some(chunks.len());
             }
-            chunks.push((pos + 8, len as usize));
-            pos += 8 + len;
+            chunks.push((pos + 8, have as usize));
+            pos += 8 + have;
         }
+        broken.missing = (num_tracks as usize).saturating_sub(chunks.len());
 
         // Step 2: read and pack them, the biggest first.
         progress.tracks_total.store(num_tracks as u64, std::sync::atomic::Ordering::Relaxed);
@@ -319,7 +367,7 @@ impl MidiFile {
         drop(crew);
         let tracks = chunks.len();
         let packed = packed.into_iter().map(|(i, t)| (i as u32, 1, t)).collect();
-        Ok(Self::assemble(division, tracks, packed, dedup, file_bytes, parse_start.elapsed()).with_smpte_tempo(&hdr))
+        Ok(Self::assemble(division, tracks, packed, broken, dedup, file_bytes, parse_start.elapsed()).with_smpte_tempo(&hdr))
     }
 
     /// Parse a MIDI file from a sequential stream (e.g. a decompressor). This thread reads the
@@ -329,7 +377,9 @@ impl MidiFile {
         Self::parse_stream_with(r, vel_levels, SIZES, HOT_MAX, LOADING_MAX, rayon::current_num_threads(), progress)
     }
 
-    fn parse_stream_with(mut r: impl Source, vel_levels: u8, sizes: Sizes, hot_max: usize, held_max: u64, threads: usize, progress: &Progress) -> Result<Self, ParseError> {
+    fn parse_stream_with(r: impl Source, vel_levels: u8, sizes: Sizes, hot_max: usize, held_max: u64, threads: usize, progress: &Progress) -> Result<Self, ParseError> {
+        // A damaged archive is a file that ends where the damage is.
+        let mut r = UntilError(r, None);
         let mut hdr = [0u8; 14];
         if r.read_exact(&mut hdr).is_err() || &hdr[..4] != b"MThd" {
             return Err("Not a MIDI file (invalid MThd header)".into());
@@ -341,6 +391,8 @@ impl MidiFile {
         let mut file_bytes = 14u64;
         // (track, how many identical tracks follow it)
         let mut repeats: Vec<(usize, u64)> = Vec::new();
+        let mut broken = Broken::default();
+        let mut bad = "Truncated MIDI file";
         let dedup = Dedup::new();
         let budget = ByteBudget::new(held_max.max(3 * sizes.reach() as u64));
         // Buffers handed back for reuse: allocating each anew page-faulted every byte in. (Each kept
@@ -363,34 +415,29 @@ impl MidiFile {
             let mut placed: Vec<(u64, usize, u64)> = Vec::new();
             let mut late: Vec<(u64, u64)> = Vec::new();
             // The header's count is a minimum (see `open_and_parse`): the end of the
-            // stream ends the file, and what isn't a track after the count is ignored.
+            // stream ends the file, and what isn't a track after the count is ignored. (If there
+            // should be one, the file is damaged: that is its end.)
             while !crew.stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let extra = i >= num_tracks as usize;
                 let mut h = [0u8; 8];
-                let mut first = [0u8; 1];
-                if r.read(&mut first)? == 0 {
-                    // The end: copies counted on the way make up the tracks not read.
-                    late = r.late_copies();
-                    let covered = i as u64 + late.iter().map(|l| l.1).sum::<u64>();
-                    if extra || covered >= num_tracks as u64 { break } else { return Err("Truncated MIDI file".into()) }
+                let there = read_most(&mut r, &mut h)?;
+                if there < 8 || &h[..4] != b"MTrk" {
+                    if there == 8 { bad = "Invalid MTrk header" }
+                    if there == 0 || i < num_tracks as usize {
+                        // The end: copies counted on the way make up the tracks not read.
+                        late = r.0.late_copies();
+                    }
+                    break;
                 }
-                h[0] = first[0];
-                if r.read_exact(&mut h[1..]).is_err() {
-                    if extra { break } else { return Err("Truncated MIDI file".into()) }
-                }
-                if &h[..4] != b"MTrk" {
-                    if extra { break } else { return Err("Invalid MTrk header".into()) }
-                }
-                let len = u32::from_be_bytes([h[4], h[5], h[6], h[7]]) as usize;
+                let mut len = u32::from_be_bytes([h[4], h[5], h[6], h[7]]) as usize;
                 let start = file_bytes;
-                file_bytes += 8 + len as u64;
+                let said = len;
                 if len > hot_max {
-                    crew.stream(feed, i, Some(len), &mut r, &budget, (&free_tx, &free_rx))?;
+                    len = crew.stream(feed, i, Some(len), &mut r, &budget, (&free_tx, &free_rx))?;
                 } else {
                     // One big read (the decompressor pays per call) into the buffer this thread
                     // keeps; only its growth is ever zeroed.
                     if hot.len() < len { hot.resize(len, 0); }
-                    r.read_exact(&mut hot[..len]).map_err(|_| "Truncated MIDI file")?;
+                    len = read_most(&mut r, &mut hot[..len])?;
                     let first = *seen.entry(raw_key(&hot[..len])).or_insert(i);
                     if first != i {
                         progress.track_done(len as u64, 1, crew.notes_of(first));
@@ -406,8 +453,14 @@ impl MidiFile {
                         feed.track(i, len, || Bytes::Held(vec![bytes.clone()], 0));
                     }
                 }
+                file_bytes += 8 + len as u64;
+                if len < said {
+                    (broken.cut, late) = (Some(i), r.0.late_copies());
+                    i += 1;
+                    break;
+                }
                 // Identical tracks may follow without their bytes being supplied.
-                let extra = r.extra_copies(start, file_bytes);
+                let extra = r.0.extra_copies(start, file_bytes);
                 placed.push((start, i, len as u64));
                 if extra > 0 {
                     file_bytes += extra * (8 + len as u64);
@@ -416,6 +469,8 @@ impl MidiFile {
                 }
                 i += 1 + extra as usize;
             }
+            let covered = i as u64 + late.iter().map(|l| l.1).sum::<u64>();
+            broken.missing = (num_tracks as u64).saturating_sub(covered) as usize;
             for (start, extra) in late {
                 let Ok(at) = placed.binary_search_by_key(&start, |p| p.0) else { continue };
                 let (_, track, len) = placed[at];
@@ -433,11 +488,15 @@ impl MidiFile {
         let (copies, mut packed) = done?;
         add_copies(&mut packed, copies?);
         drop(crew);
+        broken.why = r.1;
+        if packed.is_empty() && num_tracks > 0 {
+            return Err(broken.why.unwrap_or(bad.into()).into());
+        }
         let repeats: HashMap<usize, u64> = repeats.into_iter().collect();
         let packed: Vec<_> = packed.into_iter().map(|(i, t)| (i as u32, 1 + repeats.get(&i).unwrap_or(&0), t)).collect();
         // (a header can undercount: the last track read says how many there were)
-        let tracks = packed.last().map_or(0, |(i, copies, _)| (*i as u64 + copies) as usize).max(num_tracks as usize);
-        Ok(Self::assemble(division, tracks, packed, dedup, file_bytes, parse_start.elapsed()).with_smpte_tempo(&hdr))
+        let tracks = packed.last().map_or(0, |(i, copies, _)| (*i as u64 + copies) as usize).max(num_tracks as usize - broken.missing);
+        Ok(Self::assemble(division, tracks, packed, broken, dedup, file_bytes, parse_start.elapsed()).with_smpte_tempo(&hdr))
     }
 
     /// Parse a MIDI file in a midz archive, whose index says where its `tracks` are and which are copies
@@ -463,12 +522,15 @@ impl MidiFile {
             out += p.len() as u64;
             Ok(p)
         };
+        let mut broken = Broken::default();
+        let mut bad = "Truncated MIDI file";
         let dedup = Dedup::new();
         let crew = Crew::new(&dedup, vel_levels, sizes, None, None, progress);
         let done = crew.with(threads, |feed| -> Result<Vec<(usize, usize)>, ParseError> {
             let mut copies = Vec::new();
             let mut i = 0;
             // The header's count is a minimum, and what isn't a track after it is ignored (see `open_and_parse`).
+            // A damaged archive is a file that ends where the damage is.
             while i < tracks.len() && !crew.stop.load(std::sync::atomic::Ordering::Relaxed) {
                 let t = &tracks[i];
                 if t.same_as != i {
@@ -476,32 +538,44 @@ impl MidiFile {
                     progress.track_done(t.len.saturating_sub(8), 1, crew.notes_of(t.same_as));
                     copies.push((i, t.same_as));
                 } else {
-                    let first = unit()?;
-                    let extra = i >= num_tracks as usize;
-                    let Some(h) = first.first_chunk::<8>() else {
-                        if extra { break } else { return Err("Truncated MIDI file".into()) }
+                    let first = match unit() {
+                        Ok(first) => first,
+                        Err(e) => { broken.why = Some(e.0); break }
                     };
+                    let Some(h) = first.first_chunk::<8>() else { break };
                     if &h[..4] != b"MTrk" {
-                        if extra { break } else { return Err("Invalid MTrk header".into()) }
+                        bad = "Invalid MTrk header";
+                        break;
                     }
                     let len = u32::from_be_bytes([h[4], h[5], h[6], h[7]]) as u64;
-                    if len + 8 != t.len {
-                        return Err("Truncated MIDI file".into());
+                    if len + 8 < t.len {
+                        return Err("The midz archive's index is wrong".into());
                     }
-                    crew.units(feed, i, len as usize, first.skip(8), &mut unit)?;
+                    let (have, failed) = crew.units(feed, i, t.len as usize - 8, first.skip(8), &mut unit);
+                    if (have as u64) < len {
+                        // (nothing follows it)
+                        (broken.cut, broken.why) = (Some(i), failed.map(|e| e.0));
+                        file_bytes += 8 + have as u64;
+                        i += 1;
+                        break;
+                    }
                 }
                 file_bytes += t.len;
                 i += 1;
             }
-            if i < num_tracks as usize { Err("Truncated MIDI file".into()) } else { Ok(copies) }
+            broken.missing = (num_tracks as usize).saturating_sub(i);
+            Ok(copies)
         });
         progress.add(0)?; // (if it was cancelled, that is why)
         let (copies, mut packed) = done?;
         add_copies(&mut packed, copies?);
         drop((crew, r)); // (with the last unpacked blocks)
+        if packed.is_empty() && num_tracks > 0 {
+            return Err(broken.why.unwrap_or(bad.into()).into());
+        }
         let tracks = packed.last().map_or(0, |t| t.0 + 1);
         let packed = packed.into_iter().map(|(i, t)| (i as u32, 1, t)).collect();
-        Ok(Self::assemble(division, tracks, packed, dedup, file_bytes, parse_start.elapsed()).with_smpte_tempo(hdr))
+        Ok(Self::assemble(division, tracks, packed, broken, dedup, file_bytes, parse_start.elapsed()).with_smpte_tempo(hdr))
     }
 
     /// A MIDI given as its tracks' data (what follows each "MTrk" and length), each read
@@ -525,7 +599,7 @@ impl MidiFile {
         drop(crew);
         let file_bytes = 14 + lens?.iter().map(|&len| 8 + len as u64).sum::<u64>();
         let packed = packed.into_iter().map(|(i, t)| (i as u32, 1, t)).collect();
-        Ok(Self::assemble(division, count, packed, dedup, file_bytes, parse_start.elapsed()))
+        Ok(Self::assemble(division, count, packed, Broken::default(), dedup, file_bytes, parse_start.elapsed()))
     }
 
     /// With an SMPTE division the speed is fixed: the tempo events are ignored.
@@ -541,6 +615,7 @@ impl MidiFile {
         division: u16,
         source_tracks: usize,
         mut packed: Vec<(u32, u64, PackedTrack)>,
+        broken: Broken,
         dedup: Dedup,
         file_bytes: u64,
         parse_time: std::time::Duration,
@@ -582,11 +657,16 @@ impl MidiFile {
             source: None,
             chords: 0,
             moments: 0,
+            damage: None,
         };
+        let mut damaged = 0;
         let mut tempos = Vec::new();
         for ((origin, copies, t), list) in packed.into_iter().zip(shared) {
             if t.note_count > 0 {
                 file.note_tracks += copies as usize;
+            }
+            if t.damaged || broken.cut == Some(origin as usize) {
+                damaged += copies;
             }
             file.track_origin.push(origin);
             file.track_copies.push(copies);
@@ -606,6 +686,18 @@ impl MidiFile {
             file.tracks.push(list.expect("every track has its list"));
         }
         file.tempos = std::sync::Arc::new(Tempos::merged(tempos));
+        let mut damage = Vec::new();
+        if damaged > 0 {
+            damage.push(format!("{damaged} track{} cut short", if damaged == 1 { "" } else { "s" }));
+        }
+        if broken.missing > 0 {
+            damage.push(format!("{} of {} tracks missing", broken.missing, source_tracks + broken.missing));
+        }
+        file.damage = match (damage.join(", "), broken.why) {
+            (what, Some(why)) if what.is_empty() => Some(why),
+            (what, Some(why)) => Some(format!("{what} ({why})")),
+            (what, None) => Some(what).filter(|w| !w.is_empty()),
+        };
         file
     }
 }
@@ -660,6 +752,8 @@ struct PackedTrack {
     channels: u16,
     chords: u64,
     moments: u64,
+    /// It ends where its bytes stopped making sense.
+    damaged: bool,
 }
 
 impl PackedTrack {
@@ -764,7 +858,8 @@ pub fn bench_pack(mut raw: Vec<u8>) -> u64 {
     let (dedup, len) = (Dedup::new(), raw.len());
     raw.resize(len + pair::BEHIND, 0);
     let mut pairer = pair::Pairer::new(&dedup, 127);
-    pairer.track(&raw, len).map_or(0, |_| pairer.found().0)
+    pairer.track(&raw, len);
+    pairer.found().0
 }
 
 // ------------------------------------------------------------------
