@@ -7,6 +7,8 @@ Kimrashi is a MIDI player for Windows and Linux (x64 and ARM) that loads the ent
 - Plays through [KDMAPI](https://github.com/KeppySoftware/OmniMIDI) (OmniMIDI / any KDMAPI-compatible synth) or a regular MIDI output: any Windows device, any ALSA port on Linux (FluidSynth, TiMidity, ...)
 - Loads `.mid` files directly from `.midz`, `.zip`, `.7z`, `.rar`, `.gz`, `.xz`, `.zst` and `.tar` archives, nested
 - Parallel MIDI parsing, note skipping when the synth falls behind, tempo control, SVMS telemetry
+- Plays several files or a whole folder in order: drop them on the window. The queue (Ctrl+L) lists them to jump, reorder, add and remove; Ctrl+Left and Ctrl+Right change the song
+- Watch mode (F11): fullscreen, with the bars only there while the mouse moves
 - Headless playback benchmark (see `src/bench.rs`)
 
 ## Performance
