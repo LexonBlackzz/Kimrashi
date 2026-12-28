@@ -94,6 +94,11 @@ pub struct Colors {
     pub bad: Color32,
 }
 
+impl Colors {
+    /// The done part of a progress bar, which has text on it: the accent, but darker (lighter in Light).
+    pub fn filled(&self) -> Color32 { self.ctl.lerp_to_gamma(self.accent, 0.4) }
+}
+
 fn colors_id() -> egui::Id { egui::Id::new("kimrashi_colors") }
 
 /// The colours of the theme applied last.
@@ -238,6 +243,7 @@ mod tests {
             for on in [c.bg, c.bar, c.card, c.ctl, c.hover] { assert!(contrast(c.quiet, on) >= 4.45, "{name}"); }
             for on in [c.bar, c.card] { for s in [c.warn, c.bad] { assert!(contrast(s, on) >= 4.5, "{name}"); } }
             assert!(contrast(c.on_accent, c.accent) >= 4.5, "{name}");
+            assert!(contrast(c.text, c.filled()) >= 4.5, "{name}: text on a progress bar");
         }
     }
 
