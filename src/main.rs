@@ -30,6 +30,10 @@ mod svms;
 mod sig;
 mod update;
 mod vsync;
+mod icons;
+mod chrome;
+mod stats;
+mod widgets;
 
 use clock::PlaybackClock;
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -42,7 +46,7 @@ use rayon::prelude::*;
 use parser::{ChordReader, Moment, Place};
 use settings::{Settings, StatsMode};
 use song::SongData;
-use ui::{draw_piano_roll, format_timestamp, si, secs, wrap_for_slider, load_info, loading_details, key_columns, is_black_key};
+use ui::{draw_piano_roll, format_timestamp, si, secs, key_columns, is_black_key};
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -101,7 +105,6 @@ pub(crate) const KEYS: usize = 256;
 const DEFAULT_PITCH_MIN: u8 = 21;
 const DEFAULT_PITCH_MAX: u8 = 108;
 /// Arrow-key seek step.
-const SEEK_STEP_US: u64 = 5_000_000;
 const SYNTH_LIMIT_OFF: f64 = 20_000_000.0;
 const NOTE_HOLD_MICROS: u64 = 1_000; // keep notes visible 1ms after Note Off to avoid abrupt drop
 
@@ -262,7 +265,6 @@ fn main() {
                 applied_look: None,
                 playback_time_us: 0,
                 slider_override_us: None,
-                slider_grabbed: false,
                 outputs,
                 output_idx,
                 tempo: 1.0,
@@ -283,7 +285,7 @@ fn main() {
                 confetti: confetti::Confetti::default(),
                 instances: Arc::default(),
                 refresh_rate_hz: vsync::refresh_hz(),
-                status_message: None,
+                message: None,
                 fps: 0.0,
                 last_frame: None,
                 last_update_end: None,
@@ -2141,7 +2143,6 @@ struct AppState {
     applied_look: Option<(theme::UiTheme, theme::NotePalette, Vec<[u8; 3]>, usize)>,
     playback_time_us: u64,
     slider_override_us: Option<u64>,
-    slider_grabbed: bool,
     /// Everything saved between runs (see `settings`).
     cfg: Settings,
     /// MIDI outputs (choice, display name) and the selected one.
@@ -2175,7 +2176,7 @@ struct AppState {
     /// Display refresh rate reported by the compositor (for the VSync label).
     refresh_rate_hz: Option<f32>,
     /// The last load error, shown until dismissed or a new load starts.
-    status_message: Option<String>,
+    message: Option<chrome::Message>,
     fps: f32,
     last_frame: Option<Instant>,
     /// When the previous `update` returned (see `FrameTimes::outside`).
@@ -2299,10 +2300,9 @@ impl eframe::App for AppState {
         }
 
         if !ctx.wants_keyboard_input() {
-            let (open, cancel, back, fwd) = ctx.input_mut(|i| {
+            let (open, back, fwd) = ctx.input_mut(|i| {
                 (
                     i.consume_key(egui::Modifiers::COMMAND, egui::Key::O),
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight),
                 )
@@ -2310,11 +2310,12 @@ impl eframe::App for AppState {
             if open {
                 self.open_file();
             }
-            if cancel {
+            // (else Esc is for an open dialog or menu)
+            if self.loading.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 self.cancel_loading();
             }
             if self.current_song.is_some() && (back || fwd) {
-                let target = if fwd { current_time_us.saturating_add(SEEK_STEP_US) } else { current_time_us.saturating_sub(SEEK_STEP_US) };
+                let target = if fwd { current_time_us.saturating_add(chrome::SEEK_STEP_US) } else { current_time_us.saturating_sub(chrome::SEEK_STEP_US) };
                 self.seek(target.min(duration_us));
             }
         }
@@ -2324,125 +2325,13 @@ impl eframe::App for AppState {
             self.start_loading(path);
         }
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-            let screen = ctx.screen_rect();
-            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_hint")));
-            painter.rect_filled(screen, 0.0, Color32::from_black_alpha(170));
-            painter.text(
-                screen.center(),
-                egui::Align2::CENTER_CENTER,
-                "Drop a MIDI file or archive to open it",
-                egui::FontId::proportional(28.0),
-                Color32::WHITE,
-            );
+            chrome::drop_hint(ctx);
         }
 
         self.choose_entry(ctx);
 
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.add_space(4.0);
-            // Wraps onto a second line instead of clipping when the window is narrow.
-            ui.horizontal_wrapped(|ui| {
-                self.transport_controls(ui, current_time_us);
-                ui.separator();
-                wrap_for_slider(ui);
-                ui.label("Note speed");
-                ui.add(
-                    egui::Slider::new(&mut self.cfg.note_speed, 0.01..=12.0)
-                        .logarithmic(true)
-                        .suffix(" s"),
-                )
-                .on_hover_text("Seconds a note takes to reach the keyboard");
-                ui.separator();
-                ui.toggle_value(&mut self.show_settings, "Settings").on_hover_text("Ctrl+,");
-                self.updater.toolbar(ui);
-            });
-            let (mut cancel, mut dismiss_error) = (false, false);
-            if let Some(l) = &self.loading {
-                let done = l.progress.bytes.load(std::sync::atomic::Ordering::Relaxed) as f32;
-                let frac = (done / l.total.max(1) as f32).min(1.0);
-                ui.horizontal(|ui| {
-                    ui.label(format!("Loading {}…", l.name));
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .desired_width(220.0)
-                            .text(format!("{:.0}% · {}", frac * 100.0, secs(l.started.elapsed().as_secs_f64()))),
-                    )
-                    .on_hover_ui(|ui| loading_details(ui, l));
-                    cancel = ui.button("Cancel").on_hover_text("Esc").clicked();
-                });
-                if self.cfg.loading_details {
-                    egui::Window::new("Loading").collapsible(false).resizable(false).show(ctx, |ui| loading_details(ui, l));
-                }
-            }
-            if cancel {
-                self.cancel_loading();
-            }
-            if dismiss_error {
-                self.status_message = None;
-            }
-            match (&self.status_message, &self.current_song) {
-                (Some(msg), _) => {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(Color32::from_rgb(255, 110, 100), format!("⚠ {msg}"));
-                        if ui.small_button("Dismiss").clicked() {
-                            dismiss_error = true;
-                        }
-                    });
-                }
-                (None, Some(song)) => {
-                    let name = std::path::Path::new(&song.data.path)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| song.data.path.clone());
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(name).sense(Sense::hover()))
-                            .on_hover_text(&song.data.path);
-                        let (summary, details) = load_info(&song.data);
-                        ui.add(egui::Label::new(egui::RichText::new(summary).weak()).truncate().sense(Sense::hover()))
-                            .on_hover_text(details);
-                    });
-                }
-                (None, None) => {
-                    ui.weak("No file loaded");
-                }
-            }
-            ui.add_space(2.0);
-        });
-
-        egui::TopBottomPanel::bottom("seekbar").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.monospace(format_timestamp(current_time_us));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.monospace(format_timestamp(duration_us));
-                    ui.spacing_mut().slider_width = ui.available_width();
-                    let mut secs = current_time_us as f64 / 1_000_000.0;
-                    let has_song = self.current_song.is_some();
-                    let response = ui.add_enabled(
-                        has_song,
-                        egui::Slider::new(&mut secs, 0.0..=duration_us as f64 / 1_000_000.0)
-                            .show_value(false),
-                    )
-                    .on_hover_text("Click or drag to seek · ←/→ ±5 s");
-                    if response.changed() {
-                        self.slider_override_us = Some((secs.max(0.0) * 1_000_000.0) as u64);
-                        self.slider_grabbed = true;
-                    }
-                    // Seek once the slider is let go (or right away for clicks and arrow keys).
-                    if self.slider_grabbed && !response.is_pointer_button_down_on() {
-                        if let Some(target) = self.slider_override_us.take() {
-                            let target = target.min(duration_us);
-                            self.seek(target);
-                        }
-                        self.slider_grabbed = false;
-                    }
-                    if let Some(t) = self.slider_override_us {
-                        current_time_us = t.min(duration_us);
-                    }
-                });
-            });
-            ui.add_space(4.0);
-        });
+        self.top_bar(ctx, current_time_us);
+        self.seek_bar(ctx, &mut current_time_us, duration_us);
 
         let look = (self.cfg.ui_theme, self.cfg.note_palette, self.cfg.custom_colors.clone(), self.cfg.rainbow_size);
         if self.applied_look.as_ref() != Some(&look) {
@@ -2462,20 +2351,17 @@ impl eframe::App for AppState {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                draw_piano_roll(
+                let notes = draw_piano_roll(
                     ui,
                     frame,
                     self.current_song.as_ref(),
                     current_time_us,
                     duration_us,
-                    &self.last_telemetry,
-                    self.fps,
                     self.cfg.note_speed,
                     self.cfg.notes_rise,
                     self.cfg.note_mode(),
                     self.cfg.piano_layout,
                     (self.cfg.view, self.cfg.keyboard_side, self.cfg.parallax_far, self.cfg.horizontal_keyboard, self.cfg.perspective_far, self.cfg.matrix_fade),
-                    (self.cfg.stats, self.cfg.synth_stats),
                     &mut self.visible,
                     &mut self.strips,
                     &mut self.parallax,
@@ -2485,6 +2371,10 @@ impl eframe::App for AppState {
                     &mut self.instances,
                     &mut self.frame_times,
                 );
+                let now = stats::Now { t: &self.last_telemetry, now_us: current_time_us, duration_us, fps: self.fps,
+                    output: self.outputs.get(self.output_idx).map_or("No synth", |o| &o.1) };
+                if self.current_song.is_some() { stats::show(ui, notes, &now, &mut self.cfg.stats, self.cfg.synth_stats); }
+                self.over_notes(ui, notes);
             });
 
         self.settings_window(ctx);
@@ -2534,7 +2424,6 @@ impl AppState {
         self.last_telemetry.is_playing = false;
         self.playback_time_us = 0;
         self.slider_override_us = None;
-        self.slider_grabbed = false;
         self.clock.set_paused(0);
     }
 
@@ -2647,7 +2536,7 @@ impl AppState {
         std::thread::spawn(move || {
             let _ = tx.send(SongData::load(&path, vel_levels, &p).map_err(|e| e.to_string()));
         });
-        self.status_message = None;
+        self.message = None;
         self.loading = Some(Loading {
             name,
             path: song_path,
@@ -2692,7 +2581,7 @@ impl AppState {
                 None => self.start_song(song),
             },
             Err(e) => {
-                self.status_message = Some(format!("Couldn't open {name}: {e}"));
+                self.message = Some(chrome::Message { text: format!("Couldn't open {name}: {e}"), damaged: false });
             }
         }
     }
@@ -2700,7 +2589,8 @@ impl AppState {
     /// Start playing `song` from the beginning (or where `--from` said).
     fn start_song(&mut self, song: Arc<SongData>) {
         let duration = song.tempo.duration_us();
-        let damage = song.midi.damage.as_ref().map(|d| format!("This file is damaged, playing what is there: {d}"));
+        let damage = song.midi.damage.as_ref()
+            .map(|d| chrome::Message { text: format!("This file is damaged, playing what is there: {d}"), damaged: true });
         // Reset the clock before Play so it can't override the player's start.
         self.clock.set_paused(0);
         let _ = self.cmd_tx.send(PlayerCommand::Play(song.clone()));
@@ -2716,8 +2606,7 @@ impl AppState {
         self.applied_look = None;
         self.playback_time_us = 0;
         self.slider_override_us = None;
-        self.slider_grabbed = false;
-        self.status_message = damage;
+        self.message = damage;
         self.reset_visible_indices();
     }
 }

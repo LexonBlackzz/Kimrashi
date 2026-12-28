@@ -4,75 +4,6 @@ use super::*;
 use crate::settings::KeyboardSide;
 
 impl AppState {
-    pub(crate) fn transport_controls(&mut self, ui: &mut egui::Ui, current_time_us: u64) {
-        if ui.button("Open MIDI…").on_hover_text("Ctrl+O").clicked() {
-            self.open_file();
-        }
-
-        let has_song = self.current_song.is_some();
-        let label = if self.last_telemetry.is_playing { "⏸ Pause" } else { "▶ Play" };
-        if ui.add_enabled(has_song, egui::Button::new(label)).on_hover_text("Space").clicked() {
-            self.toggle_play(current_time_us);
-        }
-
-        if ui
-            .add_enabled(has_song, egui::Button::new("⏹ Stop"))
-            .on_hover_text("Silence every note and go back to the start")
-            .clicked()
-        {
-            self.stop();
-        }
-
-        if ui
-            .add_enabled(has_song, egui::Button::new("Unload"))
-            .on_hover_text("Close the song and free its memory")
-            .clicked()
-        {
-            self.slider_override_us = None;
-            self.slider_grabbed = false;
-            self.playback_time_us = 0;
-            self.last_telemetry.is_playing = false;
-            self.current_song = None;
-            self.reset_visible_indices();
-            self.clock.reset();
-            let _ = self.cmd_tx.send(PlayerCommand::Stop);
-        }
-
-        if ui
-            .button("Diagnose MIDI…")
-            .on_hover_text("Pick a file to get its note count, tracks, size, memory, length, PPQN, tempo, max NPS and polyphony, without playing it")
-            .clicked()
-        {
-            self.start_diagnose(ui.ctx());
-        }
-
-        if ui
-            .add_enabled(has_song, egui::Button::new("Export video…"))
-            .on_hover_text("Render the song to an MP4 with ffmpeg")
-            .clicked()
-        {
-            if let Some(song) = &self.current_song {
-                self.export.show_for(&song.data.path, &self.cfg);
-            }
-        }
-
-        wrap_for_slider(ui);
-        ui.label("Tempo");
-        let tempo = ui
-            .add(
-                egui::Slider::new(&mut self.tempo, 0.1..=20.0)
-                    .logarithmic(true)
-                    .custom_formatter(|v, _| format!("{v:.2}×")),
-            )
-            .on_hover_text("Playback speed. Faster = more notes per second for the synth. Double-click to reset.");
-        if tempo.double_clicked() {
-            self.tempo = 1.0;
-        }
-        if tempo.changed() || tempo.double_clicked() {
-            self.clock.set_speed(self.tempo);
-        }
-    }
-
     pub(crate) fn start_benchmark(&mut self, ctx: &egui::Context) {
         let (tx, rx) = crossbeam_channel::unbounded();
         let ctx = ctx.clone();
@@ -138,7 +69,7 @@ impl AppState {
     }
 
     /// Pick a file and diagnose it on a worker thread; it is parsed like a load but never played.
-    fn start_diagnose(&mut self, ctx: &egui::Context) {
+    pub(crate) fn start_diagnose(&mut self, ctx: &egui::Context) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("MIDI file or archive", &["mid", "midi", "midz", "zip", "7z", "rar", "xz", "gz", "zst", "tar", "tgz", "txz"])
             .add_filter("All files", &["*"])
@@ -489,7 +420,7 @@ impl AppState {
                                         if let Some(path) = rfd::FileDialog::new().add_filter("PNG image", &["png"]).pick_file() {
                                             match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| colors_from_png(&b, MAX_CUSTOM)) {
                                                 Ok(colors) => (c.custom_colors, c.palette_image) = (colors, path.to_string_lossy().into_owned()),
-                                                Err(e) => self.status_message = Some(format!("Couldn't read palette: {e}")),
+                                                Err(e) => self.message = Some(crate::chrome::Message { text: format!("Couldn't read palette: {e}"), damaged: false }),
                                             }
                                         }
                                     }
@@ -904,14 +835,11 @@ pub(crate) fn draw_piano_roll(
     song: Option<&VisualSong>,
     now_us: u64,
     duration_us: u64,
-    telemetry: &PlayerTelemetry,
-    fps: f32,
     note_speed_seconds: f32,
     notes_upwards: bool,
     note_mode: u32,
     piano_layout: bool,
     (view, keyboard_side, parallax_far, horizontal_keyboard, perspective_far, matrix_fade): (crate::settings::ViewMode, KeyboardSide, f32, bool, f32, f32),
-    (stats_mode, synth_stats): (StatsMode, bool),
     visible: &mut VisibleNotes,
     strips: &mut crate::strip::Strips,
     parallax: &mut crate::parallax::Parallax,
@@ -920,7 +848,7 @@ pub(crate) fn draw_piano_roll(
     (confetti, confetti_look): (&mut crate::confetti::Confetti, Option<crate::confetti::ConfettiLook>),
     instances: &mut Arc<gpu::InstanceRing>,
     times: &mut FrameTimes,
-) {
+) -> Rect {
     let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::hover());
     let rect = response.rect;
 
@@ -1112,13 +1040,6 @@ pub(crate) fn draw_piano_roll(
         }
     } else {
         strips.clear();
-        painter.text(
-            note_area.center(),
-            Align2::CENTER_CENTER,
-            "Load a MIDI file to start playback",
-            egui::FontId::proportional(18.0),
-            Color32::from_rgb(190, 190, 200),
-        );
     }
 
     if persp.is_on() {
@@ -1177,80 +1098,7 @@ pub(crate) fn draw_piano_roll(
         None => *confetti = Default::default(),
     }
 
-    let detailed_stats = stats_mode == StatsMode::Detailed;
-    let mut stats_text = if detailed_stats {
-        format!(
-            "Time: {}/{}
-Notes: {}
-NPS: {}
-Skipped: {}/s
-Poly: {} (max {})
-FPS: {:>4.1}",
-            format_timestamp(now_us.min(duration_us)),
-            format_timestamp(duration_us),
-            telemetry.notes_played,
-            telemetry.nps,
-            telemetry.skipped_nps,
-            telemetry.polyphony,
-            telemetry.peak_polyphony,
-            fps,
-        )
-    } else if stats_mode == StatsMode::Compact {
-        format!(
-            "{} notes · {}/s · poly {} · {:.0} fps",
-            si(telemetry.notes_played as f64),
-            si(telemetry.nps as f64),
-            telemetry.polyphony,
-            fps,
-        )
-    } else {
-        format!("Notes: {}", telemetry.notes_played)
-    };
-    if detailed_stats && synth_stats {
-        stats_text += &format!(
-            "
-
-Synth:  {} msg/s, {:.0} ns/msg ({})
-        busy {:.0}%, waiting for it {:.0}%, worst batch {} us
-Player: busy {:.0}%, {} ticks/s
-Lag:    {:.1} ms",
-            si(telemetry.stats.msgs_per_sec as f64),
-            telemetry.stats.synth_price_ns,
-            if telemetry.stats.batched { "batch call" } else { "per message" },
-            (telemetry.stats.synth_busy - telemetry.stats.synth_wait) * 100.0,
-            telemetry.stats.synth_wait * 100.0,
-            telemetry.stats.worst_batch_us,
-            telemetry.stats.sched_busy * 100.0,
-            si(telemetry.stats.ticks_per_sec as f64),
-            telemetry.lag_us as f64 / 1000.0,
-        );
-        if let Some(s) = &telemetry.svms {
-            stats_text += &svms_text(s);
-        }
-    }
-    let font_id = egui::FontId::monospace(14.0);
-    let (stats_galley, stats_size) = ui.ctx().fonts(|fonts| {
-        let galley = fonts.layout_no_wrap(
-            stats_text.clone(),
-            font_id.clone(),
-            Color32::from_rgb(225, 225, 230),
-        );
-        (galley.clone(), galley.size())
-    });
-    let stats_bg = Rect::from_min_size(
-        note_area.left_top() + Vec2::new(6.0, 6.0),
-        stats_size + Vec2::new(12.0, 12.0),
-    );
-    painter.rect_filled(
-        stats_bg,
-        CornerRadius::same(6),
-        Color32::from_rgba_unmultiplied(12, 12, 16, 210),
-    );
-    painter.galley(
-        stats_bg.min + Vec2::new(6.0, 6.0),
-        stats_galley,
-        Color32::from_rgb(50, 50, 70),
-    );
+    note_area
 }
 
 /// Each key's column across the notes area, as (left, right) fractions of its width.
@@ -1553,28 +1401,13 @@ pub(crate) fn is_black_key(pitch: u8) -> bool {
 
 /// In a wrapping row, start a new line if a label + slider won't fit (egui doesn't
 /// wrap a slider as one unit, so it would get clipped at the window edge).
-pub(crate) fn wrap_for_slider(ui: &mut egui::Ui) {
-    let needed = ui.spacing().slider_width + 180.0;
-    if ui.available_size_before_wrap().x < needed {
-        ui.end_row();
-    }
-}
-
-/// One-line load summary plus a per-phase breakdown (for the hover).
-pub(crate) fn load_info(song: &SongData) -> (String, String) {
+/// How the song was loaded and what it takes, phase by phase.
+pub(crate) fn load_info(song: &SongData) -> String {
     let m = &song.midi;
     let notes = m.note_count as f64;
     let parse = m.parse_time.as_secs_f64().max(1e-9);
     let total = song.load_time.as_secs_f64();
     let packed = m.packed_bytes() as f64;
-    let summary = format!(
-        "{} notes · loaded in {} ({} notes/s) · {} packed ({:.2} B/note)",
-        si(notes),
-        secs(total),
-        si(notes / parse),
-        bytes(packed),
-        packed / notes.max(1.0),
-    );
     let file = match &m.source {
         Some((format, size)) => format!(
             "{} (unpacked from a {} {format})",
@@ -1584,7 +1417,7 @@ pub(crate) fn load_info(song: &SongData) -> (String, String) {
         None => bytes(m.file_bytes as f64),
     };
     let parse_label = if m.source.is_some() { "Decompress, parse & pack" } else { "Parse & pack" };
-    let details = format!(
+    format!(
         "Tracks: {}{}\nFile: {file}\n\nTotal load: {}\n  {parse_label}: {} ({} notes/s, {}/s)\n  \
          Open, index & tempo map: {}\n\nPacked: {} ({:.2} B/note, {:.2}:1 vs file)\n  \
          repeats stored once: {} before, {:.1}x smaller ({} distinct chunks)\n\n\
@@ -1610,8 +1443,7 @@ pub(crate) fn load_info(song: &SongData) -> (String, String) {
         si(m.chords as f64),
         si(m.moments as f64),
         m.logical_bytes as f64 / m.chords.max(1) as f64,
-    );
-    (summary, details)
+    )
 }
 
 /// 2294213080 -> "2,294,213,080"
@@ -1657,40 +1489,10 @@ pub(crate) fn secs(s: f64) -> String {
 }
 
 /// The SVMS section of the stats overlay: the synth's own view of the last second.
-pub(crate) fn svms_text(s: &svms::Stats) -> String {
-    let lost = if s.lost > 0 { format!(", {} records lost", s.lost) } else { String::new() };
-    format!(
-        "\n\nSVMS:   load {:.0}% avg, {:.0}% max @ {}\n        {} over budget, p99 {:.0}%, \
-         {} frames @ {} Hz\n        sched {:.1}% · render {:.1}% · post {:.1}% · path {}\n\
-         \x20       events {}/s, late {}/s (max {:.1} ms)\n        skipped {:.0} ms\n\
-         \x20       voices {}/{} (peak {}, releasing {})\n        note-ons {}/s, steals {}/s\n\
-         \x20       backlog {} sched, {} ingress, {} compiled\n        submit blocked {:.1} ms/s{lost}",
-        s.load_avg,
-        s.load_max,
-        format_timestamp(s.worst_at_us),
-        s.over_budget,
-        s.p99,
-        s.buffer_frames,
-        s.sample_rate,
-        s.schedule_pct,
-        s.render_pct,
-        s.post_pct,
-        svms::paths(s.paths),
-        si(s.events_per_s),
-        si(s.late_per_s),
-        s.max_late_ms,
-        s.skipped_ms,
-        si(s.active_voices as f64),
-        si(s.max_voices as f64),
-        si(s.peak_voices as f64),
-        si(s.releasing_voices as f64),
-        si(s.note_ons_per_s),
-        si(s.steals_per_s),
-        si(s.scheduled_backlog as f64),
-        si(s.ingress_backlog as f64),
-        si(s.compiled_backlog as f64),
-        s.blocked_ms_per_s,
-    )
+/// 1:02 or 1:02:03.
+pub(crate) fn short_time(us: u64) -> String {
+    let s = us / 1_000_000;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
 pub(crate) fn format_timestamp(us: u64) -> String {

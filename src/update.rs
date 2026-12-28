@@ -370,18 +370,16 @@ impl Updater {
         }
     }
 
-    /// A button in the toolbar while an update is waiting or installing.
-    pub fn toolbar(&mut self, ui: &mut egui::Ui) {
+    /// What the top bar's button says while an update is waiting or installing.
+    pub fn waiting(&self) -> Option<String> {
         match &self.state {
-            State::Available(r) => {
-                if ui.button(format!("Update to {}", r.tag)).on_hover_text("Release notes and install").clicked() {
-                    self.window = true;
-                }
-            }
-            State::Downloading { .. } => { ui.label("Updating…"); }
-            _ => {}
+            State::Available(r) => Some(format!("Update to {}", r.tag)),
+            State::Downloading { .. } => Some("Updating…".into()),
+            _ => None,
         }
     }
+
+    pub fn open_window(&mut self) { self.window = true; }
 
     /// The Settings rows: the on/off switch, a manual check, and its result.
     pub fn settings(&mut self, ui: &mut egui::Ui) {
