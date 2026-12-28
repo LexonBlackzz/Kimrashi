@@ -411,6 +411,19 @@ impl Updater {
         });
     }
 
+    /// A made-up release, to look at the window: waiting, downloading or failed.
+    #[cfg(test)]
+    pub fn pretend(&mut self, what: &str) {
+        let release = Release { tag: "v9.9.9".into(), page: String::new(), notes: "- Settings beside the notes\n- DirectX 12\n".repeat(12),
+            asset: Some(Asset { url: String::new(), size: 100, sha256: [0; 32], sig_url: String::new() }) };
+        self.state = match what {
+            "downloading" => State::Downloading { release, rx: crossbeam_channel::never(), done: Arc::new(AtomicU64::new(42)), cancel: Default::default() },
+            "failed" => State::Failed { release: Some(release), error: "Download failed: timed out".into() },
+            _ => State::Available(release),
+        };
+        self.window = true;
+    }
+
     /// The release notes window, with the install button and progress.
     pub fn window(&mut self, ctx: &egui::Context) {
         if !self.window {
@@ -419,44 +432,46 @@ impl Updater {
         if matches!(self.state, State::Checking { .. } | State::Downloading { .. }) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        let mut open = true;
         let mut install = false;
         let mut cancel = false;
         let mut dismiss = false;
-        egui::Window::new("Update").open(&mut open).collapsible(false).resizable(true).default_width(460.0).show(ctx, |ui| {
-            match &self.state {
-                State::Available(r) | State::Failed { release: Some(r), .. } | State::Downloading { release: r, .. } => {
-                    ui.heading(format!("Kimrashi {} is available", r.tag.trim_start_matches(['v', 'V'])));
-                    ui.label(format!("You have {CURRENT}, build {BUILD}."));
-                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| { ui.label(&r.notes); });
-                    ui.add_space(6.0);
-                    if let State::Failed { error, .. } = &self.state {
-                        ui.colored_label(egui::Color32::LIGHT_RED, error);
-                    }
-                    if let State::Downloading { release, done, .. } = &self.state {
-                        let total = release.asset.as_ref().map_or(1, |a| a.size.max(1));
-                        let fraction = (done.load(Relaxed) as f32 / total as f32).min(1.0);
-                        ui.add(egui::ProgressBar::new(fraction).text(format!("{:.0}%", fraction * 100.0)));
-                        cancel = ui.button("Cancel").clicked();
-                    } else {
-                        ui.horizontal(|ui| {
-                            if r.asset.is_some() {
-                                install = ui.button("Update now").on_hover_text(
-                                    "Downloads the new program, checks its SHA-256 and release signature, replaces this one and restarts.",
-                                ).clicked();
-                            }
-                            if ui.button("Open release page").clicked() {
-                                ctx.open_url(egui::OpenUrl::new_tab(&r.page));
-                            }
-                            dismiss = ui.button("Later").clicked();
-                        });
-                        if r.asset.is_none() {
-                            ui.label("This release can't be installed from here; use the release page.");
-                        }
-                    }
-                }
-                _ => { ui.label("No update is waiting."); }
+        let (open, _) = widgets::dialog(ctx, "Update", 460.0, |ui| {
+            let c = colors(ui.ctx());
+            let (State::Available(r) | State::Failed { release: Some(r), .. } | State::Downloading { release: r, .. }) = &self.state else {
+                ui.label("No update is waiting.");
+                return;
+            };
+            ui.label(egui::RichText::new(format!("Kimrashi {} is available", r.tag.trim_start_matches(['v', 'V']))).font(widgets::heavy(16.0)));
+            crate::ui::note(ui, format!("You have {CURRENT}, build {BUILD}."), c.quiet);
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().id_salt("notes").max_height(260.0).show(ui, |ui| { ui.label(&r.notes); });
+            ui.add_space(10.0);
+            if let State::Failed { error, .. } = &self.state {
+                ui.label(egui::RichText::new(error).color(c.bad));
+                ui.add_space(6.0);
             }
+            if let State::Downloading { release, done, .. } = &self.state {
+                let total = release.asset.as_ref().map_or(1, |a| a.size.max(1));
+                let fraction = (done.load(Relaxed) as f32 / total as f32).min(1.0);
+                let width = ui.available_width();
+                widgets::progress(ui, fraction, &format!("{:.0}%", fraction * 100.0), width);
+                ui.add_space(8.0);
+                cancel = button(ui, None, "Cancel", Kind::Normal).clicked();
+                return;
+            }
+            if r.asset.is_none() {
+                ui.label("This release can't be installed from here; use the release page.");
+                ui.add_space(6.0);
+            }
+            ui.horizontal(|ui| {
+                if r.asset.is_some() {
+                    install = button(ui, None, "Update now", Kind::Main).on_hover_text(
+                        "Downloads the new program, checks its SHA-256 and release signature, replaces this one and restarts.",
+                    ).clicked();
+                }
+                if button(ui, None, "Open release page", Kind::Normal).clicked() { ctx.open_url(egui::OpenUrl::new_tab(&r.page)); }
+                dismiss = button(ui, None, "Later", Kind::Quiet).clicked();
+            });
         });
         if install {
             self.install();

@@ -170,6 +170,21 @@ pub fn menu_item(ui: &mut Ui, icon: Option<Icon>, text: &str, chosen: bool) -> R
     r
 }
 
+/// A row of a list as wide as what holds it: a name, cut where it must be, and something about it at the right.
+pub fn entry(ui: &mut Ui, name: &str, about: &str) -> Response {
+    let c = colors(ui.ctx());
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, r.enabled(), name));
+    if over(&r) { ui.painter().rect_filled(rect, RADIUS, c.hover); }
+    let about = ui.painter().layout_no_wrap(about.to_owned(), regular(13.0), c.quiet);
+    let galley = cut(ui, name, regular(15.0), rect.width() - about.size().x - 40.0);
+    let short = galley.elided;
+    ui.painter().galley(pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, c.text);
+    ui.painter().galley(pos2(rect.right() - 14.0 - about.size().x, rect.center().y - about.size().y / 2.0), about, c.quiet);
+    focus_ring(ui, &r, rect, RADIUS);
+    if short { r.on_hover_text(name) } else { r }
+}
+
 /// What opens under `r` when it is clicked, and closes when an item in it or anything beside it is (not a stepper in it).
 pub fn menu<R>(ui: &Ui, r: &Response, width: f32, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     let frame = Frame::new().fill(colors(ui.ctx()).ctl).corner_radius(9).inner_margin(5);
@@ -363,7 +378,8 @@ pub fn text_field(ui: &mut Ui, text: &mut String, hint: &str, icon: Option<Icon>
     }
     let field = egui::TextEdit::singleline(text).frame(false).margin(Margin::ZERO).font(regular(15.0)).text_color(c.text)
         .hint_text(egui::RichText::new(hint).color(c.quiet)).vertical_align(Align::Center).desired_width(room.width());
-    let r = ui.put(room, field);
+    // (in a Ui of its own: `put` would move what comes next into the margin)
+    let r = ui.new_child(egui::UiBuilder::new().max_rect(room)).put(room, field);
     if r.has_focus() { ui.painter().rect_stroke(rect, RADIUS, Stroke::new(2.0_f32, c.accent), StrokeKind::Outside); }
     r
 }
@@ -403,6 +419,7 @@ pub fn dialog<R>(ctx: &egui::Context, title: &str, width: f32, add: impl FnOnce(
     let inner = area.show(ctx, |ui| {
         Frame::new().fill(c.card).corner_radius(11).inner_margin(Margin::symmetric(20, 16)).stroke(Stroke::new(1.0_f32, c.line)).show(ui, |ui| {
             ui.set_width(width - 40.0);
+            ui.set_max_height(screen.height()); // (an Area offers only the room its contents took before)
             ui.horizontal(|ui| {
                 let galley = cut(ui, title, heavy(19.0), width - 40.0 - HEIGHT - 10.0);
                 let (rect, _) = ui.allocate_exact_size(vec2(galley.size().x, HEIGHT), Sense::hover());

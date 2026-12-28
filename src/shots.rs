@@ -97,6 +97,22 @@ impl Hand {
         pos2(end - 40.0, 23.0)
     }
 
+    /// Opens a dialog as if it had something to say (Diagnose really reads `file`).
+    fn show(&mut self, what: &str, file: &str) {
+        let (app, ctx) = (&mut self.app, self.ctx.clone());
+        match what {
+            "update" | "downloading" | "failed" => app.updater.pretend(what),
+            "export" => app.export.show_for("song.mid", &app.cfg.clone()),
+            "archive" => app.choosing = Some(("songs.zip".into(), (0..300).map(|k| (format!("folder/a rather long name of a song in the archive, number {k}.mid"), k * 90_000 + 700)).collect())),
+            "diagnose" => app.diagnose_file(&ctx, file.into()),
+            "benchmark" | "score" => app.benchmark = Some(crate::BenchRun { rx: crossbeam_channel::never(), step: 3, name: "Loading".into(), started: std::time::Instant::now(),
+                report: (what == "score").then(|| crate::benchmark::Report { cpu: "A processor".into(), threads: 16, ram_gb: 32.0, score: 1234.0, secs: 92.0,
+                    tests: crate::benchmark::REFERENCE.iter().map(|_| crate::benchmark::TestResult { name: "Parse a black MIDI", unit: "M notes/s", rate: 12.34, points: 1200.0 }).collect() }) }),
+            _ => panic!("no dialog {what}"),
+        }
+        self.rest();
+    }
+
     /// One of the steps of `ui_shots`.
     fn step(&mut self, step: &str, shots: &Shots) {
         let (what, rest) = step.split_once(':').unwrap_or((step, ""));
@@ -120,6 +136,8 @@ impl Hand {
             }
             "key" => { let (key, m) = rest.strip_prefix("ctrl+").map_or((rest, Modifiers::NONE), |k| (k, Modifiers::COMMAND)); self.press(Key::from_name(key).expect(key), m); }
             "text" => self.type_text(rest),
+            "show" => self.show(rest, ""),
+            "diagnose" => self.show(what, rest),
             "size" => { self.size = vec2(n[0], n[1]); self.rest(); }
             "open" => {
                 self.app.start_loading(rest.into());
@@ -190,6 +208,44 @@ impl Shots {
         drop(r);
         hand.run(vec![]); // (its shapes are gone)
     }
+}
+
+#[test]
+fn every_dialog_opens_and_closes_with_escape() {
+    let mut hand = Hand::new(Settings::default(), (1280.0, 760.0), 1.0);
+    // (and shows its last line, also after one with less in it)
+    for (what, title, last) in [("downloading", "Update", "Cancel"), ("update", "Update", "Later"), ("failed", "Update", "Later"),
+        ("export", "Export video", "Start export"), ("archive", "Open from songs.zip", "300 MIDI files in this archive. Pick one:"),
+        ("diagnose", "Diagnose · nothing.mid", ""), ("benchmark", "Benchmark", "Hands off the mouse. Every program left open costs points."),
+        ("score", "Benchmark", "Copy to share")]
+    {
+        hand.show(what, "nothing.mid");
+        let top = hand.find(title).unwrap_or_else(|| panic!("{what} doesn't show"));
+        assert!(last.is_empty() || hand.find_below(last, top.y + 20.0).is_some(), "{what} is cut off or over its title");
+        hand.press(Key::Escape, Modifiers::NONE);
+        assert!(hand.find(title).is_none(), "{what} stays");
+    }
+}
+
+#[test]
+fn closing_diagnose_stops_the_reading() {
+    let mut hand = Hand::new(Settings::default(), (1280.0, 760.0), 1.0);
+    hand.show("diagnose", "nothing.mid");
+    let progress = hand.app.diagnose.as_ref().unwrap().progress.clone();
+    assert!(!progress.add(0).is_err());
+    hand.press(Key::Escape, Modifiers::NONE);
+    assert!(progress.add(0).is_err());
+}
+
+#[test]
+fn a_song_is_picked_from_an_archive() {
+    let mut hand = Hand::new(Settings::default(), (1280.0, 760.0), 1.0);
+    hand.app.choosing = Some(("songs.zip".into(), vec![("one.mid".into(), 700), ("two.mid".into(), 7000)]));
+    hand.rest();
+    hand.click_on("two.mid");
+    assert!(hand.app.choosing.is_none());
+    let name = hand.app.loading.as_ref().map(|l| l.name.clone()).or(hand.app.message.as_ref().map(|m| m.text.clone())).unwrap();
+    assert!(name.contains("two.mid") || name.contains("songs.zip"), "{name}");
 }
 
 /// Pictures of the interface, for looking at it: `KIM_SHOTS="click:Effects;shot:effects;size:853x640;shot:narrow"`, with

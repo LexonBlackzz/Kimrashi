@@ -41,7 +41,7 @@ mod widgets;
 use clock::PlaybackClock;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::{
-    egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2},
+    egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2},
 };
 use omnimidi::OmniMIDI;
 use player::{Player, PlayerCommand, PlayerTelemetry};
@@ -2486,31 +2486,22 @@ impl AppState {
     /// The archive picker: one row per MIDI in the archive, click to load it.
     fn choose_entry(&mut self, ctx: &egui::Context) {
         let Some((path, list)) = &self.choosing else { return };
-        let (mut chosen, mut open) = (None, true);
+        let mut chosen = None;
         let title = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        egui::Window::new(format!("Open from {title}"))
-            .open(&mut open)
-            .collapsible(false)
-            .default_width(520.0)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.label(format!("{} MIDI files in this archive. Pick one:", list.len()));
-                egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
-                    egui::Grid::new("entries").striped(true).num_columns(3).show(ui, |ui| {
-                        for (i, (name, size)) in list.iter().enumerate() {
-                            if ui.selectable_label(false, name).clicked() {
-                                chosen = Some(i);
-                            }
-                            ui.label(ui::bytes(*size as f64));
-                            // ponytail: ~6 bytes per note (on + off with running status) in a
-                            // plain MIDI; wrong for compressed entries, so those get none.
-                            let plain = [".mid", ".midi", ".smf", ".kar"].iter().any(|e| name.to_ascii_lowercase().ends_with(e));
-                            ui.label(if plain { format!("~{} notes", si(*size as f64 / 6.0)) } else { String::new() });
-                            ui.end_row();
-                        }
-                    });
-                });
+        let (open, _) = widgets::dialog(ctx, &format!("Open from {title}"), 520.0, |ui| {
+            ui.label(format!("{} MIDI files in this archive. Pick one:", list.len()));
+            ui.add_space(6.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            // (only the rows in sight: an archive can hold thousands)
+            egui::ScrollArea::vertical().id_salt("entries").max_height(400.0).show_rows(ui, widgets::HEIGHT, list.len(), |ui, rows| for i in rows {
+                let (name, size) = &list[i];
+                // ponytail: ~6 bytes per note (on + off with running status) in a
+                // plain MIDI; wrong for compressed entries, so those get none.
+                let plain = [".mid", ".midi", ".smf", ".kar"].iter().any(|e| name.to_ascii_lowercase().ends_with(e));
+                let notes = if plain { format!(" · ~{} notes", si(*size as f64 / 6.0)) } else { String::new() };
+                if widgets::entry(ui, name, &format!("{}{notes}", ui::bytes(*size as f64))).clicked() { chosen = Some(i); }
             });
+        });
         if let Some(i) = chosen {
             let (path, mut list) = self.choosing.take().unwrap();
             self.load_entry(path, Some(list.swap_remove(i).0));

@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::settings::KeyboardSide;
+use crate::theme::colors;
+use crate::widgets::{self, button, heavy, regular, Kind};
 
 impl AppState {
     pub(crate) fn start_benchmark(&mut self, ctx: &egui::Context) {
@@ -26,43 +28,42 @@ impl AppState {
                 BenchMsg::Done(r) => b.report = Some(r),
             }
         }
-        let mut open = true;
-        egui::Window::new("Benchmark")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| match &b.report {
+        let (open, _) = widgets::dialog(ctx, "Benchmark", 420.0, |ui| {
+            let quiet = colors(ui.ctx()).quiet;
+            match &b.report {
                 None => {
-                    ui.label(format!("Test {} of {}: {}", b.step + 1, benchmark::REFERENCE.len(), b.name));
-                    ui.label(secs(b.started.elapsed().as_secs_f64()));
+                    let of = benchmark::REFERENCE.len();
+                    ui.label(format!("Test {} of {of}: {}", b.step + 1, b.name));
                     ui.add_space(6.0);
-                    ui.weak("Hands off the mouse. Every program left open costs points.");
+                    let width = ui.available_width();
+                    widgets::progress(ui, b.step as f32 / of as f32, &secs(b.started.elapsed().as_secs_f64()), width);
+                    ui.add_space(6.0);
+                    note(ui, "Hands off the mouse. Every program left open costs points.", quiet);
                     ctx.request_repaint_after(Duration::from_millis(250));
                 }
                 Some(r) => {
                     ui.vertical_centered(|ui| {
-                        ui.label(egui::RichText::new(format!("{:.0}", r.score)).size(64.0).strong());
-                        ui.label(format!("points · benchmark v{}", benchmark::VERSION));
+                        ui.label(egui::RichText::new(format!("{:.0}", r.score)).font(heavy(56.0)));
+                        ui.label(egui::RichText::new(format!("points · benchmark v{}", benchmark::VERSION)).color(quiet));
                     });
-                    ui.add_space(8.0);
-                    egui::Grid::new("benchmark_results").num_columns(3).spacing([16.0, 4.0]).show(ui, |ui| {
+                    ui.add_space(10.0);
+                    egui::Grid::new("benchmark_results").num_columns(3).spacing([16.0, 5.0]).show(ui, |ui| {
                         for t in &r.tests {
-                            ui.label(t.name);
+                            ui.label(egui::RichText::new(t.name).color(quiet));
                             ui.label(format!("{:.2} {}", t.rate, t.unit));
                             ui.label(format!("{:.0}", t.points));
                             ui.end_row();
                         }
                     });
                     ui.add_space(8.0);
-                    ui.weak(format!("{} · {} threads · {:.0} GB RAM · {}", r.cpu, r.threads, r.ram_gb, secs(r.secs)));
+                    note(ui, format!("{} · {} threads · {:.0} GB RAM · {}", r.cpu, r.threads, r.ram_gb, secs(r.secs)), quiet);
                     ui.add_space(4.0);
                     ui.label(benchmark::nag(r));
-                    if ui.button("Copy to share").clicked() {
-                        ctx.copy_text(r.line());
-                    }
+                    ui.add_space(8.0);
+                    if button(ui, None, "Copy to share", Kind::Main).clicked() { ctx.copy_text(r.line()); }
                 }
-            });
+            }
+        });
         if !open {
             self.benchmark = None;
         }
@@ -77,6 +78,10 @@ impl AppState {
         else {
             return;
         };
+        self.diagnose_file(ctx, path);
+    }
+
+    pub(crate) fn diagnose_file(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
         if let Some(d) = self.diagnose.take() {
             d.progress.cancel();
         }
@@ -97,66 +102,65 @@ impl AppState {
         if let Ok(r) = d.rx.try_recv() {
             d.report = Some(r);
         }
-        let mut open = true;
-        egui::Window::new(format!("Diagnose · {}", d.name))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                let r = match &d.report {
-                    None => {
-                        ui.label(format!("Reading {}… {}", d.name, secs(d.started.elapsed().as_secs_f64())));
-                        ctx.request_repaint_after(Duration::from_millis(250));
-                        return;
-                    }
-                    Some(Err(e)) => {
-                        ui.colored_label(Color32::from_rgb(255, 110, 100), format!("⚠ {e}"));
-                        return;
-                    }
-                    Some(Ok(r)) => r,
-                };
-                let size = match r.archive_bytes {
-                    Some(a) => format!("{} ({} in the archive)", bytes(r.file_bytes as f64), bytes(a as f64)),
-                    None => bytes(r.file_bytes as f64),
-                };
-                let tempo = if r.tempo_changes > 1 {
-                    format!("{:.2} BPM at start ({:.2}–{:.2}, {} changes)", r.first_bpm, r.min_bpm, r.max_bpm, r.tempo_changes)
-                } else {
-                    format!("{:.2} BPM", r.first_bpm)
-                };
-                let rows = [
-                    ("Notes", format!("{} ({})", commas(r.notes), si(r.notes as f64))),
-                    ("Tracks", commas(r.tracks as u64)),
-                    ("File size", size),
-                    ("Memory to open", bytes(r.packed_bytes as f64)),
-                    ("Time", format_timestamp(r.duration_us)),
-                    ("PPQN", r.ppqn.to_string()),
-                    ("Tempo", tempo),
-                    ("Max NPS", format!("{} ({})", commas(r.max_nps), si(r.max_nps as f64))),
-                    ("Max polyphony", format!("{} ({})", commas(r.max_polyphony), si(r.max_polyphony as f64))),
-                ];
-                if let Some(damage) = &r.damage {
-                    ui.colored_label(Color32::from_rgb(255, 110, 100), format!("⚠ Damaged file, these are for what is there: {damage}"));
+        let (open, _) = widgets::dialog(ctx, &format!("Diagnose · {}", d.name), 420.0, |ui| {
+            let c = colors(ui.ctx());
+            let r = match &d.report {
+                None => {
+                    ui.label(format!("Reading… {}", secs(d.started.elapsed().as_secs_f64())));
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                    return;
                 }
-                egui::Grid::new("diagnose_results").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
-                    for (k, v) in &rows {
-                        ui.label(*k);
-                        ui.monospace(v);
-                        ui.end_row();
-                    }
-                });
+                Some(Err(e)) => {
+                    ui.label(egui::RichText::new(e).color(c.bad));
+                    return;
+                }
+                Some(Ok(r)) => r,
+            };
+            let size = match r.archive_bytes {
+                Some(a) => format!("{} ({} in the archive)", bytes(r.file_bytes as f64), bytes(a as f64)),
+                None => bytes(r.file_bytes as f64),
+            };
+            let tempo = if r.tempo_changes > 1 {
+                format!("{:.2} BPM at start ({:.2}–{:.2}, {} changes)", r.first_bpm, r.min_bpm, r.max_bpm, r.tempo_changes)
+            } else {
+                format!("{:.2} BPM", r.first_bpm)
+            };
+            let rows = [
+                ("Notes", format!("{} ({})", commas(r.notes), si(r.notes as f64))),
+                ("Tracks", commas(r.tracks as u64)),
+                ("File size", size),
+                ("Memory to open", bytes(r.packed_bytes as f64)),
+                ("Time", format_timestamp(r.duration_us)),
+                ("PPQN", r.ppqn.to_string()),
+                ("Tempo", tempo),
+                ("Max NPS", format!("{} ({})", commas(r.max_nps), si(r.max_nps as f64))),
+                ("Max polyphony", format!("{} ({})", commas(r.max_polyphony), si(r.max_polyphony as f64))),
+            ];
+            if let Some(damage) = &r.damage {
+                ui.label(egui::RichText::new(format!("Damaged file, these are for what is there: {damage}")).color(c.bad));
                 ui.add_space(6.0);
-                if ui.button("Copy").clicked() {
-                    ctx.copy_text(rows.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n"));
+            }
+            egui::Grid::new("diagnose_results").num_columns(2).spacing([16.0, 5.0]).show(ui, |ui| {
+                for (k, v) in &rows {
+                    ui.label(egui::RichText::new(*k).color(c.quiet));
+                    ui.label(v);
+                    ui.end_row();
                 }
             });
+            ui.add_space(10.0);
+            if button(ui, None, "Copy", Kind::Normal).clicked() {
+                ctx.copy_text(rows.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n"));
+            }
+        });
         if !open {
             d.progress.cancel(); // a file still parsing stops at its next read
             self.diagnose = None;
         }
     }
 }
+
+/// A line of small text.
+pub(crate) fn note(ui: &mut egui::Ui, text: impl Into<String>, color: Color32) { ui.label(egui::RichText::new(text).font(regular(13.0)).color(color)); }
 
 /// A byte count with a unit (decimal: kB to PB).
 pub(crate) fn si_bytes(b: u64) -> String {
