@@ -182,6 +182,8 @@ pub struct MidiFile {
     pub tracks: Vec<std::sync::Arc<[u32]>>,
     /// For each packed track, the track of the file it is.
     pub track_origin: Vec<u32>,
+    /// Whether each packed track has any notes.
+    pub track_has_notes: Vec<bool>,
     /// How many tracks of the file each packed track stands for (more than 1 when
     /// identical tracks follow each other; see `Source`).
     pub track_copies: Vec<u64>,
@@ -641,6 +643,7 @@ impl MidiFile {
             division,
             tracks: Vec::new(),
             track_origin: Vec::new(),
+            track_has_notes: Vec::new(),
             track_copies: Vec::new(),
             source_tracks,
             note_tracks: 0,
@@ -669,6 +672,7 @@ impl MidiFile {
                 damaged += copies;
             }
             file.track_origin.push(origin);
+            file.track_has_notes.push(t.note_count > 0);
             file.track_copies.push(copies);
             file.end_tick = file.end_tick.max(t.end_tick);
             file.note_count += t.note_count * copies;

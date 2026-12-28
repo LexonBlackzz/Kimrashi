@@ -659,6 +659,17 @@ impl AppState {
                         ui.end_row();
                         shown += 1;
                     }
+                    if cfg!(windows) && show(Performance, "Graphics DirectX 12 Vulkan renderer") {
+                        ui.label("Graphics");
+                        ui.horizontal(|ui| {
+                            use crate::settings::Graphics;
+                            ui.selectable_value(&mut c.graphics, Graphics::DirectX12, "DirectX 12").on_hover_text("Takes effect after restarting the player.");
+                            ui.selectable_value(&mut c.graphics, Graphics::Vulkan, "Vulkan")
+                                .on_hover_text("A little faster, but some NVIDIA drivers freeze while the window is resized. Takes effect after restarting the player.");
+                        });
+                        ui.end_row();
+                        shown += 1;
+                    }
                     if show(Performance, "FPS limit frame rate cap") {
                         ui.label("FPS limit");
                         ui.add(egui::DragValue::new(&mut c.fps_limit).range(0..=1000).speed(1).custom_formatter(|v, _| if v == 0.0 { "Unlimited".into() } else { format!("{v:.0}") }))
@@ -922,8 +933,8 @@ pub(crate) fn draw_piano_roll(
     let mut gpu_key_positions = [gpu::KeyPosition {
         left: 0.0,
         right: 0.0,
-        _pad0: 0.0,
-        _pad1: 0.0,
+        lit_from: 0.0,
+        lit_to: 0.0,
     }; 256];
 
     let columns = key_columns(piano_layout, pitch_min, pitch_max);
@@ -933,8 +944,8 @@ pub(crate) fn draw_piano_roll(
             gpu_key_positions[pitch as usize] = gpu::KeyPosition {
                 left,
                 right,
-                _pad0: 0.0,
-                _pad1: 0.0,
+                lit_from: 0.0,
+                lit_to: 0.0,
             };
         }
     }
@@ -957,6 +968,11 @@ pub(crate) fn draw_piano_roll(
         // And along the keys.
         let key_px = if side.is_some() { (note_area.bottom() * ppp).round() - (note_area.top() * ppp).round() }
             else { (note_area.right() * ppp).round() - (note_area.left() * ppp).round() };
+        let playhead = |painter: &egui::Painter| {
+            let x = note_area.center().x;
+            painter.line_segment([Pos2::new(x, note_area.top()), Pos2::new(x, note_area.bottom())],
+                Stroke::new(2.0_f32, Color32::from_rgb(255, 220, 140)));
+        };
         if in_matrix {
             let t0 = Instant::now();
             matrix.advance(&song.data, song.data.tempo.time_to_tick(now_us));
@@ -966,6 +982,17 @@ pub(crate) fn draw_piano_roll(
             }
             painter.add(egui::Shape::mesh(mesh));
             times.build = t0.elapsed();
+        } else if let Some((state, ring)) = frame.wgpu_render_state()
+            .filter(|_| in_parallax && visible.collapse_overlaps && song.data.midi.note_count >= crate::seek::MIN_NOTES)
+            .and_then(|s| Some((s, gpu::film_ring(&s.device, &gpu_key_positions, time_px as usize, (note_area.height() * ppp).round() as usize)?)))
+        {
+            let t0 = Instant::now();
+            for (k, (film, view)) in parallax.films(song, now_us, speed, parallax_far, time_px as u32, note_mode, visible.row_mode, ring).into_iter().enumerate() {
+                if !gpu::no_notes() { painter.add(gpu::NotesCallback::film(note_area, state.target_format, k, film, gpu_key_positions, view)); }
+            }
+            (times.advance, times.decoded, times.profile, times.instances, times.build) = (Default::default(), 0, Default::default(), 0, t0.elapsed());
+            times.strip_ahead_ms = parallax.ahead_ms(time_px as usize);
+            playhead(&painter);
         } else if in_parallax {
             let t0 = Instant::now();
             let layers = parallax.frame(song, now_us, duration_us, speed, parallax_far, time_px as u32, note_mode,
@@ -981,9 +1008,7 @@ pub(crate) fn draw_piano_roll(
                     }
                 }
             }
-            let x = note_area.center().x;
-            painter.line_segment([Pos2::new(x, note_area.top()), Pos2::new(x, note_area.bottom())],
-                Stroke::new(2.0_f32, Color32::from_rgb(255, 220, 140)));
+            playhead(&painter);
         } else if let Some((state, ring)) = frame.wgpu_render_state().filter(|_| !persp.is_on() && visible.collapse_overlaps)
             .and_then(|s| Some((s, gpu::film_ring(&s.device, &gpu_key_positions, time_px as usize, key_px as usize)?)))
         {
@@ -994,7 +1019,7 @@ pub(crate) fn draw_piano_roll(
             if let Some(film) = strips.frame(song, grid, now_us, time_px as usize, ring) {
                 (active_keys, active_colors) = strips.lit();
                 if !gpu::no_notes() {
-                    painter.add(gpu::NotesCallback::film(note_area, state.target_format, film, gpu_key_positions,
+                    painter.add(gpu::NotesCallback::film(note_area, state.target_format, 0, film, gpu_key_positions,
                         gpu::NoteView { horizontal: side.is_some(), row_mode: visible.row_mode, ..gpu::NoteView::vertical(speed, now_us, match side {
                             Some(KeyboardSide::Right) => 1.0, Some(KeyboardSide::Left) => -1.0, None if notes_upwards => 1.0, None => -1.0,
                         }, note_mode) }));

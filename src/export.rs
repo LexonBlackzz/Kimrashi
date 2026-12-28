@@ -261,7 +261,7 @@ pub fn run(cfg: &Settings, mut on_frame: impl FnMut(&Report) -> bool) -> Result<
     let look = &cfg.look;
     let piano = look.piano_layout;
     let columns = crate::key_columns(piano, lo, hi);
-    let mut keys = [gpu::KeyPosition { left: 0.0, right: 0.0, _pad0: 0.0, _pad1: 0.0 }; 256];
+    let mut keys = [gpu::KeyPosition { left: 0.0, right: 0.0, lit_from: 0.0, lit_to: 0.0 }; 256];
     for p in lo..=hi { keys[p as usize].left = columns[p as usize].0; keys[p as usize].right = columns[p as usize].1; }
 
     let mut layers = crate::parallax::Parallax::default();

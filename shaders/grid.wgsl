@@ -12,7 +12,13 @@ struct GridInfo {
     ring: u32,
     /// Texture rows per pixel: 1, unless a strip for another note speed stands in.
     scale: f32,
-    _pad: vec2<f32>,
+    /// Pixels before the first row.
+    lead: f32,
+    /// The first row, from the row that `lit_from` and `lit_to` count from.
+    lit_row: f32,
+    /// The part of the view across the keys to draw.
+    span: vec2<f32>,
+    _pad2: vec2<f32>,
 };
 @group(0) @binding(2)
 var<uniform> info: GridInfo;
@@ -25,9 +31,11 @@ var columns: texture_2d<u32>;
 
 @vertex
 fn vs_grid(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    // One triangle covering the viewport, at the middle of this layer's depth range.
-    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return vec4<f32>(uv * 2.0 - 1.0, globals.depth_base + globals.depth_scale * 0.5, 1.0);
+    // Two triangles covering the keys that have notes, at the middle of this layer's depth range.
+    let along = f32((0x32u >> i) & 1u) * 2.0 - 1.0;
+    let across = mix(info.span.x, info.span.y, f32((0x2Cu >> i) & 1u)) * 2.0 - 1.0;
+    let at = select(vec2<f32>(across, along), vec2<f32>(along, across), globals.horizontal != 0u);
+    return vec4<f32>(at, globals.depth_base + globals.depth_scale * 0.5, 1.0);
 }
 
 @fragment
@@ -47,7 +55,8 @@ fn fs_grid(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         t = select(time_px - p.y, p.y, rising);
         c = p.x;
     }
-    let ahead = u32(max(floor(t * info.scale), 0.0));
+    if (t < info.lead) { discard; }
+    let ahead = u32(max(floor((t - info.lead) * info.scale), 0.0));
     if (ahead >= info.painted) { discard; }
     let row = i32((info.first + ahead) % info.ring);
     let keys = textureLoad(columns, vec2<i32>(i32(floor(c)), 0), 0);
@@ -83,6 +92,12 @@ fn fs_grid(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         let x = ux * width;
         let border = x < d || x > width - d || from_start < d || to_end < d;
         color = select(base * mix(1.0, 0.6, ux), base * 0.2, border || thin);
+    }
+    // Parallax, as in notes.wgsl: a note on the playhead is lit, and the past fades out toward the edge.
+    if (globals.playhead > 0.0) {
+        let lit_at = info.lit_row + f32(ahead);
+        if (lit_at >= kp.lit_from && lit_at < kp.lit_to) { color = mix(color, vec3<f32>(1.0), 0.4); }
+        color = color * mix(0.15, 1.0, min(t / time_px / globals.playhead, 1.0));
     }
     return vec4<f32>(color * globals.brightness, 1.0);
 }

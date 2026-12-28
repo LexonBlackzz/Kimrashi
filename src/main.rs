@@ -196,10 +196,14 @@ fn main() {
             // taking turns (an HD 4000 laptop: ~20 ms CPU + ~16 ms GPU a dense frame, 30 fps either way).
             desired_maximum_frame_latency: Some(if cfg.vsync { 1 } else { 2 }),
             wgpu_setup: egui_wgpu::WgpuSetupCreateNew {
+                instance_descriptor: eframe::wgpu::InstanceDescriptor {
+                    backends: gpu::backends(cfg.graphics), ..eframe::wgpu::InstanceDescriptor::from_env_or_default()
+                },
                 // egui asks for wgpu's conservative default limits (256 MB buffers);
                 // take the adapter's real buffer limit so dense songs fit.
                 device_descriptor: Arc::new(|adapter| {
                     let mut desc = (egui_wgpu::WgpuSetupCreateNew::default().device_descriptor)(adapter);
+                    desc.memory_hints = gpu::MEMORY;
                     desc.required_limits.max_buffer_size = adapter.limits().max_buffer_size;
                     desc.required_limits.max_storage_buffer_binding_size = adapter.limits().max_storage_buffer_binding_size;
                     // Some OpenGL drivers (an HD 4000's) return nothing from texture samplers, so egui

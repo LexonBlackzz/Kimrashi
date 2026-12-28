@@ -3,7 +3,8 @@
 //! culling shortcuts stay correct, and is drawn as one layer with its own speed.
 
 use std::sync::Arc;
-use crate::{build_note_instances, gpu, parser::Record, render_tracks_in, song::SongData, VisibleNotes, VisualSong};
+use rayon::prelude::*;
+use crate::{build_note_instances, gpu, render_tracks_in, song::SongData, strip::{shown_around, Part, Strips}, VisibleNotes, VisualSong};
 
 /// Speed steps: tracks on the same step move together and are culled together.
 pub const STEPS: usize = 64;
@@ -15,11 +16,7 @@ pub const NO_STEP: u8 = u8::MAX;
 /// track), and how many steps there are (one per source track with notes, up to `STEPS`).
 pub fn track_steps(song: &SongData) -> (Vec<u8>, usize) {
     let midi = &song.midi;
-    // A note track stops at its first note, and a track without notes is short.
-    let has_notes: Vec<bool> = (0..midi.tracks.len()).map(|i| {
-        midi.track(i).records().any(|(_, r)| matches!(r, Record::Note { .. }))
-    }).collect();
-    let mut distinct: Vec<u32> = midi.track_origin.iter().zip(&has_notes).filter(|(_, &n)| n).map(|(&o, _)| o).collect();
+    let mut distinct: Vec<u32> = midi.track_origin.iter().zip(&midi.track_has_notes).filter(|(_, &n)| n).map(|(&o, _)| o).collect();
     distinct.sort_unstable();
     distinct.dedup();
     let n = distinct.len();
@@ -49,11 +46,87 @@ pub struct Parallax {
     /// What the layers were built for: the song, far speed and "Hide covered notes".
     built: Option<(Arc<SongData>, f32, (bool, u32))>,
     layers: Vec<Layer>,
+    /// The layers as strips (see `films`), and their song.
+    strips: Option<(Arc<SongData>, Vec<StripLayer>)>,
+}
+
+struct StripLayer {
+    strips: Strips,
+    /// For each key the rows where its note on the playhead shows, in which strip, painted up to where.
+    lit: (u64, u64, Vec<(u64, u64)>),
+}
+
+impl StripLayer {
+    /// For each key the rows where a note that touches the playhead shows, one that ends right there too.
+    fn lit(&mut self, film: &gpu::Film, playhead: u64) -> Vec<(u64, u64)> {
+        let head = film.rows.last().map_or(0, |r| r.end());
+        let (strip, seen, runs) = &mut self.lit;
+        if *strip != film.strip { (*strip, *runs) = (film.strip, vec![(0, 0); crate::KEYS]); }
+        let mut lit = vec![(0, 0); crate::KEYS];
+        for key in film.keys.0 as usize..=film.keys.1 as usize {
+            let run = &mut runs[key];
+            if run.0 < playhead && playhead < run.1 {
+                // Still the same note: only what was painted since can make it longer.
+                if run.1 == *seen && head > *seen { run.1 = shown_around(&film.rows, key, run.1 - 1).1; }
+                lit[key] = *run;
+                continue;
+            }
+            *run = shown_around(&film.rows, key, playhead);
+            let before = if run.0 < playhead { *run } else { shown_around(&film.rows, key, playhead.saturating_sub(1)) };
+            lit[key] = if before.0 < before.1 { (before.0, run.1.max(before.1)) } else { *run };
+        }
+        *seen = head;
+        lit
+    }
 }
 
 impl Parallax {
     /// Drops every layer (stopping their decode workers).
     pub fn clear(&mut self) { *self = Self::default(); }
+
+    /// Every layer as a strip painted ahead by its own thread (see `strip`), nearest first: a frame only scrolls them,
+    /// however many notes there are. Only for songs with a seek index: a few notes cost a weak GPU less one by one.
+    pub fn films(&mut self, song: &VisualSong, now_us: u64, span_s: f32, far: f32, time_px: u32, flat_mode: u32, row_mode: u32, ring: usize)
+        -> Vec<(gpu::Film, gpu::NoteView)>
+    {
+        if self.strips.as_ref().is_none_or(|(s, _)| !Arc::ptr_eq(s, &song.data)) {
+            let (steps, count) = track_steps(&song.data);
+            *self = Self { strips: Some((song.data.clone(), (0..count).into_par_iter().map(|k| {
+                let members: Vec<bool> = steps.iter().map(|&s| s as usize == k).collect();
+                let part = Part { tracks: Some(render_tracks_in(&song.data, &members).into()), groups: (STEPS / count).clamp(1, 16) };
+                StripLayer { strips: Strips::of(part), lit: (0, 0, Vec::new()) }
+            }).collect())), ..Self::default() };
+        }
+        let layers = &mut self.strips.as_mut().unwrap().1;
+        let (count, far, view) = (layers.len(), far.clamp(0.1, 1.0), time_px as usize);
+        // Room past the view for what is painted ahead; every layer keeps its rows here and on the GPU.
+        let ring = ring.min(view + 2048);
+        let mut out = Vec::new();
+        for (k, layer) in layers.iter_mut().enumerate() {
+            let half_us = (span_s.max(0.01) / step_speed(k, count, far) * 1e6) as u64;
+            let (origin, height_time) = (now_us.saturating_sub(half_us), 2.0 * half_us as f32 / 1e6);
+            let grid = crate::RowGrid::new(height_time, time_px, row_mode);
+            let Some(mut film) = layer.strips.frame(song, grid, origin, view, ring) else { continue };
+            film.lead = (((half_us - (now_us - origin)) as f64 * time_px as f64) / (2 * half_us) as f64).ceil() as u32;
+            let end = film.row + (view as f32 * film.scale).ceil() as u64;
+            let Some(keys) = film.rows.iter().filter(|r| r.end() > film.row && r.first < end).filter_map(|r| r.used)
+                .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) else { continue };
+            film.keys = keys;
+            film.lit = layer.lit(&film, film.row + ((time_px / 2).saturating_sub(film.lead) as f32 * film.scale) as u64);
+            let depth = 1.0 / count as f32;
+            out.push((film, gpu::NoteView {
+                height_time, now_us: origin, time_shift: 0.0, direction_sign: -1.0, flat_mode, horizontal: true, playhead: 0.5,
+                brightness: 1.0 - 0.3 * k as f32 / (count - 1).max(1) as f32, depth: [k as f32 * depth, depth],
+                perspective_far: 0.0, perspective_near: 0.0, block_height: 0.0, row_mode,
+            }));
+        }
+        out
+    }
+
+    /// How far past the view the layer least ahead is painted (see `Strips::ahead_ms`).
+    pub fn ahead_ms(&self, view: usize) -> f32 {
+        self.strips.iter().flat_map(|(_, layers)| layers).map(|l| l.strips.ahead_ms(view)).reduce(f32::min).unwrap_or(0.0)
+    }
 
     /// Advances and builds every layer for this frame, nearest first, and returns what to draw.
     /// `span_s`: the note speed (seconds from the edge to the playhead for the nearest layer);
@@ -77,6 +150,7 @@ impl Parallax {
                 Layer { visible, instances: Arc::new(gpu::InstanceRing::default()), speed: step_speed(k, count, far) }
             }).collect();
             self.built = Some((song.data.clone(), far, (collapse, row_mode)));
+            self.strips = None;
         }
         let count = self.layers.len();
         let mut used = 0;
@@ -175,6 +249,48 @@ mod tests {
         visible.advance(&song.data, 0, 2_000_000, 1000);
         let tracks: Vec<_> = visible.window.iter().map(|n| n.track).collect();
         assert!(!tracks.is_empty() && tracks.iter().all(|&t| t == 1), "{tracks:?}");
+    }
+
+    /// The layers as strips give the pixels their notes give, from the start of the song on, with the note on the
+    /// playhead lit and the past fading.
+    #[test]
+    fn strips_draw_what_the_notes_draw() {
+        let Ok(mut gpu) = gpu::Offscreen::new(200, 96) else { eprintln!("no GPU, skipped"); return };
+        let mut keys = [gpu::KeyPosition { left: 0.0, right: 0.0, lit_from: 0.0, lit_to: 0.0 }; 256];
+        for (k, c) in crate::key_columns(true, 58, 63).iter().enumerate() { (keys[k].left, keys[k].right) = *c; }
+        let (mut a, mut b, mut lit, mut bright) = (Vec::new(), Vec::new(), 0, 0);
+        // (every layer's rows are whole at multiples of 10 ms: drawing the notes puts them between pixels otherwise)
+        for (tracks, notes, far, seed) in [(2, 60, 0.5, 4), (6, 25, 1.0, 8), (1, 200, 0.3, 5), (2, 300, 0.5, 6)] {
+            let song = crate::tests::overlapping_song(tracks, notes, seed);
+            let (mut old, mut new) = (Parallax::default(), Parallax::default());
+            for now in (0..4_500_000u64).step_by(90_000) {
+                let mut films = Vec::new();
+                for tries in 0.. {
+                    films = new.films(&song, now, 0.5, far, 200, 2, 1, 8192);
+                    let layers = &new.strips.as_ref().unwrap().1;
+                    if layers.iter().all(|l| l.strips.ahead_ms(200) > 0.0) && films.iter().all(|(f, v)| f.scale == 1.0
+                        && f.row == crate::RowGrid::new(v.height_time, 200, 1).row_at(v.now_us)) { break; }
+                    assert!(tries < 5000, "never painted");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let draws = old.frame(&song, now, 9_000_000, 0.5, far, 200, 2, true, 1, 0, true);
+                for flat_mode in [0, 1, 2] {
+                    let mode = |v: &gpu::NoteView| gpu::NoteView { flat_mode, ..*v };
+                    let films: Vec<_> = films.iter().map(|(f, v)| (f.clone(), mode(v))).collect();
+                    let draws: Vec<_> = draws.iter().map(|d| gpu::LayerDraw { instances: d.instances.clone(), view: mode(&d.view) }).collect();
+                    gpu.render_films(&films, &keys, [0, 0, 200, 96], &mut a);
+                    gpu.render(&draws, &keys, [0, 0, 200, 96], [0, 0, 0], &mut b);
+                    for i in (0..200 * 96).filter(|i| i % 200 < 197) { // (the last rows may lack a border, see `strip`)
+                        let (got, want) = (&a[i * 4..i * 4 + 3], &b[i * 4..i * 4 + 3]);
+                        assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(*w) <= 2),
+                            "{tracks} tracks at {now} mode {flat_mode}: {},{} is {got:?}, not {want:?}", i % 200, i / 200);
+                        lit += (want != [0, 0, 0]) as usize;
+                        bright += (want.iter().min() >= Some(&100)) as usize;
+                    }
+                }
+            }
+        }
+        assert!(lit > 100_000 && bright > 1000, "{lit} pixels, {bright} lit");
     }
 
     #[test]

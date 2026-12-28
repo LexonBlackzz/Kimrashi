@@ -6,8 +6,9 @@
 struct KeyPosition {
     left: f32,
     right: f32,
-    _pad0: f32,
-    _pad1: f32,
+    /// See `KeyPosition` in gpu.rs; only the grid shader reads these.
+    lit_from: f32,
+    lit_to: f32,
 };
 
 struct Globals {
@@ -258,7 +259,7 @@ fn vs_notes(input: VertexInput) -> VertexOutput {
     out.width_px = width_px;
     out.note_size = size;
     out.win_size = win;
-    out.time_norm = start_norm + (end_norm - start_norm) * uv.y;
+    out.time_norm = mix(min(start_norm, 1.0), min(end_norm, 1.0), uv.y); // (the quad ends at the edge too)
     out.lit = select(0u, 1u, globals.playhead >= 0.0 && start_norm <= globals.playhead && end_norm >= globals.playhead);
     out.border_width = 1.0;
     out.edges = edges;

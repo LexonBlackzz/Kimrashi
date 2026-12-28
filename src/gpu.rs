@@ -265,8 +265,9 @@ impl PartialEq for InstanceRing {
 pub struct KeyPosition {
     pub left: f32,
     pub right: f32,
-    pub _pad0: f32,
-    pub _pad1: f32,
+    /// The rows (see `Film::lit_base`) from which to which its note on the playhead shows (strips in Parallax).
+    pub lit_from: f32,
+    pub lit_to: f32,
 }
 
 #[repr(C, align(16))]
@@ -381,6 +382,16 @@ pub struct Film {
     pub end: u64,
     /// Strip rows per pixel: 1, unless a strip for another note speed or window stands in.
     pub scale: f32,
+    /// Pixels before the first row (Parallax at the start of a song).
+    pub lead: u32,
+    /// For each key, the rows from which to which its note on the playhead shows (Parallax); empty: no playhead.
+    pub lit: Vec<(u64, u64)>,
+    /// The lowest and highest key to draw.
+    pub keys: (u8, u8),
+}
+
+impl Film {
+    fn lit_base(&self) -> u64 { self.row & !0xF_FFFF }
 }
 
 pub struct NotesCallback {
@@ -396,8 +407,8 @@ pub struct NotesCallback {
 }
 
 impl NotesCallback {
-    pub fn film(viewport: egui::Rect, target_format: wgpu::TextureFormat, film: Film, key_positions: [KeyPosition; 256], view: NoteView) -> egui::PaintCallback {
-        Callback::new_paint_callback(viewport, Self { viewport, target_format, layer: 0, instances: Arc::default(), film: Some(film), key_positions, view })
+    pub fn film(viewport: egui::Rect, target_format: wgpu::TextureFormat, layer: usize, film: Film, key_positions: [KeyPosition; 256], view: NoteView) -> egui::PaintCallback {
+        Callback::new_paint_callback(viewport, Self { viewport, target_format, layer, instances: Arc::default(), film: Some(film), key_positions, view })
     }
 
     pub fn new(
@@ -412,8 +423,24 @@ impl NotesCallback {
     }
 }
 
-/// One compiled pipeline's buffer sets, one per layer (see `NotesCallback::layer`).
-struct NotePipelines(Vec<NotePipeline>);
+/// One compiled pipeline's buffer sets, one per layer (see `NotesCallback::layer`), and what they are written through.
+struct NotePipelines { layers: Vec<NotePipeline>, belt: wgpu::util::StagingBelt, finished: bool }
+
+/// A frame's small writes go out as copies from one buffer: DirectX makes a new one for every `Queue::write_buffer`,
+/// 4 us each, and Parallax draws 64 layers.
+struct Writer<'a> { belt: &'a mut wgpu::util::StagingBelt, encoder: &'a mut wgpu::CommandEncoder, device: &'a wgpu::Device }
+
+impl Writer<'_> {
+    /// Writes `bytes` to `buffer` unless it holds them already (`held`).
+    fn write(&mut self, buffer: &wgpu::Buffer, held: &mut Vec<u8>, bytes: &[u8]) {
+        if held == bytes { return; }
+        self.belt.write_buffer(self.encoder, buffer, 0, wgpu::BufferSize::new(bytes.len() as u64).unwrap(), self.device).copy_from_slice(bytes);
+        held.clear();
+        held.extend_from_slice(bytes);
+    }
+}
+
+fn belt() -> wgpu::util::StagingBelt { wgpu::util::StagingBelt::new(1 << 18) }
 
 impl CallbackTrait for NotesCallback {
     fn prepare(
@@ -421,7 +448,7 @@ impl CallbackTrait for NotesCallback {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         screen: &ScreenDescriptor,
-        _encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut wgpu::CommandEncoder,
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let started = Instant::now();
@@ -436,9 +463,11 @@ impl CallbackTrait for NotesCallback {
 
         let globals = self.view.globals(win_width, win_height);
 
-        let layers = &mut resources
+        let NotePipelines { layers, belt, finished } = resources
             .entry::<NotePipelines>()
-            .or_insert_with(|| NotePipelines(vec![NotePipeline::new(device, self.target_format)])).0;
+            .or_insert_with(|| NotePipelines { layers: vec![NotePipeline::new(device, self.target_format)], belt: belt(), finished: false });
+        if std::mem::take(finished) { belt.recall(); } // (the last frame, which was submitted)
+        let to = &mut Writer { belt, encoder, device };
         if layers[0].target_format != self.target_format {
             layers.clear();
             layers.push(NotePipeline::new(device, self.target_format));
@@ -446,11 +475,19 @@ impl CallbackTrait for NotesCallback {
         while layers.len() <= self.layer { let next = layers[0].sibling(device); layers.push(next); }
         let origin = [viewport_px.left_px as f32, viewport_px.top_px as f32];
         match &self.film {
-            Some(film) => layers[self.layer].upload_film(device, queue, film, &self.key_positions, &globals, origin),
-            None => layers[self.layer].upload(device, queue, &self.instances, &self.key_positions, globals, origin),
+            Some(film) => layers[self.layer].upload_film(device, queue, to, film, &self.key_positions, &globals, origin),
+            None => layers[self.layer].upload(device, queue, to, &self.instances, &self.key_positions, globals, origin),
         }
 
         PREPARE_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        Vec::new()
+    }
+
+    fn finish_prepare(&self, _device: &wgpu::Device, _queue: &wgpu::Queue, _encoder: &mut wgpu::CommandEncoder,
+        resources: &mut CallbackResources) -> Vec<wgpu::CommandBuffer>
+    {
+        // (after every layer's `prepare`; more than once does nothing)
+        if let Some(NotePipelines { belt, finished, .. }) = resources.get_mut() { if !std::mem::replace(finished, true) { belt.finish(); } }
         Vec::new()
     }
 
@@ -461,7 +498,7 @@ impl CallbackTrait for NotesCallback {
         resources: &CallbackResources,
     ) {
         let started = Instant::now();
-        let Some(pipeline) = resources.get::<NotePipelines>().and_then(|p| p.0.get(self.layer)) else {
+        let Some(pipeline) = resources.get::<NotePipelines>().and_then(|p| p.layers.get(self.layer)) else {
             return;
         };
         if !no_draw() {
@@ -495,7 +532,11 @@ struct NotePipeline {
     /// Flat views draw from a colour grid instead (see `GridState`), made on first use. `grid_off`:
     /// never (the reference pipeline, or the grid failed to build here).
     grid: Option<Box<GridState>>,
+    /// The grid's compiled pipeline, one for all layers: compiling it for each of 64 took 0.8 s.
+    grid_pipeline: Arc<OnceLock<wgpu::RenderPipeline>>,
     grid_off: bool,
+    /// What the key and globals buffers hold.
+    held: [Vec<u8>; 2],
     use_grid: bool,
 }
 
@@ -659,7 +700,7 @@ impl NotePipeline {
 
     /// Another buffer set drawing with the same compiled pipeline (no shader compile).
     fn sibling(&self, device: &wgpu::Device) -> Self {
-        Self { grid_off: self.grid_off, ..Self::from_pipeline(device, self.pipeline.clone(), self.relative, self.target_format) }
+        Self { grid_off: self.grid_off, grid_pipeline: self.grid_pipeline.clone(), ..Self::from_pipeline(device, self.pipeline.clone(), self.relative, self.target_format) }
     }
 
     fn from_pipeline(device: &wgpu::Device, pipeline: wgpu::RenderPipeline, relative: bool, target_format: wgpu::TextureFormat) -> Self {
@@ -720,7 +761,7 @@ impl NotePipeline {
             key_buffer,
             globals_buffer,
             target_format,
-            grid: None, grid_off: false, use_grid: false,
+            grid: None, grid_pipeline: Arc::default(), grid_off: false, held: Default::default(), use_grid: false,
         }
     }
 
@@ -728,13 +769,14 @@ impl NotePipeline {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        to: &mut Writer,
         data: &Arc<InstanceRing>,
         keys: &[KeyPosition; 256],
         mut globals: GlobalsUniform,
         // The viewport's top-left in framebuffer pixels (the grid pass reads pixel positions).
         origin: [f32; 2],
     ) {
-        self.use_grid = !self.grid_off && self.upload_grid(device, queue, data, keys, &globals, origin);
+        self.use_grid = !self.grid_off && self.upload_grid(device, queue, to, data, keys, &globals, origin);
         if self.use_grid { return; }
         let limit = if self.relative { device.limits().max_buffer_size }
             else { device.limits().max_buffer_size.min(device.limits().max_storage_buffer_binding_size as u64) };
@@ -756,9 +798,6 @@ impl NotePipeline {
                 queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&notes));
                 self.instance_count = notes.len() as u32;
             } else {
-                // Coalesce changed slots into few writes: reused slots are scattered, so runs
-                // separated by up to 64 unchanged slots go out together (the gap is rewritten
-                // with the data already there).
                 let t_slots = Instant::now();
                 // Only slots pushed since the last upload can differ, so visit just those; a new
                 // ring, a regrown buffer or a gap in the history compares every slot instead.
@@ -771,20 +810,30 @@ impl NotePipeline {
                 };
                 changed.sort_unstable();
                 changed.dedup();
+                // Reused slots are scattered. All that changed goes out as one buffer, and the GPU copies each run to
+                // its place: a `write_buffer` per run cost DirectX 4 us each, ~85 a frame.
+                let (mut packed, mut runs) = (Vec::new(), Vec::new());
                 let mut k = 0;
                 while k < changed.len() {
                     let first = changed[k] as usize;
                     let mut end = first + 1;
                     k += 1;
-                    // Coalesce into few writes: reused slots are scattered, so runs separated by
-                    // up to 64 unchanged slots go out together (the gap is rewritten with the
-                    // data already there).
+                    // Runs separated by up to 64 unchanged slots are one (the gap is rewritten with what is there).
                     while k < changed.len() && (changed[k] as usize) < end + 64 { end = changed[k] as usize + 1; k += 1; }
                     for s in first..end { self.versions[s] = data.meta[s].version; }
-                    queue.write_buffer(&self.instance_buffer, (first * mem::size_of::<NoteInstance>()) as u64,
-                        bytemuck::cast_slice(&data.slots[first..end]));
+                    runs.push((packed.len(), first, end - first));
+                    packed.extend_from_slice(&data.slots[first..end]);
+                }
+                if !runs.is_empty() {
+                    let bytes = |notes: usize| (notes * mem::size_of::<NoteInstance>()) as u64;
+                    let from = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("notes.changed"), size: bytes(packed.len()), usage: wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true,
+                    });
+                    from.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(&packed));
+                    from.unmap();
+                    for (at, first, len) in runs { to.encoder.copy_buffer_to_buffer(&from, bytes(at), &self.instance_buffer, bytes(first), bytes(len)); }
                     UPLOAD[2].fetch_add(1, Ordering::Relaxed);
-                    UPLOAD[3].fetch_add(((end - first) * mem::size_of::<NoteInstance>()) as u64, Ordering::Relaxed);
+                    UPLOAD[3].fetch_add(bytes(packed.len()), Ordering::Relaxed);
                 }
                 (self.ring_id, self.cursor) = (data.id(), data.pushes());
                 UPLOAD[0].fetch_add(t_slots.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -806,8 +855,8 @@ impl NotePipeline {
         }
         globals.instance_count = self.instance_count;
         self.vertices = if globals.block_height > 0.0 { 30 } else { 6 };
-        queue.write_buffer(&self.key_buffer, 0, bytemuck::cast_slice(&keys[..]));
-        queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
+        to.write(&self.key_buffer, &mut self.held[0], bytemuck::cast_slice(&keys[..]));
+        to.write(&self.globals_buffer, &mut self.held[1], bytemuck::bytes_of(&globals));
     }
 
     fn grow_instances(&mut self, device: &wgpu::Device, needed: usize, max: usize) {
@@ -836,15 +885,15 @@ impl NotePipeline {
     }
 
     /// The colour grid where it can draw this view (see `GridState`); false: draw instances.
-    fn upload_grid(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &Arc<InstanceRing>, keys: &[KeyPosition; 256],
+    fn upload_grid(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, to: &mut Writer, data: &Arc<InstanceRing>, keys: &[KeyPosition; 256],
         globals: &GlobalsUniform, origin: [f32; 2]) -> bool
     {
         let flat = (globals.perspective_far <= 0.0 || globals.horizontal != 0) && globals.block_height <= 0.0 && globals.playhead < 0.0;
         if !flat || no_grid() || !self.make_grid(device) { return false; }
         let grid = self.grid.as_mut().unwrap();
-        if !grid.upload(device, queue, data, keys, globals, origin, &self.key_buffer, &self.globals_buffer) { return false; }
-        queue.write_buffer(&self.key_buffer, 0, bytemuck::cast_slice(&keys[..]));
-        queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(globals));
+        if !grid.upload(device, queue, to, data, keys, globals, origin, &self.key_buffer, &self.globals_buffer) { return false; }
+        to.write(&self.key_buffer, &mut self.held[0], bytemuck::cast_slice(&keys[..]));
+        to.write(&self.globals_buffer, &mut self.held[1], bytemuck::bytes_of(globals));
         true
     }
 
@@ -852,7 +901,7 @@ impl NotePipeline {
     fn make_grid(&mut self, device: &wgpu::Device) -> bool {
         if self.grid.is_none() && !self.grid_off {
             device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let grid = GridState::new(device, self.target_format);
+            let grid = GridState::new(device, self.grid_pipeline.get_or_init(|| GridState::pipeline(device, self.target_format)).clone());
             match pollster_block_on(device.pop_error_scope()) {
                 None => self.grid = Some(Box::new(grid)),
                 Some(e) => {
@@ -865,12 +914,17 @@ impl NotePipeline {
         self.grid.is_some()
     }
 
-    fn upload_film(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, film: &Film, keys: &[KeyPosition; 256], globals: &GlobalsUniform, origin: [f32; 2]) {
+    fn upload_film(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, to: &mut Writer, film: &Film, keys: &[KeyPosition; 256], globals: &GlobalsUniform, origin: [f32; 2]) {
         self.use_grid = true;
         if !self.make_grid(device) { return; }
-        self.grid.as_mut().unwrap().upload_film(device, queue, film, keys, globals, origin, &self.key_buffer, &self.globals_buffer);
-        queue.write_buffer(&self.key_buffer, 0, bytemuck::cast_slice(&keys[..]));
-        queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(globals));
+        // (the grid shader doesn't read the time, which changes every frame)
+        let globals = GlobalsUniform { now_us: [0; 2], time_shift: 0.0, row_phase: 0.0, ..*globals };
+        self.grid.as_mut().unwrap().upload_film(device, queue, to, film, keys, &globals, origin, &self.key_buffer, &self.globals_buffer);
+        let mut keys = *keys;
+        // (from a row that seldom changes, so neither do these)
+        for (k, &(from, to)) in keys.iter_mut().zip(&film.lit) { [k.lit_from, k.lit_to] = [from, to].map(|r| (r as i64 - film.lit_base() as i64) as f32); }
+        to.write(&self.key_buffer, &mut self.held[0], bytemuck::cast_slice(&keys[..]));
+        to.write(&self.globals_buffer, &mut self.held[1], bytemuck::bytes_of(&globals));
     }
 
     fn draw(&self, render_pass: &mut wgpu::RenderPass<'static>) {
@@ -888,6 +942,31 @@ impl NotePipeline {
         render_pass.set_vertex_buffer(0, slice_static);
         render_pass.draw(0..self.vertices, 0..self.instance_count);
     }
+}
+
+const ALL: wgpu::Backends = wgpu::Backends::PRIMARY.union(wgpu::Backends::GL);
+
+/// Small resources share blocks of 16 MB: wgpu's own 256 MB ones cost DirectX 270 MB of memory, and no speed is lost.
+pub const MEMORY: wgpu::MemoryHints = wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: 16 << 20..64 << 20 };
+
+/// The graphics systems to choose a GPU from: only the one wanted if it has a real GPU (`WARP`, Windows' CPU
+/// renderer, is always there with DirectX), as every other one started costs time and memory; else all of them.
+fn pick(wanted: wgpu::Backends, has_gpu: impl Fn(wgpu::Backends) -> bool) -> wgpu::Backends { if has_gpu(wanted) { wanted } else { ALL } }
+
+/// `pick`ed once, for the window and what draws beside it (video export). `WGPU_BACKEND` overrides it.
+pub fn backends(graphics: crate::settings::Graphics) -> wgpu::Backends {
+    static PICKED: OnceLock<wgpu::Backends> = OnceLock::new();
+    *PICKED.get_or_init(|| {
+        if let Some(b) = wgpu::Backends::from_env() { return b; }
+        // (KIM_ADAPTER may name one of any system)
+        if !cfg!(windows) || std::env::var_os("KIM_ADAPTER").is_some() { return ALL; }
+        let wanted = match graphics {
+            crate::settings::Graphics::DirectX12 => wgpu::Backends::DX12,
+            crate::settings::Graphics::Vulkan => wgpu::Backends::VULKAN,
+        };
+        pick(wanted, |backends| wgpu::Instance::new(&wgpu::InstanceDescriptor { backends, ..Default::default() })
+            .enumerate_adapters(backends).iter().any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu))
+    })
 }
 
 /// `KIM_NO_GRID`: draw flat views as instances too (see `GridState`).
@@ -917,7 +996,13 @@ struct GridInfo {
     ring: u32,
     /// Texture rows per pixel.
     scale: f32,
-    _pad: [f32; 2],
+    /// Pixels before the first row.
+    lead: f32,
+    /// The first row, from the row that `KeyPosition::lit_from` counts from.
+    lit_row: f32,
+    /// The part of the view across the keys to draw.
+    span: [f32; 2],
+    _pad2: [f32; 2],
 }
 
 /// Flat views without a playhead, drawn from a colour grid: the CPU finds the note in front on each
@@ -928,6 +1013,7 @@ struct GridInfo {
 struct GridState {
     pipeline: wgpu::RenderPipeline,
     info: wgpu::Buffer,
+    info_held: Vec<u8>,
     /// Rows, columns along the keys, the grid and column textures, and their bind group.
     textures: Option<(u32, u32, wgpu::Texture, wgpu::Texture, wgpu::BindGroup)>,
     texels: Vec<[u8; 4]>,
@@ -943,7 +1029,7 @@ struct GridState {
 }
 
 impl GridState {
-    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+    fn pipeline(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
         let notes = include_str!("../shaders/notes.wgsl").replace("\r\n", "\n");
         // Key positions and globals, exactly as the note shader declares them.
         let head = &notes[..notes.find("struct NoteInstance").expect("notes.wgsl changed")];
@@ -961,7 +1047,7 @@ impl GridState {
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("grid.pipeline_layout"), bind_group_layouts: &[&layout], push_constant_ranges: &[],
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("grid.pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_grid"), buffers: &[], compilation_options: Default::default() },
@@ -975,17 +1061,20 @@ impl GridState {
             multisample: Default::default(),
             multiview: None,
             cache: None,
-        });
+        })
+    }
+
+    fn new(device: &wgpu::Device, pipeline: wgpu::RenderPipeline) -> Self {
         let info = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("grid.info"), size: mem::size_of::<GridInfo>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
-        Self { pipeline, info, textures: None, texels: Vec::new(), keys: Vec::new(), columns: Vec::new(), columns_of: None, painted: false, painted_from: None, film: None }
+        Self { pipeline, info, info_held: Vec::new(), textures: None, texels: Vec::new(), keys: Vec::new(), columns: Vec::new(), columns_of: None, painted: false, painted_from: None, film: None }
     }
 
     /// False if the grid can't draw this view: a column under two naturals or two sharps, or a
     /// window larger than a texture.
     #[allow(clippy::too_many_arguments)]
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &Arc<InstanceRing>, keys: &[KeyPosition; 256],
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, to: &mut Writer, data: &Arc<InstanceRing>, keys: &[KeyPosition; 256],
         globals: &GlobalsUniform, origin: [f32; 2], key_buffer: &wgpu::Buffer, globals_buffer: &wgpu::Buffer) -> bool
     {
         let horizontal = globals.horizontal != 0;
@@ -993,9 +1082,9 @@ impl GridState {
         let (rows, cols) = (rows as u32, cols as u32);
         let max = device.limits().max_texture_dimension_2d;
         if rows == 0 || cols == 0 || rows > max || cols > max { return false; }
-        if !self.fit(device, queue, rows, cols, keys, key_buffer, globals_buffer) { return false; }
-        let info = GridInfo { origin, first: 0, painted: rows, ring: rows, scale: 1.0, _pad: [0.0; 2] };
-        queue.write_buffer(&self.info, 0, bytemuck::bytes_of(&info));
+        if !self.fit(device, queue, rows, cols, crate::KEYS as u32, keys, key_buffer, globals_buffer) { return false; }
+        let info = GridInfo { origin, first: 0, painted: rows, ring: rows, scale: 1.0, lead: 0.0, lit_row: 0.0, span: [0.0, 1.0], _pad2: [0.0; 2] };
+        to.write(&self.info, &mut self.info_held, bytemuck::bytes_of(&info));
         self.film = None;
         // The same notes in the same view (paused): the grid already holds them.
         let view = bytemuck::bytes_of(globals).to_vec();
@@ -1014,12 +1103,13 @@ impl GridState {
 
     /// Adds the strip's new rows to the ring and points the view at `film.row`.
     #[allow(clippy::too_many_arguments)]
-    fn upload_film(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, film: &Film, keys: &[KeyPosition; 256],
+    fn upload_film(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, to: &mut Writer, film: &Film, keys: &[KeyPosition; 256],
         globals: &GlobalsUniform, origin: [f32; 2], key_buffer: &wgpu::Buffer, globals_buffer: &wgpu::Buffer)
     {
         let (rows, cols) = if globals.horizontal != 0 { (globals.win_width, globals.win_height) } else { (globals.win_height, globals.win_width) };
         self.painted = false;
-        if !self.fit(device, queue, film.ring as u32, cols as u32, keys, key_buffer, globals_buffer) { return; }
+        let Some(height) = film.rows.first().map(|r| (r.texels.len() / r.count) as u32) else { return };
+        if !self.fit(device, queue, film.ring as u32, cols as u32, height, keys, key_buffer, globals_buffer) { return; }
         self.painted_from = None;
         let ring = film.ring as u64;
         let mut end = self.film.filter(|f| f.0 == film.strip).map_or(0, |f| f.1);
@@ -1033,34 +1123,36 @@ impl GridState {
             while done < piece.count {
                 let at = ((piece.first + done as u64) % ring) as usize;
                 let n = (piece.count - done).min(film.ring - at);
-                write_texels(queue, &self.textures.as_ref().unwrap().2, at as u32, &piece.texels, done, piece.count as u32, n as u32, crate::KEYS as u32);
+                write_texels(queue, &self.textures.as_ref().unwrap().2, at as u32, &piece.texels, done, piece.count as u32, n as u32, height);
                 UPLOAD[2].fetch_add(1, Ordering::Relaxed);
-                UPLOAD[3].fetch_add((n * crate::KEYS * 4) as u64, Ordering::Relaxed);
+                UPLOAD[3].fetch_add((n * height as usize * 4) as u64, Ordering::Relaxed);
                 done += n;
             }
             end = piece.end();
         }
         self.film = Some((film.strip, end));
-        self.painted = end > film.row;
+        let across = keys[film.keys.0 as usize..=film.keys.1 as usize].iter().filter(|k| k.right > k.left)
+            .fold([1.0f32, 0.0f32], |s, k| [s[0].min(k.left - 1e-3), s[1].max(k.right + 1e-3)]);
+        self.painted = end > film.row && across[0] < across[1];
         let info = GridInfo { origin, first: (film.row % ring) as u32, painted: end.saturating_sub(film.row).min(ring) as u32, ring: ring as u32,
-            scale: film.scale, _pad: [0.0; 2] };
-        queue.write_buffer(&self.info, 0, bytemuck::bytes_of(&info));
+            scale: film.scale, lead: film.lead as f32, lit_row: (film.row - film.lit_base()) as f32, span: [across[0].max(0.0), across[1].min(1.0)], _pad2: [0.0; 2] };
+        to.write(&self.info, &mut self.info_held, bytemuck::bytes_of(&info));
     }
 
     /// Textures for `rows` rows along time and `cols` pixels along the keys, and the column texture for
     /// these key positions. False if a column is under two naturals or two sharps.
     #[allow(clippy::too_many_arguments)]
-    fn fit(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rows: u32, cols: u32, keys: &[KeyPosition; 256],
+    fn fit(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rows: u32, cols: u32, height: u32, keys: &[KeyPosition; 256],
         key_buffer: &wgpu::Buffer, globals_buffer: &wgpu::Buffer) -> bool
     {
         let bits: Vec<u32> = keys[..crate::KEYS].iter().flat_map(|k| [k.left.to_bits(), k.right.to_bits()]).collect();
-        if self.textures.as_ref().is_none_or(|t| t.0 != rows || t.1 != cols) {
+        if self.textures.as_ref().is_none_or(|t| t.0 != rows || t.1 != cols || t.2.height() != height) {
             let texture = |label, width, height| device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label), size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
                 mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Uint,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
             });
-            let (grid, column) = (texture("grid.cells", rows, crate::KEYS as u32), texture("grid.columns", cols, 1));
+            let (grid, column) = (texture("grid.cells", rows, height), texture("grid.columns", cols, 1));
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("grid.bind_group"), layout: &self.pipeline.get_bind_group_layout(0),
                 entries: &[
@@ -1088,7 +1180,7 @@ impl GridState {
         if !self.painted { return; }
         render_pass.set_pipeline(&self.pipeline);
         render_pass.set_bind_group(0, bind_group, &[]);
-        render_pass.draw(0..3, 0..1);
+        render_pass.draw(0..6, 0..1);
     }
 }
 
@@ -1235,6 +1327,7 @@ pub struct RenderBenchmark {
     pub row_mode: u32,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    belt: wgpu::util::StagingBelt,
     pipeline: NotePipeline,
     reference: NotePipeline,
     color_texture: wgpu::Texture,
@@ -1287,16 +1380,16 @@ impl RenderBenchmark {
         });
         let resolved = buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, "bench.resolved");
         let readback = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, "bench.readback");
-        Self { row_mode: 1, device, queue, pipeline, reference, color_texture, color, depth, queries, resolved, readback, width, height }
+        Self { row_mode: 1, belt: belt(), device, queue, pipeline, reference, color_texture, color, depth, queries, resolved, readback, width, height }
     }
 
     /// CPU upload time and GPU vertex/fragment time (timestamp queries, excluding readback).
     pub fn frame(&mut self, instances: &Arc<InstanceRing>, keys: &[KeyPosition; 256], height_time: f32, now_us: u64) -> (Duration, Duration) {
         let t0 = Instant::now();
-        self.pipeline.upload(&self.device, &self.queue, instances, keys,
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.pipeline.upload(&self.device, &self.queue, &mut Writer { belt: &mut self.belt, encoder: &mut encoder, device: &self.device }, instances, keys,
             NoteView { row_mode: self.row_mode, ..NoteView::vertical(height_time, now_us, 1.0, 0) }.globals(self.width as f32, self.height as f32), [0.0; 2]);
         let upload = t0.elapsed();
-        let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bench.notes"),
@@ -1318,7 +1411,9 @@ impl RenderBenchmark {
         }
         encoder.resolve_query_set(&self.queries, 0..2, &self.resolved, 0);
         encoder.copy_buffer_to_buffer(&self.resolved, 0, &self.readback, 0, 16);
+        self.belt.finish();
         self.queue.submit([encoder.finish()]);
+        self.belt.recall();
         let (tx, rx) = std::sync::mpsc::channel();
         self.readback.slice(..).map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
         self.device.poll(wgpu::PollType::Wait).unwrap();
@@ -1364,6 +1459,7 @@ impl RenderBenchmark {
 pub struct Offscreen {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    belt: wgpu::util::StagingBelt,
     /// One buffer set per layer, sharing the first's compiled pipeline.
     layers: Vec<NotePipeline>,
     color_texture: wgpu::Texture,
@@ -1394,11 +1490,11 @@ impl Offscreen {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
         #[cfg(test)]
         let serial = GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: backends(Default::default()), ..wgpu::InstanceDescriptor::from_env_or_default() });
         let adapter = pollster_block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
             .map_err(|e| format!("no GPU adapter: {e}"))?;
         let (device, queue) = pollster_block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(), ..Default::default()
+            required_limits: adapter.limits(), memory_hints: MEMORY, ..Default::default()
         })).map_err(|e| format!("GPU device: {e}"))?;
         let texture = |format, label, usage| device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label), size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -1414,7 +1510,7 @@ impl Offscreen {
             label: Some("export.readback"), size: stride as u64 * height as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
         });
-        Ok(Self { device, queue, layers: vec![pipeline], color_texture, color, depth, readback, stride, width, height,
+        Ok(Self { belt: belt(), device, queue, layers: vec![pipeline], color_texture, color, depth, readback, stride, width, height,
             #[cfg(test)] _serial: serial })
     }
 
@@ -1425,18 +1521,34 @@ impl Offscreen {
     {
         while self.layers.len() < layers.len() { let next = self.layers[0].sibling(&self.device); self.layers.push(next); }
         let [vx, vy, vw, vh] = viewport.map(|v| v as f32);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
         for (pipeline, layer) in self.layers.iter_mut().zip(layers) {
-            pipeline.upload(&self.device, &self.queue, &layer.instances, keys, layer.view.globals(vw, vh), [vx, vy]);
+            pipeline.upload(&self.device, &self.queue, &mut Writer { belt: &mut self.belt, encoder: &mut encoder, device: &self.device }, &layer.instances, keys, layer.view.globals(vw, vh), [vx, vy]);
         }
+        self.belt.finish();
+        self.queue.submit([encoder.finish()]);
+        self.belt.recall();
         self.finish(layers.len(), viewport, background, out);
     }
 
     /// `render` for a strip (see `Film`).
     #[cfg(test)]
     pub fn render_film(&mut self, film: &Film, view: NoteView, keys: &[KeyPosition; 256], viewport: [u32; 4], out: &mut Vec<u8>) {
+        self.render_films(&[(film.clone(), view)], keys, viewport, out);
+    }
+
+    #[cfg(test)]
+    pub fn render_films(&mut self, films: &[(Film, NoteView)], keys: &[KeyPosition; 256], viewport: [u32; 4], out: &mut Vec<u8>) {
+        while self.layers.len() < films.len() { let next = self.layers[0].sibling(&self.device); self.layers.push(next); }
         let [vx, vy, vw, vh] = viewport.map(|v| v as f32);
-        self.layers[0].upload_film(&self.device, &self.queue, film, keys, &view.globals(vw, vh), [vx, vy]);
-        self.finish(1, viewport, [0, 0, 0], out);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        for (pipeline, (film, view)) in self.layers.iter_mut().zip(films) {
+            pipeline.upload_film(&self.device, &self.queue, &mut Writer { belt: &mut self.belt, encoder: &mut encoder, device: &self.device }, film, keys, &view.globals(vw, vh), [vx, vy]);
+        }
+        self.belt.finish();
+        self.queue.submit([encoder.finish()]);
+        self.belt.recall();
+        self.finish(films.len(), viewport, [0, 0, 0], out);
     }
 
     /// Draws the first `layers` buffer sets as uploaded.
@@ -1624,7 +1736,7 @@ mod tests {
     }
 
     fn keys() -> [KeyPosition; 256] {
-        let mut keys = [KeyPosition { left: 0.0, right: 0.0, _pad0: 0.0, _pad1: 0.0 }; 256];
+        let mut keys = [KeyPosition { left: 0.0, right: 0.0, lit_from: 0.0, lit_to: 0.0 }; 256];
         (keys[60].left, keys[60].right) = (0.25, 0.5);
         keys
     }
@@ -1783,6 +1895,14 @@ mod tests {
         let lit: Vec<u8> = (1..4).flat_map(|y| (24..40).map(move |x| (x, y))).map(|(x, y)| px(x, y)[0]).filter(|&r| r > 0).collect();
         let (least, most) = (*lit.iter().min().unwrap(), *lit.iter().max().unwrap());
         assert!(least >= 140 && most <= 165, "{least} to {most}");
+    }
+
+    #[test]
+    fn a_computer_without_the_wanted_graphics_gets_any_other() {
+        use wgpu::Backends as B;
+        assert_eq!(pick(B::DX12, |b| b == B::DX12), B::DX12);
+        let any = pick(B::DX12, |_| false);
+        assert!(any.contains(B::VULKAN | B::GL | B::DX12), "{any:?}");
     }
 
     #[test]

@@ -33,6 +33,15 @@ pub enum ViewMode {
     Matrix,
 }
 
+/// What draws the window on Windows; elsewhere it is Vulkan or OpenGL.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Debug)]
+pub enum Graphics {
+    /// NVIDIA's Vulkan (621.47) can hang for good while a window is resized; its DirectX 12 doesn't.
+    #[default]
+    DirectX12,
+    Vulkan,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Debug)]
 pub enum KeyboardSide {
     #[default]
@@ -113,6 +122,7 @@ pub struct Settings {
     /// Off, every note keeps at least one row (see the note shader's `row_mode`).
     pub pfa_exact_rows: bool,
     pub max_instances: usize,
+    pub graphics: Graphics,
     pub vsync: bool,
     /// Max frames per second; 0 = unlimited.
     pub fps_limit: u32,
@@ -185,6 +195,7 @@ impl Default for Settings {
             collapse_overlaps: true,
             pfa_exact_rows: false,
             max_instances: 1_048_576,
+            graphics: Graphics::DirectX12,
             vsync: true,
             fps_limit: 0,
             stats: StatsMode::Count,
