@@ -21,9 +21,13 @@ const WINDOW_BUTTON: f32 = 44.0;
 /// Something went wrong, or (`damaged`) not all of a file could be read.
 pub struct Message { pub text: String, pub damaged: bool }
 
+/// What is open beside the notes.
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+pub enum Panel { #[default] Closed, Settings, Queue }
+
 /// What was pressed in the top bar.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Press { Open, Play, Stop, Unload, Export, Diagnose, Update, Settings, Tempo(f64), NoteSpeed(f64), Drag, Minimize, Maximize, Close }
+pub enum Press { Previous, Next, Queue, Open, Play, Stop, Unload, Export, Diagnose, Update, Settings, Tempo(f64), NoteSpeed(f64), Drag, Minimize, Maximize, Close }
 
 pub struct SongLine<'a> { pub name: String, pub path: String, pub summary: String, pub details: &'a dyn Fn() -> String }
 
@@ -32,6 +36,9 @@ pub struct Bar<'a> {
     pub song: Option<SongLine<'a>>,
     pub playing: bool,
     pub settings_open: bool,
+    pub queue_open: bool,
+    /// More than one song in the queue: with Previous and Next.
+    pub several: bool,
     /// The words of the update button, if there is an update.
     pub update: Option<&'a str>,
     pub tempo: f64,
@@ -41,7 +48,7 @@ pub struct Bar<'a> {
 }
 
 /// Fewest parts to drop, in this order, so the rest fits: the summary, the words of the steppers, the word "Open", the
-/// steppers (into the menu).
+/// steppers with Previous and Next (into the menu).
 pub fn parts_to_drop(available: f32, needed: f32, saves: [f32; 4]) -> usize {
     let mut left = needed;
     saves.iter().take_while(|&&s| { let over = left > available; left -= s; over }).count()
@@ -84,9 +91,9 @@ pub fn bar(ctx: &egui::Context, b: &Bar) -> (Option<Press>, Rect) {
         let summary = b.song.as_ref().map_or(0.0, |s| widgets::steady_width(ui.ctx(), &s.summary, &regular(14.0)) + 10.0);
         let words = text("Tempo", regular(14.0)) + text("Note speed", regular(14.0)) + 4.0 * GAP;
         let open = text("Open", bold(15.0)) + 25.0 + 24.0;
-        let steppers = 2.0 * (WHOLE_STEPPER + GAP);
+        let steppers = 2.0 * (WHOLE_STEPPER + GAP) + if b.several { 2.0 * (widgets::HEIGHT + GAP) } else { 0.0 };
         let update = b.update.map_or(0.0, |u| text(u, bold(15.0)) + 24.0 + GAP);
-        let icons = 4.0 * (widgets::HEIGHT + GAP) + b.window.map_or(10.0, |_| 3.0 * WINDOW_BUTTON);
+        let icons = 5.0 * (widgets::HEIGHT + GAP) + b.window.map_or(10.0, |_| 3.0 * WINDOW_BUTTON);
         let name = b.song.as_ref().map_or(0.0, |s| text(&s.name, bold(15.0)).min(220.0)) + 20.0;
         let dropped = parts_to_drop(rect.width(), 10.0 + open + icons + name + summary + words + steppers + update, [summary, words, open - widgets::HEIGHT, steppers]);
 
@@ -97,9 +104,14 @@ pub fn bar(ctx: &egui::Context, b: &Bar) -> (Option<Press>, Rect) {
             ui.spacing_mut().item_spacing.x = GAP;
             let r = if dropped < 3 { button(ui, Some(Icon::Open), "Open", Kind::Quiet) } else { icon_button(ui, Icon::Open, "Open", Kind::Quiet, false) };
             if r.on_hover_text("Open a MIDI file (Ctrl+O)").clicked() { hit(Press::Open); }
+            let beside = b.several && dropped < 4;
+            if beside && icon_button(ui, Icon::Previous, "Previous", Kind::Quiet, false).on_hover_text("Previous (Ctrl+←)").clicked() { hit(Press::Previous); }
             ui.add_enabled_ui(has_song, |ui| {
                 let (icon, name) = if b.playing { (Icon::Pause, "Pause") } else { (Icon::Play, "Play") };
                 if icon_button(ui, icon, name, Kind::Main, false).on_hover_text(format!("{name} (Space)")).clicked() { hit(Press::Play); }
+            });
+            if beside && icon_button(ui, Icon::Next, "Next", Kind::Quiet, false).on_hover_text("Next (Ctrl+→)").clicked() { hit(Press::Next); }
+            ui.add_enabled_ui(has_song, |ui| {
                 if icon_button(ui, Icon::Stop, "Stop", Kind::Normal, false).on_hover_text("Stop: silence every note and go back to the start").clicked() { hit(Press::Stop); }
             });
         }
@@ -118,9 +130,14 @@ pub fn bar(ctx: &egui::Context, b: &Bar) -> (Option<Press>, Rect) {
             }
             ui.spacing_mut().item_spacing.x = GAP;
             if icon_button(ui, Icon::Gear, "Settings", Kind::Quiet, b.settings_open).on_hover_text("Settings (Ctrl+,)").clicked() { hit(Press::Settings); }
+            if icon_button(ui, Icon::Queue, "Queue", Kind::Quiet, b.queue_open).on_hover_text("Queue (Ctrl+L)").clicked() { hit(Press::Queue); }
             let more = icon_button(ui, Icon::More, "More", Kind::Quiet, false).on_hover_text("More");
             let (mut t, mut s) = (b.tempo, b.note_speed);
             widgets::menu(ui, &more, 220.0, |ui| {
+                if dropped == 4 && b.several {
+                    if menu_item(ui, Some(Icon::Previous), "Previous", false).on_hover_text("Ctrl+←").clicked() { hit(Press::Previous); }
+                    if menu_item(ui, Some(Icon::Next), "Next", false).on_hover_text("Ctrl+→").clicked() { hit(Press::Next); }
+                }
                 if dropped == 4 {
                     ui.spacing_mut().interact_size.y = widgets::HEIGHT; // (the words in the middle of their steppers)
                     for (name, first) in [("Tempo", true), ("Note speed", false)] {
@@ -313,23 +330,23 @@ fn bowl(p: &Painter, at: Pos2, size: f32, color: Color32) {
 }
 
 /// The bowl and where to drop a file, in the middle of `rect`; returns where a button may go under it.
-fn invitation(p: &Painter, rect: Rect, c: &Colors, faint: Color32) -> Pos2 {
+fn invitation(p: &Painter, rect: Rect, c: &Colors, faint: Color32, title: &str) -> Pos2 {
     let size = (rect.height() - 150.0).clamp(0.0, 150.0);
     let size = if size < 50.0 { 0.0 } else { size };
     let top = rect.center().y - (size + 16.0 + 76.0 + 34.0) / 2.0;
     if size > 0.0 { bowl(p, pos2(rect.center().x, top + size / 2.0), size, faint); }
     let y = top + size + 16.0;
-    p.text(pos2(rect.center().x, y), Align2::CENTER_TOP, "Drop a MIDI file here", heavy(20.0), c.text);
+    p.text(pos2(rect.center().x, y), Align2::CENTER_TOP, title, heavy(20.0), c.text);
     p.text(pos2(rect.center().x, y + 32.0), Align2::CENTER_TOP, ".mid, .midz, .flp, or an archive with one inside", regular(15.0), c.quiet);
     pos2(rect.center().x, y + 72.0)
 }
 
-/// While a file is held over the window.
-pub fn drop_hint(ctx: &egui::Context) {
+/// While files are held over the window. `text`: what letting them go does.
+pub fn drop_hint(ctx: &egui::Context, text: &str) {
     let (c, screen) = (colors(ctx), ctx.screen_rect());
     let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_hint")));
     p.rect_filled(screen, 0.0, c.bg.gamma_multiply(0.92));
-    invitation(&p, screen, &c, c.accent);
+    invitation(&p, screen, &c, c.accent, text);
 }
 
 impl AppState {
@@ -346,7 +363,9 @@ impl AppState {
                 details: &details,
             }),
             playing: self.last_telemetry.is_playing,
-            settings_open: self.show_settings,
+            settings_open: self.panel == Panel::Settings,
+            queue_open: self.panel == Panel::Queue,
+            several: self.queue.songs().len() > 1,
             update: update.as_deref(),
             tempo: self.tempo,
             note_speed: self.cfg.note_speed as f64,
@@ -364,14 +383,17 @@ impl AppState {
         }
         match bar(ctx, &b).0 {
             None => {}
-            Some(Press::Open) => self.open_file(),
+            Some(Press::Open) => self.open_file(false),
+            Some(Press::Previous) => self.previous_song(now_us),
+            Some(Press::Next) => self.next_song(),
+            Some(Press::Queue) => self.toggle_panel(Panel::Queue),
             Some(Press::Play) => self.toggle_play(now_us),
             Some(Press::Stop) => self.stop(),
             Some(Press::Unload) => self.unload(),
             Some(Press::Export) => if let Some(s) = &song { self.export.show_for(&s.path, &self.cfg) },
             Some(Press::Diagnose) => self.start_diagnose(ctx),
             Some(Press::Update) => self.updater.open_window(),
-            Some(Press::Settings) => self.toggle_settings(),
+            Some(Press::Settings) => self.toggle_panel(Panel::Settings),
             Some(Press::Tempo(t)) => {
                 self.tempo = t;
                 self.clock.set_speed(t);
@@ -423,16 +445,16 @@ impl AppState {
         if self.idle() {
             // The notes' ground is dark in every theme.
             let c = UiTheme::Dark.colors();
-            let at = invitation(ui.painter(), notes, &c, c.ctl);
+            let at = invitation(ui.painter(), notes, &c, c.ctl, "Drop a MIDI file here");
             let place = Rect::from_center_size(at + vec2(0.0, 17.0), vec2(130.0, widgets::HEIGHT));
             let mut ui = ui.new_child(UiBuilder::new().id_salt("empty").max_rect(place).layout(Layout::centered_and_justified(egui::Direction::TopDown)));
-            if button(&mut ui, Some(Icon::Open), "Open MIDI", Kind::Main).on_hover_text("Ctrl+O").clicked() { self.open_file(); }
+            if button(&mut ui, Some(Icon::Open), "Open MIDI", Kind::Main).on_hover_text("Ctrl+O").clicked() { self.open_file(false); }
         }
         let Some(n) = notice(self.loading.as_ref(), !self.looking.is_empty(), self.message.as_ref()) else { return };
         let problem = matches!(n, Notice::Problem { .. });
         let details = self.cfg.loading_details;
-        // Settings that lie over the notes leave the notice what they don't cover, or, where that is too little, lie under it.
-        let covered = if self.show_settings && settings_ui::over_notes(ui.ctx().screen_rect().width()) { settings_ui::WIDTH } else { 0.0 };
+        // A panel that lies over the notes leaves the notice what it doesn't cover, or, where that is too little, lies under it.
+        let covered = if self.panel != Panel::Closed && settings_ui::over_notes(ui.ctx().screen_rect().width()) { settings_ui::WIDTH } else { 0.0 };
         let free = notes.with_max_x(notes.right() - covered);
         let done = if free.width() >= 400.0 { show_notice(ui, free, &n, details) } else {
             egui::Area::new(egui::Id::new("notice")).order(egui::Order::Foreground).fixed_pos(notes.min).constrain(false)
@@ -513,9 +535,9 @@ mod tests {
     }
 
     /// What a click at every tenth point of the bar does, and whether one opened the menu.
-    fn sweep(width: f32, name: &str, update: Option<&str>) -> (Vec<Press>, bool) {
+    fn sweep(width: f32, name: &str, update: Option<&str>, several: bool) -> (Vec<Press>, bool) {
         let song = SongLine { name: name.into(), path: String::new(), summary: "529.4M notes · 35.9 MB".into(), details: &|| String::new() };
-        let b = Bar { song: Some(song), playing: false, settings_open: false, update, tempo: 1.0, note_speed: 0.3, window: Some(false) };
+        let b = Bar { song: Some(song), playing: false, settings_open: false, queue_open: false, several, update, tempo: 1.0, note_speed: 0.3, window: Some(false) };
         let (mut presses, mut menu) = (vec![], false);
         for x in (5..width as i32).step_by(10) {
             let ctx = egui::Context::default();
@@ -538,9 +560,9 @@ mod tests {
     #[test]
     fn everything_that_must_stay_can_be_pressed_in_a_560_wide_window() {
         for name in ["a".repeat(300), "東方紅魔郷".repeat(40), String::new()] {
-            for update in [None, Some("Update to v0.10.0")] {
-                let (presses, menu) = sweep(560.0, &name, update);
-                for want in [Press::Open, Press::Play, Press::Stop, Press::Settings, Press::Minimize, Press::Maximize, Press::Close] {
+            for (update, several) in [(None, false), (Some("Update to v0.10.0"), false), (Some("Update to v0.10.0"), true)] {
+                let (presses, menu) = sweep(560.0, &name, update, several);
+                for want in [Press::Open, Press::Play, Press::Stop, Press::Settings, Press::Queue, Press::Minimize, Press::Maximize, Press::Close] {
                     assert!(presses.contains(&want), "{want:?}");
                 }
                 assert!(menu && presses.contains(&Press::Update) == update.is_some());
@@ -550,9 +572,17 @@ mod tests {
 
     #[test]
     fn a_wide_bar_has_the_steppers() {
-        let (presses, _) = sweep(1280.0, "Song.mid", None);
+        let (presses, _) = sweep(1280.0, "Song.mid", None, false);
         assert!(presses.contains(&Press::Tempo(1.1)) && presses.contains(&Press::Tempo(0.95)), "{presses:?}");
         assert!(presses.contains(&Press::NoteSpeed(0.32)) && presses.contains(&Press::NoteSpeed(0.28)));
+    }
+
+    #[test]
+    fn a_wide_bar_has_previous_and_next_only_for_several_songs() {
+        for several in [false, true] {
+            let (presses, _) = sweep(1280.0, "Song.mid", None, several);
+            assert_eq!((presses.contains(&Press::Previous), presses.contains(&Press::Next)), (several, several));
+        }
     }
 
     #[test]
@@ -587,7 +617,7 @@ mod tests {
 
     /// What pressing at `from`, and letting go at `to`, does to an 800 x 600 window without a song.
     fn grab(from: Pos2, to: Pos2) -> (Vec<Press>, Vec<ViewportCommand>) {
-        let b = Bar { song: None, playing: false, settings_open: false, update: None, tempo: 1.0, note_speed: 0.3, window: Some(false) };
+        let b = Bar { song: None, playing: false, settings_open: false, queue_open: false, several: false, update: None, tempo: 1.0, note_speed: 0.3, window: Some(false) };
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::cjk::definitions(false));
         let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };

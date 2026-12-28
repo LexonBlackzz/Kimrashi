@@ -75,7 +75,29 @@ impl Hand {
         self.run(vec![]);
     }
 
-    fn to(&mut self, x: f32, y: f32) {
+    pub fn resize(&mut self, w: f32, h: f32) { self.size = vec2(w, h); self.rest(); }
+
+    pub fn drag(&mut self, from: Pos2, to: Pos2) {
+        self.to(from.x, from.y);
+        self.button(true);
+        for k in 1..=10 { let at = from.lerp(to, k as f32 / 10.0); self.to(at.x, at.y); }
+        self.button(false);
+        self.rest();
+    }
+
+    /// How many texts on screen have `s` in them.
+    pub fn count(&self, s: &str) -> usize {
+        fn texts(shape: &egui::Shape, s: &str) -> usize {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text().contains(s) as usize,
+                egui::Shape::Vec(v) => v.iter().map(|x| texts(x, s)).sum(),
+                _ => 0,
+            }
+        }
+        self.shapes.iter().map(|c| texts(&c.shape, s)).sum()
+    }
+
+    pub fn to(&mut self, x: f32, y: f32) {
         self.mouse = pos2(x, y);
         self.run(vec![Event::PointerMoved(self.mouse)]);
     }
@@ -119,7 +141,7 @@ impl Hand {
     /// The "..." button: left of the settings', which is left of the window's own three (or of a small gap).
     pub fn more(&self) -> Pos2 {
         let end = self.size.x - if crate::chrome::OWN_TITLE_BAR { 132.0 } else { 10.0 };
-        pos2(end - 57.0, 23.0)
+        pos2(end - 97.0, 23.0)
     }
 
     /// Opens a dialog as if it had something to say (Diagnose really reads `file`).
@@ -147,13 +169,7 @@ impl Hand {
             "move" => { self.to(n[0], n[1]); for _ in 0..60 { self.run(vec![]); } }
             "click" if n.len() == 2 => self.click(n[0], n[1]),
             "click" => self.click_on(rest),
-            "drag" => {
-                self.to(n[0], n[1]);
-                self.button(true);
-                for k in 1..=10 { let t = k as f32 / 10.0; self.to(n[0] + (n[2] - n[0]) * t, n[1] + (n[3] - n[1]) * t); }
-                self.button(false);
-                self.rest();
-            }
+            "drag" => self.drag(pos2(n[0], n[1]), pos2(n[2], n[3])),
             "wheel" => {
                 self.to(n[0], n[1]);
                 self.run(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, n[2]), modifiers: Modifiers::NONE }]);
@@ -174,10 +190,10 @@ impl Hand {
                 took.sort_by(f64::total_cmp);
                 println!("time {rest}: median {:.3} ms, 99% under {:.3} ms", took[750], took[1485]);
             }
-            "size" => { self.size = vec2(n[0], n[1]); self.rest(); }
+            "size" => self.resize(n[0], n[1]),
             "open" => {
                 self.app.open_paths(vec![rest.into()], false);
-                for _ in 0..3000 { self.run(vec![]); if self.app.loading.is_none() { break; } std::thread::sleep(Duration::from_millis(10)); }
+                self.until(|app| app.loading.is_none() && app.looking.is_empty());
             }
             "wait" => for _ in 0..(n[0] * 60.0) as usize { self.run(vec![]); std::thread::sleep(Duration::from_millis(16)); },
             _ => panic!("unknown step {step}"),
@@ -588,7 +604,7 @@ fn a_number_left_half_typed_is_gone() {
     hand.click_on("Unlimited");
     hand.type_text("144");
     for _ in 0..2 { hand.press(Key::Comma, Modifiers::COMMAND); }
-    assert!(hand.app.show_settings && hand.find("Unlimited").is_some());
+    assert!(hand.app.panel == crate::chrome::Panel::Settings && hand.find("Unlimited").is_some());
 }
 
 #[test]

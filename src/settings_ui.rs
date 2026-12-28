@@ -1,5 +1,6 @@
 //! The settings panel: docked beside the notes, so that a change shows at once.
 
+use crate::chrome::Panel;
 use crate::chrome::Message;
 use crate::icons::Icon;
 use crate::settings::{EffectsPreset, Graphics, KeyboardSide, Settings, StatsMode, ViewMode};
@@ -266,29 +267,42 @@ fn swatch(ui: &mut Ui, rgb: &mut [u8; 3]) {
     ui.color_edit_button_srgb(rgb);
 }
 
+/// What is open at the right, beside the notes or over them.
+fn side_panel(ctx: &egui::Context, id: &'static str, add: impl FnOnce(&mut Ui)) {
+    let frame = Frame::new().fill(colors(ctx).bg).inner_margin(Margin { left: 12, right: 6, top: 10, bottom: 0 });
+    if over_notes(ctx.screen_rect().width()) {
+        let room = ctx.available_rect();
+        let room = room.with_min_x((room.right() - WIDTH).max(room.left()));
+        egui::Area::new(egui::Id::new(id)).fixed_pos(room.min).constrain(false).show(ctx, |ui| {
+            frame.show(ui, |ui| {
+                ui.set_min_size(room.size() - frame.inner_margin.sum());
+                ui.set_max_size(room.size() - frame.inner_margin.sum());
+                add(ui);
+            });
+        });
+    } else {
+        egui::SidePanel::right(id).exact_width(WIDTH).resizable(false).show_separator_line(false).frame(frame).show(ctx, add);
+    }
+}
+
 impl AppState {
-    pub(crate) fn toggle_settings(&mut self) {
-        self.show_settings = !self.show_settings;
-        if !self.show_settings { self.save_settings(); }
+    /// Opens this panel, instead of the other if that is open, or closes it.
+    pub(crate) fn toggle_panel(&mut self, which: Panel) {
+        let was = self.panel;
+        self.panel = if was == which { Panel::Closed } else { which };
+        if was == Panel::Settings { self.save_settings(); }
+        self.queue_view = Default::default();
     }
 
     /// Before the notes, which get what room is left.
-    pub(crate) fn settings_panel(&mut self, ctx: &egui::Context) {
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Comma)) { self.toggle_settings(); }
-        if !self.show_settings { return; }
-        let frame = Frame::new().fill(colors(ctx).bg).inner_margin(Margin { left: 12, right: 6, top: 10, bottom: 0 });
-        if over_notes(ctx.screen_rect().width()) {
-            let room = ctx.available_rect();
-            let room = room.with_min_x((room.right() - WIDTH).max(room.left()));
-            egui::Area::new(egui::Id::new("settings")).fixed_pos(room.min).constrain(false).show(ctx, |ui| {
-                frame.show(ui, |ui| {
-                    ui.set_min_size(room.size() - frame.inner_margin.sum());
-                    ui.set_max_size(room.size() - frame.inner_margin.sum());
-                    self.settings(ui);
-                });
-            });
-        } else {
-            egui::SidePanel::right("settings").exact_width(WIDTH).resizable(false).show_separator_line(false).frame(frame).show(ctx, |ui| self.settings(ui));
+    pub(crate) fn panels(&mut self, ctx: &egui::Context) {
+        for (key, which) in [(Key::Comma, Panel::Settings), (Key::L, Panel::Queue)] {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key)) { self.toggle_panel(which); }
+        }
+        match self.panel {
+            Panel::Closed => {}
+            Panel::Settings => side_panel(ctx, "settings", |ui| self.settings(ui)),
+            Panel::Queue => side_panel(ctx, "queue", |ui| self.queue_list(ui)),
         }
     }
 
@@ -633,7 +647,7 @@ mod tests {
         hand.type_text("qwertz");
         assert!(hand.find("No settings match.").is_some());
         hand.press(Key::Comma, egui::Modifiers::COMMAND);
-        assert!(!hand.app.show_settings);
+        assert!(hand.app.panel == Panel::Closed);
     }
 
     #[test]
@@ -649,14 +663,14 @@ mod tests {
     /// With little room Tempo moves into the "..." menu, which stays open while its buttons are used.
     #[test]
     fn the_menu_stays_open_for_its_steppers() {
-        // (without the window's own buttons there is room for it down to 474)
-        let width = if crate::chrome::OWN_TITLE_BAR { 560.0 } else { 438.0 };
+        // (without the window's own buttons there is room for it down to 514)
+        let width = if crate::chrome::OWN_TITLE_BAR { 560.0 } else { 478.0 };
         let mut hand = crate::shots::Hand::new(Settings::default(), (width, 360.0), 1.0);
         assert!(hand.find("Tempo").is_none());
         let more = hand.more();
         hand.click(more.x, more.y);
         let at = hand.find("Tempo").expect("Tempo in the menu");
-        for _ in 0..2 { hand.click(more.x - 2.0, at.y); }
+        for _ in 0..2 { hand.click(at.x + 166.0, at.y); }
         assert!(hand.find("Tempo") == Some(at) && hand.app.tempo > 1.0, "{}", hand.app.tempo);
         hand.click(100.0, 250.0);
         assert!(hand.find("Tempo").is_none());

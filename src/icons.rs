@@ -5,7 +5,7 @@ use eframe::egui::{self, pos2, Color32, CornerRadius, Pos2, Rect, Shape, Stroke,
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Icon {
     Open, Play, Pause, Stop, Gear, More, Search, Minus, Plus, Down, Close, Minimize, Maximize, Restore, Film, Pulse, Eject,
-    Warning,
+    Warning, Previous, Next, Queue,
 }
 
 /// Draws `icon` into `rect` (a square). The coordinates below are on a grid of 24 by 24.
@@ -42,6 +42,9 @@ pub fn paint(p: &egui::Painter, icon: Icon, rect: Rect, color: Color32) {
         Icon::Film => { square((3.0, 6.0), (15.0, 18.0), 2.5); closed(&[(15.0, 11.5), (20.5, 8.0), (20.5, 16.0), (15.0, 12.5)]); }
         Icon::Pulse => line(&[(3.0, 12.0), (7.0, 12.0), (10.0, 5.0), (14.0, 19.0), (17.0, 12.0), (21.0, 12.0)]),
         Icon::Eject => { closed(&[(12.0, 5.5), (19.0, 13.5), (5.0, 13.5)]); line(&[(5.0, 18.5), (19.0, 18.5)]); }
+        Icon::Previous => { fill(&[(18.0, 6.0), (9.0, 12.0), (18.0, 18.0)]); line(&[(5.5, 6.0), (5.5, 18.0)]); }
+        Icon::Next => { fill(&[(6.0, 6.0), (15.0, 12.0), (6.0, 18.0)]); line(&[(18.5, 6.0), (18.5, 18.0)]); }
+        Icon::Queue => { for (y, x) in [(6.5, 20.0), (12.0, 11.5), (17.5, 11.5)] { line(&[(4.0, y), (x, y)]); } fill(&[(15.5, 11.5), (20.5, 14.7), (15.5, 18.0)]); }
         Icon::Warning => { closed(&[(12.0, 4.5), (20.5, 19.0), (3.5, 19.0)]); line(&[(12.0, 10.0), (12.0, 13.5)]); dots(&[(12.0, 16.3)]); }
     }
 }

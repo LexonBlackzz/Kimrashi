@@ -6,6 +6,7 @@ mod benchmark;
 mod render;
 mod render_bench;
 mod queue;
+mod queue_ui;
 mod seek;
 mod cjk;
 mod export;
@@ -2146,7 +2147,11 @@ struct AppState {
     quick: Option<(u64, bool)>,
     /// An archive holding several MIDIs, and its (name, size) entries, while the user picks one.
     choosing: Option<(std::path::PathBuf, Vec<(String, u64)>)>,
-    show_settings: bool,
+    panel: chrome::Panel,
+    queue_view: queue_ui::View,
+    /// Where the notes were drawn last.
+    #[cfg(test)]
+    notes: egui::Rect,
     settings_tab: settings_ui::SettingsTab,
     settings_search: String,
     visible: VisibleNotes,
@@ -2206,7 +2211,10 @@ impl AppState {
             looking: Vec::new(),
             quick: None,
             choosing: None,
-            show_settings: false,
+            panel: Default::default(),
+            queue_view: Default::default(),
+            #[cfg(test)]
+            notes: egui::Rect::NOTHING,
             settings_tab: settings_ui::SettingsTab::Look,
             settings_search: String::new(),
             visible: VisibleNotes::default(),
@@ -2349,7 +2357,7 @@ impl eframe::App for AppState {
                 )
             });
             if open {
-                self.open_file();
+                self.open_file(false);
             }
             if previous { self.previous_song(current_time_us); }
             if next { self.next_song(); }
@@ -2365,9 +2373,11 @@ impl eframe::App for AppState {
 
         // (all that were dropped together come in one frame)
         let dropped: Vec<_> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        if !dropped.is_empty() { self.open_paths(dropped, false); }
+        // (where they were let go isn't known, so it can't matter)
+        let adds = self.panel == chrome::Panel::Queue;
+        if !dropped.is_empty() { self.open_paths(dropped, adds); }
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-            chrome::drop_hint(ctx);
+            chrome::drop_hint(ctx, if adds { "Drop to add to the queue" } else { "Drop to play" });
         }
 
         self.updater.window(ctx);
@@ -2375,7 +2385,7 @@ impl eframe::App for AppState {
 
         self.top_bar(ctx, current_time_us);
         self.seek_bar(ctx, &mut current_time_us, duration_us);
-        self.settings_panel(ctx);
+        self.panels(ctx);
 
         let look = (self.cfg.ui_theme, self.cfg.note_palette, self.cfg.custom_colors.clone(), self.cfg.rainbow_size);
         if self.applied_look.as_ref() != Some(&look) {
@@ -2419,6 +2429,8 @@ impl eframe::App for AppState {
                     output: self.outputs.get(self.output_idx).map_or("No synth", |o| &o.1) };
                 if self.current_song.is_some() { stats::show(ui, notes, &now, &mut self.cfg.stats, self.cfg.synth_stats); }
                 self.over_notes(ui, notes);
+                #[cfg(test)]
+                { self.notes = notes; }
             });
 
         self.export.window(ctx);
@@ -2493,7 +2505,8 @@ impl AppState {
         cfg.save();
     }
 
-    fn open_file(&mut self) {
+    /// Asks for files and plays them, or adds them to the queue.
+    fn open_file(&mut self, add: bool) {
         let Some(paths) = rfd::FileDialog::new()
             .add_filter("MIDI file or archive", &archive::EXTENSIONS)
             .add_filter("All files", &["*"])
@@ -2501,7 +2514,7 @@ impl AppState {
         else {
             return;
         };
-        self.open_paths(paths, false);
+        self.open_paths(paths, add);
     }
 
     /// Stop the load in progress, if any: its worker fails at its next read.
