@@ -2,6 +2,7 @@
 //! notes: the empty screen, loading and problems.
 
 use crate::icons::{self, Icon};
+use crate::settings_ui;
 use crate::theme::{colors, Colors, UiTheme};
 use crate::ui::{loading_details, secs, short_time};
 use crate::widgets::{self, bold, button, heavy, icon_button, menu_item, regular, Kind, Stepper};
@@ -117,7 +118,7 @@ pub fn bar(ctx: &egui::Context, b: &Bar) -> (Option<Press>, Rect) {
             }
             ui.spacing_mut().item_spacing.x = GAP;
             if icon_button(ui, Icon::Gear, "Settings", Kind::Quiet, b.settings_open).on_hover_text("Settings (Ctrl+,)").clicked() { hit(Press::Settings); }
-            let more = icon_button(ui, Icon::More, "More", Kind::Quiet, false);
+            let more = icon_button(ui, Icon::More, "More", Kind::Quiet, false).on_hover_text("More");
             let (mut t, mut s) = (b.tempo, b.note_speed);
             widgets::menu(ui, &more, 220.0, |ui| {
                 if dropped == 4 {
@@ -427,7 +428,15 @@ impl AppState {
         }
         let Some(n) = notice(self.loading.as_ref(), self.message.as_ref()) else { return };
         let loading = matches!(n, Notice::Loading(_));
-        if show_notice(ui, notes, &n, self.cfg.loading_details) {
+        let details = self.cfg.loading_details;
+        // Settings that lie over the notes leave the notice what they don't cover, or, where that is too little, lie under it.
+        let covered = if self.show_settings && settings_ui::over_notes(ui.ctx().screen_rect().width()) { settings_ui::WIDTH } else { 0.0 };
+        let free = notes.with_max_x(notes.right() - covered);
+        let done = if free.width() >= 400.0 { show_notice(ui, free, &n, details) } else {
+            egui::Area::new(egui::Id::new("notice")).order(egui::Order::Foreground).fixed_pos(notes.min).constrain(false)
+                .show(ui.ctx(), |ui| show_notice(ui, notes, &n, details)).inner
+        };
+        if done {
             if loading { self.cancel_loading() } else { self.message = None }
         }
     }

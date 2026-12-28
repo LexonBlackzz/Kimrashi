@@ -237,26 +237,38 @@ pub fn slider(ui: &mut Ui, value: &mut f64, range: RangeInclusive<f64>, log: boo
     let c = colors(ui.ctx());
     let (lo, hi) = (*range.start(), *range.end());
     let part = |v: f64| if log { (v / lo).ln() / (hi / lo).ln() } else { (v - lo) / (hi - lo) };
-    let at = |t: f64| if t >= 1.0 { hi } else if t <= 0.0 { lo } else if log { lo * (hi / lo).powf(t) } else { lo + (hi - lo) * t };
+    let at = |t: f64| if t >= 1.0 { hi } else if t <= 0.0 { lo } else if log { two_digits(lo * (hi / lo).powf(t)).clamp(lo, hi) } else { lo + (hi - lo) * t };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
         let (label, _) = ui.allocate_exact_size(vec2(SLIDER_LABEL - 12.0, 24.0), Sense::hover());
+        let (id, old) = (ui.id().with(name), *value);
+        let typed = typing(ui, id, label, value, &range, None);
         let (rect, mut r) = ui.allocate_exact_size(vec2(ui.spacing().slider_width, 24.0), Sense::click_and_drag());
         let track = Rect::from_center_size(rect.center(), vec2(rect.width() - 16.0, 6.0));
+        // (not for the Tab key: Enter on the slider does it)
+        let number = ui.interact(label, id.with("number"), Sense::CLICK).on_hover_cursor(egui::CursorIcon::Text);
+        if !typed && (number.clicked() || r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter))) { start_typing(ui, id, &show(*value)); }
         let mut to = None;
         if let Some(p) = r.interact_pointer_pos().filter(|_| r.is_pointer_button_down_on() || r.clicked()) {
             to = Some(((p.x - track.left()) / track.width()) as f64);
         } else if r.has_focus() {
             ui.memory_mut(|m| m.set_focus_lock_filter(r.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
             let steps = ui.input(|i| i.num_presses(Key::ArrowRight) as f64 - i.num_presses(Key::ArrowLeft) as f64);
-            if steps != 0.0 { to = Some(part(*value) + steps * 0.01); }
+            if steps != 0.0 {
+                // A hundredth of the track, or as far as it takes to show another number.
+                let mut t = part(*value) + steps * 0.01;
+                while (0.0..1.0).contains(&t) && show(at(t)) == show(*value) { t += steps.signum() * 0.01; }
+                to = Some(t);
+            }
         }
-        if let Some(v) = to.map(at).filter(|v| v != value) {
-            *value = v;
-            r.mark_changed();
-        }
+        if let Some(v) = to { *value = at(v); }
+        if *value != old { r.mark_changed(); }
         r.widget_info(|| WidgetInfo::slider(r.enabled(), *value, name));
-        steady_at(ui.painter(), label.right_center(), Align2::RIGHT_CENTER, &show(*value), &regular(14.0), c.quiet);
+        if typed {
+            ui.painter().rect_stroke(label, 5, Stroke::new(2.0_f32, c.accent), StrokeKind::Outside);
+        } else {
+            steady_at(ui.painter(), label.right_center(), Align2::RIGHT_CENTER, &show(*value), &regular(14.0), if over(&number) { c.text } else { c.quiet });
+        }
         let x = egui::lerp(track.left()..=track.right(), part(*value).clamp(0.0, 1.0) as f32);
         ui.painter().rect_filled(track.expand2(vec2(3.0, 0.0)), 3, c.ctl);
         ui.painter().rect_filled(Rect::from_min_max(track.min - vec2(3.0, 0.0), pos2(x, track.bottom())), 3, c.accent);
@@ -264,6 +276,40 @@ pub fn slider(ui: &mut Ui, value: &mut f64, range: RangeInclusive<f64>, log: boo
         focus_ring(ui, &r, rect, RADIUS);
         r
     }).inner
+}
+
+/// Starts typing over a number that shows as `text`.
+fn start_typing(ui: &Ui, id: egui::Id, text: &str) {
+    let text = read_number(text).map_or(String::new(), |v| v.to_string());
+    let mut state = egui::text_edit::TextEditState::default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()))));
+    state.store(ui.ctx(), id.with("field"));
+    ui.data_mut(|d| d.insert_temp(id.with("typed"), text));
+    ui.memory_mut(|m| m.request_focus(id.with("field")));
+}
+
+/// The field for a number while it is being typed; false: it isn't. A double-click makes it `reset`.
+fn typing(ui: &mut Ui, id: egui::Id, place: Rect, value: &mut f64, range: &RangeInclusive<f64>, reset: Option<f64>) -> bool {
+    let (typed_id, field_id) = (id.with("typed"), id.with("field"));
+    let Some(mut typed) = ui.data(|d| d.get_temp::<String>(typed_id)) else { return false };
+    let field = egui::TextEdit::singleline(&mut typed).id(field_id).frame(false).margin(Margin::ZERO).font(bold(15.0))
+        .horizontal_align(Align::Center).vertical_align(Align::Center).text_color(colors(ui.ctx()).text);
+    let r = ui.new_child(egui::UiBuilder::new().max_rect(place)).put(place, field);
+    let cancelled = ui.input(|i| i.key_pressed(Key::Escape));
+    if let Some(v) = reset.filter(|_| r.double_clicked()) {
+        *value = v;
+        ui.memory_mut(|m| m.surrender_focus(r.id));
+        ui.data_mut(|d| d.remove::<String>(typed_id));
+    } else if r.lost_focus() {
+        if let Some(v) = read_number(&typed).filter(|_| !cancelled) { *value = v.clamp(*range.start(), *range.end()); }
+        ui.data_mut(|d| d.remove::<String>(typed_id));
+    } else if !r.has_focus() {
+        // (what held it was closed meanwhile)
+        ui.data_mut(|d| d.remove::<String>(typed_id));
+    } else {
+        ui.data_mut(|d| d.insert_temp(typed_id, typed));
+    }
+    true
 }
 
 /// A number between a minus and a plus.
@@ -301,22 +347,7 @@ pub fn stepper(ui: &mut Ui, value: &mut f64, s: &Stepper) -> Response {
         icons::paint(ui.painter(), icon, Rect::from_center_size(place.center(), Vec2::splat(14.0)), if over(&r) { c.text } else { c.quiet });
     }
     let place = Rect::from_center_size(rect.center(), vec2(s.width, HEIGHT));
-    let typed_id = id.with("typed");
-    if let Some(mut typed) = ui.data(|d| d.get_temp::<String>(typed_id)) {
-        let field = egui::TextEdit::singleline(&mut typed).id(id.with("field")).frame(false).margin(Margin::ZERO).font(bold(15.0))
-            .horizontal_align(Align::Center).vertical_align(Align::Center).text_color(c.text);
-        let r = ui.put(place, field);
-        let cancelled = ui.input(|i| i.key_pressed(Key::Escape));
-        if r.double_clicked() && s.reset.is_some() {
-            *value = s.reset.unwrap();
-            ui.memory_mut(|m| m.surrender_focus(r.id));
-            ui.data_mut(|d| d.remove::<String>(typed_id));
-        } else if r.lost_focus() {
-            if let Some(v) = read_number(&typed).filter(|_| !cancelled) { *value = v.clamp(*s.range.start(), *s.range.end()); }
-            ui.data_mut(|d| d.remove::<String>(typed_id));
-        } else {
-            ui.data_mut(|d| d.insert_temp(typed_id, typed));
-        }
+    if typing(ui, id, place, value, &s.range, s.reset) {
         ui.painter().rect_stroke(rect, RADIUS, Stroke::new(2.0_f32, c.accent), StrokeKind::Outside);
     } else {
         let r = ui.interact(place, id.with("number"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
@@ -326,12 +357,7 @@ pub fn stepper(ui: &mut Ui, value: &mut f64, s: &Stepper) -> Response {
             for _ in 0..(far.abs() / DRAG_STEP) as usize { *value = go(*value, far > 0.0); }
             ui.data_mut(|d| d.insert_temp(id, far % DRAG_STEP));
         } else if r.clicked() {
-            let text = read_number(&(s.show)(*value)).map_or(String::new(), |v| v.to_string());
-            let mut state = egui::text_edit::TextEditState::default();
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()))));
-            state.store(ui.ctx(), id.with("field"));
-            ui.data_mut(|d| d.insert_temp(typed_id, text));
-            ui.memory_mut(|m| m.request_focus(id.with("field")));
+            start_typing(ui, id, &(s.show)(*value));
         } else if r.has_focus() {
             ui.memory_mut(|m| m.set_focus_lock_filter(r.id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() }));
             let [up, down] = [[Key::ArrowRight, Key::ArrowUp], [Key::ArrowLeft, Key::ArrowDown]].map(|k| ui.input(|i| k.iter().map(|&k| i.num_presses(k)).sum::<usize>()));
@@ -347,12 +373,21 @@ pub fn stepper(ui: &mut Ui, value: &mut f64, s: &Stepper) -> Response {
     whole
 }
 
-/// The number `s` starts with ("0,5 ×" is 0.5).
+/// The number `s` starts with ("0,5 ×" is 0.5, "960k/s" is 960,000 and "2M" two million).
 fn read_number(s: &str) -> Option<f64> {
     let s = s.trim().replace(',', ".");
     let end = s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len());
-    s[..end].parse().ok()
+    let mut unit = s[end..].trim_start().chars();
+    let times = match (unit.next(), unit.next().is_some_and(char::is_alphabetic)) {
+        (Some('k' | 'K'), false) => 1e3,
+        (Some('m' | 'M'), false) => 1e6,
+        _ => 1.0, // (such as "keys" and "ms")
+    };
+    s[..end].parse::<f64>().ok().map(|v| v * times)
 }
+
+/// `v` with two digits that count.
+fn two_digits(v: f64) -> f64 { let ten = 10f64.powf(v.log10().floor() - 1.0); (v / ten).round() * ten }
 
 /// The next round value above or below `v`: in steps of 0.1 up to 2, 0.2 up to 5 and 0.5 up to 10, and so in every
 /// power of ten. That is 4 to 10% each.
@@ -413,8 +448,10 @@ pub fn dialog<R>(ctx: &egui::Context, title: &str, width: f32, add: impl FnOnce(
     let c = colors(ctx);
     let screen = ctx.screen_rect();
     let width = width.min(screen.width() - 40.0);
-    // (Esc first leaves a text field or closes an opened dropdown)
-    let mut open = ctx.wants_keyboard_input() || egui::Popup::is_any_open(ctx) || !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+    // (Esc first leaves a text field, which egui has done by now, or closes an opened dropdown)
+    let (focus, had) = (ctx.wants_keyboard_input(), egui::Id::new("dialog had focus"));
+    let focused = ctx.data_mut(|d| { let was = d.get_temp(had) == Some(true); d.insert_temp(had, focus); was });
+    let mut open = focus || focused || egui::Popup::is_any_open(ctx) || !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
     let area = egui::Area::new(egui::Id::new(("dialog", title))).pivot(Align2::CENTER_CENTER).default_pos(screen.center()).constrain_to(screen);
     let inner = area.show(ctx, |ui| {
         Frame::new().fill(c.card).corner_radius(11).inner_margin(Margin::symmetric(20, 16)).stroke(Stroke::new(1.0_f32, c.line)).show(ui, |ui| {
@@ -425,7 +462,7 @@ pub fn dialog<R>(ctx: &egui::Context, title: &str, width: f32, add: impl FnOnce(
                 let (rect, _) = ui.allocate_exact_size(vec2(galley.size().x, HEIGHT), Sense::hover());
                 ui.painter().galley(rect.left_center() - vec2(0.0, galley.size().y / 2.0), galley, c.text);
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if icon_button(ui, Icon::Close, "Close", Kind::Quiet, false).clicked() { open = false; }
+                    if icon_button(ui, Icon::Close, "Close", Kind::Quiet, false).on_hover_text("Close (Esc)").clicked() { open = false; }
                 });
             });
             ui.add_space(6.0);
@@ -489,7 +526,7 @@ mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, PointerButton, RawInput};
 
-    enum Kind { Switch, Stepper(RangeInclusive<f64>, Option<f64>), Field, Slider }
+    enum Kind { Switch, Stepper(RangeInclusive<f64>, Option<f64>), Field, Slider, Whole }
     enum Leave { Enter, Escape, ClickElsewhere }
 
     /// A hand on one control in a window of its own.
@@ -513,6 +550,11 @@ mod tests {
                         Kind::Switch => switch(ui, on, "Test"),
                         Kind::Stepper(range, reset) => stepper(ui, value, &Stepper { name: "Test", range: range.clone(), next: round_step, show: &|v| format!("{v:.2}×"), reset: *reset, width: 60.0 }),
                         Kind::Field => text_field(ui, text, "Search", None, 200.0),
+                        Kind::Whole => {
+                            let r = slider(ui, value, 10.0..=40.0, false, "Test", &|v| format!("{v:.0}"));
+                            *value = value.round();
+                            r
+                        }
                         Kind::Slider => slider(ui, value, 1.0..=100.0, true, "Test", &|v| format!("{v:.0}")),
                     };
                     *rect = r.rect;
@@ -676,5 +718,41 @@ mod tests {
         assert!(run(esc()).0, "Esc left the dialog open");
         assert!(!run(vec![]).2, "and closed the dropdown");
         assert!(!run(esc()).0, "the next one closes the dialog");
+    }
+
+    #[test]
+    fn a_sliders_number_can_be_typed() {
+        let mut h = Hand::new(Kind::Slider, 5.0);
+        let number = h.rect.left_center() - vec2(20.0, 0.0);
+        h.click_at(number);
+        assert!(h.typing());
+        h.run(vec![Event::Text("37,5".into())]);
+        h.key(Key::Enter);
+        assert_eq!((h.value, h.typing()), (37.5, false));
+        h.time += 1.0;
+        h.click_at(number);
+        h.run(vec![Event::Text("900".into())]);
+        h.key(Key::Enter);
+        assert_eq!(h.value, 100.0);
+    }
+
+    #[test]
+    fn numbers_are_read_with_their_units() {
+        for (text, number) in [("1.1M/s", 1.1e6), ("960k/s", 960e3), ("2m", 2e6), ("5 k", 5e3), ("0.5 keys", 0.5), ("1 ms", 1.0), ("0,5 ×", 0.5), ("30 s", 30.0)] {
+            assert_eq!(read_number(text), Some(number), "{text}");
+        }
+        assert_eq!(read_number("Off"), None);
+    }
+
+    /// A step is never less than what the number shows, or rounding would take it back.
+    #[test]
+    fn every_arrow_key_moves_a_slider() {
+        let mut h = Hand::new(Kind::Whole, 20.0);
+        h.key(Key::Tab);
+        for expected in [21.0, 22.0] { h.key(Key::ArrowRight); assert_eq!(h.value, expected); }
+        for expected in [21.0, 20.0] { h.key(Key::ArrowLeft); assert_eq!(h.value, expected); }
+        h.value = 40.0;
+        h.key(Key::ArrowRight);
+        assert_eq!(h.value, 40.0);
     }
 }

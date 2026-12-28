@@ -110,6 +110,14 @@ impl ExportUi {
         self.running = Some(Running { rx, cancel, frame: 0, total: 1, speed: 0.0 });
     }
 
+    /// As if an export were running; what stops it.
+    #[cfg(test)]
+    pub fn pretend_running(&mut self) -> Arc<AtomicBool> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.running = Some(Running { rx: crate::player::latest().1, cancel: cancel.clone(), frame: 1, total: 100, speed: 1.0 });
+        cancel
+    }
+
     pub fn window(&mut self, ctx: &egui::Context) {
         if let Some(run) = &mut self.running {
             let mut done = None;
@@ -137,6 +145,7 @@ impl ExportUi {
         }
         let busy = self.running.is_some();
         let mut start = false;
+        let esc = busy && ctx.input(|i| i.key_pressed(egui::Key::Escape)); // (too easily pressed to stop a long export)
         let (open, _) = widgets::dialog(ctx, "Export video", 520.0, |ui| {
             let colors = colors(ui.ctx());
             ui.spacing_mut().interact_size.y = widgets::HEIGHT;
@@ -221,7 +230,7 @@ impl ExportUi {
         if start {
             self.start(ctx);
         }
-        if !open {
+        if !open && !esc {
             if let Some(r) = &self.running {
                 r.cancel.store(true, Ordering::Relaxed);
             }

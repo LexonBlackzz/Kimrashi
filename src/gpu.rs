@@ -424,7 +424,9 @@ impl NotesCallback {
 }
 
 /// One compiled pipeline's buffer sets, one per layer (see `NotesCallback::layer`), and what they are written through.
-struct NotePipelines { layers: Vec<NotePipeline>, belt: wgpu::util::StagingBelt, finished: bool }
+/// `encoder`: this frame's copies, submitted on their own: egui's is thrown away when the window has no picture to draw
+/// on (minimised, or just resized), and what the layers take for sent would never arrive.
+struct NotePipelines { layers: Vec<NotePipeline>, belt: wgpu::util::StagingBelt, encoder: Option<wgpu::CommandEncoder> }
 
 /// A frame's small writes go out as copies from one buffer: DirectX makes a new one for every `Queue::write_buffer`,
 /// 4 us each, and Parallax draws 64 layers.
@@ -448,7 +450,7 @@ impl CallbackTrait for NotesCallback {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         screen: &ScreenDescriptor,
-        encoder: &mut wgpu::CommandEncoder,
+        _encoder: &mut wgpu::CommandEncoder,
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let started = Instant::now();
@@ -463,10 +465,13 @@ impl CallbackTrait for NotesCallback {
 
         let globals = self.view.globals(win_width, win_height);
 
-        let NotePipelines { layers, belt, finished } = resources
+        let NotePipelines { layers, belt, encoder } = resources
             .entry::<NotePipelines>()
-            .or_insert_with(|| NotePipelines { layers: vec![NotePipeline::new(device, self.target_format)], belt: belt(), finished: false });
-        if std::mem::take(finished) { belt.recall(); } // (the last frame, which was submitted)
+            .or_insert_with(|| NotePipelines { layers: vec![NotePipeline::new(device, self.target_format)], belt: belt(), encoder: None });
+        let encoder = encoder.get_or_insert_with(|| {
+            belt.recall(); // (the last frame's)
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("notes.writes") })
+        });
         let to = &mut Writer { belt, encoder, device };
         if layers[0].target_format != self.target_format {
             layers.clear();
@@ -483,11 +488,16 @@ impl CallbackTrait for NotesCallback {
         Vec::new()
     }
 
-    fn finish_prepare(&self, _device: &wgpu::Device, _queue: &wgpu::Queue, _encoder: &mut wgpu::CommandEncoder,
+    fn finish_prepare(&self, _device: &wgpu::Device, queue: &wgpu::Queue, _encoder: &mut wgpu::CommandEncoder,
         resources: &mut CallbackResources) -> Vec<wgpu::CommandBuffer>
     {
         // (after every layer's `prepare`; more than once does nothing)
-        if let Some(NotePipelines { belt, finished, .. }) = resources.get_mut() { if !std::mem::replace(finished, true) { belt.finish(); } }
+        if let Some(NotePipelines { belt, encoder, .. }) = resources.get_mut() {
+            if let Some(encoder) = encoder.take() {
+                belt.finish();
+                queue.submit([encoder.finish()]);
+            }
+        }
         Vec::new()
     }
 
@@ -1484,7 +1494,7 @@ pub fn grid_cells(ring: &InstanceRing, view: NoteView, width: usize, rows: usize
 }
 
 #[cfg(test)]
-static GPU_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static GPU_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl Offscreen {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {

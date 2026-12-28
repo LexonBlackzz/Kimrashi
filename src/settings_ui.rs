@@ -156,7 +156,7 @@ pub fn enabled(row: Row, c: &Settings) -> bool {
 /// Whether the row is its card's title: the switch of an effect.
 fn heads_card(row: Row) -> bool { matches!(row, Row::Glow | Row::Bar | Row::Confetti) }
 
-const WIDTH: f32 = 372.0;
+pub const WIDTH: f32 = 372.0;
 
 /// Whether the panel lies over the notes: beside them it would leave too little.
 pub fn over_notes(window_width: f32) -> bool { window_width < 900.0 }
@@ -216,9 +216,6 @@ fn num(ui: &mut Ui, i: &Info, value: &mut f32, range: RangeInclusive<f64>, decim
         *value = ((v * ten).round() / ten) as f32;
     }
 }
-
-/// `v` with two digits that count.
-fn two_digits(v: f64) -> f64 { let ten = 10f64.powf(v.log10().floor() - 1.0); (v / ten).round() * ten }
 
 /// FPS limits go in tens from 30 up; below that there is none.
 fn fps_step(v: f64, up: bool) -> f64 {
@@ -392,8 +389,8 @@ impl AppState {
                             c.custom_colors = random_from_png(&c.palette_image, n).unwrap_or_else(|| random_colors(n));
                         }
                         let count = c.custom_colors.len();
-                        ui.add_enabled_ui(count > 1, |ui| if icon_button(ui, Icon::Minus, "Remove the last colour", Kind::Normal, false).clicked() { c.custom_colors.pop(); });
-                        ui.add_enabled_ui(count < MAX_CUSTOM, |ui| if icon_button(ui, Icon::Plus, "Add a colour", Kind::Normal, false).clicked() {
+                        ui.add_enabled_ui(count > 1, |ui| if icon_button(ui, Icon::Minus, "Remove the last colour", Kind::Normal, false).on_hover_text("Remove the last colour").clicked() { c.custom_colors.pop(); });
+                        ui.add_enabled_ui(count < MAX_CUSTOM, |ui| if icon_button(ui, Icon::Plus, "Add a colour", Kind::Normal, false).on_hover_text("Add a colour").clicked() {
                             c.custom_colors.push(random_colors(1)[0]);
                         });
                     });
@@ -469,7 +466,7 @@ impl AppState {
                     v => format!("{:.0}k/s", v / 1e3),
                 };
                 if slider_line(ui, i, &mut limit, 1_000.0..=SYNTH_LIMIT_OFF, true, &show).changed() {
-                    c.synth_limit = two_digits(limit).min(SYNTH_LIMIT_OFF);
+                    c.synth_limit = limit;
                     send(PlayerCommand::SetSynthLimit(if c.synth_limit >= SYNTH_LIMIT_OFF { 0 } else { c.synth_limit as u32 }));
                 }
             }
@@ -558,7 +555,6 @@ mod tests {
         assert_eq!([0.0, 30.0, 144.0, 60.0].map(|v| fps_step(v, false)), [0.0, 0.0, 140.0, 50.0]);
         assert_eq!([0.0, 1_048_576.0].map(|v| notes_step(v, true)), [1e5, 1.1e6]);
         assert_eq!([0.0, 1e5, 1_048_576.0].map(|v| notes_step(v, false)), [0.0, 0.0, 1e6]);
-        assert_eq!([1_234.0, 987_654.0, 19_990_000.0].map(two_digits), [1_200.0, 990_000.0, SYNTH_LIMIT_OFF]);
     }
 
     /// The settings that differ, by their names in the file.

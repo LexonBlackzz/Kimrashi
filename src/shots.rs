@@ -176,6 +176,28 @@ impl Shots {
     }
 
     fn save(&self, hand: &mut Hand, name: &str) {
+        let (w, h, data) = self.pixels(hand);
+        let mut png = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(self.folder.join(format!("{name}.png"))).unwrap()), w, h);
+        png.set_color(png::ColorType::Rgba);
+        png.set_depth(png::BitDepth::Eight);
+        png.write_header().unwrap().write_image_data(&data).unwrap();
+    }
+
+    /// The next frame gets as far as a window's does that has no picture to draw on: prepared, never submitted.
+    fn lose(&self, hand: &mut Hand) {
+        let (device, queue) = (&self.state.device, &self.state.queue);
+        let size_in_pixels = [hand.size.x, hand.size.y].map(|v| (v * hand.scale).round() as u32);
+        let jobs = hand.ctx.tessellate(std::mem::take(&mut hand.shapes), hand.scale);
+        let mut r = self.state.renderer.write();
+        for (id, delta) in &std::mem::take(&mut hand.textures).set { r.update_texture(device, queue, *id, delta); }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        r.update_buffers(device, queue, &mut encoder, &jobs, &egui_wgpu::ScreenDescriptor { size_in_pixels, pixels_per_point: hand.scale });
+        drop(r);
+        hand.run(vec![]);
+    }
+
+    /// The last frame's picture: width, height and RGBA.
+    fn pixels(&self, hand: &mut Hand) -> (u32, u32, Vec<u8>) {
         let (device, queue) = (&self.state.device, &self.state.queue);
         let [w, h] = [hand.size.x, hand.size.y].map(|v| (v * hand.scale).round() as u32);
         let jobs = hand.ctx.tessellate(std::mem::take(&mut hand.shapes), hand.scale);
@@ -212,12 +234,9 @@ impl Shots {
         back.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
         device.poll(wgpu::PollType::Wait).unwrap();
         let data: Vec<u8> = back.slice(..).get_mapped_range().chunks(stride as usize).flat_map(|row| row[..w as usize * 4].iter().copied()).collect();
-        let mut png = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(self.folder.join(format!("{name}.png"))).unwrap()), w, h);
-        png.set_color(png::ColorType::Rgba);
-        png.set_depth(png::BitDepth::Eight);
-        png.write_header().unwrap().write_image_data(&data).unwrap();
         drop(r);
         hand.run(vec![]); // (its shapes are gone)
+        (w, h, data)
     }
 }
 
@@ -257,6 +276,92 @@ fn a_song_is_picked_from_an_archive() {
     assert!(hand.app.choosing.is_none());
     let name = hand.app.loading.as_ref().map(|l| l.name.clone()).or(hand.app.message.as_ref().map(|m| m.text.clone())).unwrap();
     assert!(name.contains("two.mid") || name.contains("songs.zip"), "{name}");
+}
+
+#[test]
+fn escape_leaves_a_dialogs_field_before_the_dialog() {
+    let mut hand = Hand::new(Settings::default(), (1280.0, 760.0), 1.0);
+    hand.show("export", "");
+    hand.click_on("song.mp4");
+    hand.type_text("a");
+    hand.press(Key::Escape, Modifiers::NONE);
+    assert!(hand.app.export.open);
+    hand.press(Key::Escape, Modifiers::NONE);
+    assert!(!hand.app.export.open);
+}
+
+#[test]
+fn escape_stops_no_export() {
+    let mut hand = Hand::new(Settings::default(), (1280.0, 760.0), 1.0);
+    hand.show("export", "");
+    let cancelled = hand.app.export.pretend_running();
+    hand.press(Key::Escape, Modifiers::NONE);
+    assert!(hand.app.export.open && !cancelled.load(std::sync::atomic::Ordering::Relaxed));
+    hand.click_on("Cancel");
+    assert!(cancelled.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+/// Where the settings lie over the notes, what went wrong still shows whole and can be dismissed.
+#[test]
+fn the_settings_hide_no_notice() {
+    for size in [(853.0, 480.0), (560.0, 360.0), (1280.0, 760.0)] {
+        let mut hand = Hand::new(Settings::default(), size, 1.0);
+        hand.press(Key::Comma, Modifiers::COMMAND);
+        hand.app.message = Some(crate::chrome::Message { text: "Couldn't open a file with quite a long name.mid: MIDI Parse Error".into(), damaged: false });
+        hand.rest();
+        hand.click_on("Dismiss");
+        assert!(hand.app.message.is_none(), "{size:?}");
+    }
+}
+
+/// Closing the settings while a number is being typed drops it.
+#[test]
+fn a_number_left_half_typed_is_gone() {
+    let mut hand = Hand::new(Settings::default(), (1280.0, 760.0), 1.0);
+    hand.press(Key::Comma, Modifiers::COMMAND);
+    hand.click_on("Speed");
+    hand.click_on("Unlimited");
+    hand.type_text("144");
+    for _ in 0..2 { hand.press(Key::Comma, Modifiers::COMMAND); }
+    assert!(hand.app.show_settings && hand.find("Unlimited").is_some());
+}
+
+#[test]
+fn escape_cancels_a_load_before_it_closes_a_dialog() {
+    let mut hand = Hand::new(Settings::default(), (1280.0, 760.0), 1.0);
+    hand.show("update", "");
+    hand.app.loading = Some(crate::Loading { name: "song.mid".into(), path: "song.mid".into(), rx: crossbeam_channel::never(), progress: Default::default(), total: 1, started: std::time::Instant::now() });
+    hand.press(Key::Escape, Modifiers::NONE);
+    assert!(hand.app.loading.is_none() && hand.find("Update").is_some());
+}
+
+/// A frame that was prepared but never submitted (a window minimised, or just resized) takes nothing with it.
+#[test]
+fn a_lost_frame_is_rendered_by_the_next() {
+    let _alone = gpu::GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut midi = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk".to_vec();
+    let mut body = Vec::new();
+    for k in 0..40u8 { body.extend_from_slice(&[0, 0x90, 40 + k, 100, 0x81, 0x70, 0x80, 40 + k, 0]); }
+    body.extend_from_slice(&[0, 0xff, 0x2f, 0]);
+    midi.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    midi.extend_from_slice(&body);
+    let path = std::env::temp_dir().join(format!("kimrashi-lost-frame-{}.mid", std::process::id()));
+    std::fs::write(&path, midi).unwrap();
+    let picture = |lose: bool| {
+        let shots = Shots::new(&std::env::temp_dir().to_string_lossy());
+        let cfg = Settings { view: crate::settings::ViewMode::Perspective, note_speed: 5.0, ..Settings::default() };
+        let mut hand = Hand::new(cfg, (640.0, 400.0), 1.0);
+        hand.frame.wgpu_render_state = Some(shots.state.clone());
+        hand.step(&format!("open:{}", path.display()), &shots);
+        hand.rest();
+        if lose { for _ in 0..2 { shots.lose(&mut hand); } }
+        shots.pixels(&mut hand).2
+    };
+    let (whole, after) = (picture(false), picture(true));
+    std::fs::remove_file(&path).unwrap();
+    let different = whole.chunks(4).zip(after.chunks(4)).filter(|(a, b)| a != b).count();
+    assert!(whole.chunks(4).filter(|p| p[0].max(p[1]).max(p[2]) > 120).count() > 1000, "there are notes");
+    assert_eq!(different, 0, "pixels that differ");
 }
 
 /// Pictures of the interface, for looking at it: `KIM_SHOTS="click:Effects;shot:effects;size:853x640;shot:narrow"`, with

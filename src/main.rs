@@ -250,7 +250,7 @@ fn main() {
         }
     }
 
-    let _ = eframe::run_native(
+    let ran = eframe::run_native(
         "kimrashi",
         native_options,
         Box::new(move |cc| {
@@ -271,6 +271,7 @@ fn main() {
             Ok(Box::new(state))
         }),
     );
+    if let Err(e) = ran { eprintln!("Couldn't open the window: {e}"); }
 }
 
 /// Where a frame's CPU time went (see `FrameLog`).
@@ -2230,7 +2231,6 @@ impl eframe::App for AppState {
             update::Outcome::Checked => self.save_settings(),
             update::Outcome::Nothing => {}
         }
-        self.updater.window(ctx);
         if self.cfg.fps_limit > 0 {
             if let Some(prev) = self.last_frame {
                 let target = prev + std::time::Duration::from_secs_f64(1.0 / self.cfg.fps_limit as f64);
@@ -2332,6 +2332,7 @@ impl eframe::App for AppState {
             chrome::drop_hint(ctx);
         }
 
+        self.updater.window(ctx);
         self.choose_entry(ctx);
 
         self.top_bar(ctx, current_time_us);

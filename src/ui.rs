@@ -412,7 +412,7 @@ pub(crate) fn draw_piano_roll(
             .and_then(|s| Some((s, gpu::film_ring(&s.device, &gpu_key_positions, time_px as usize, (note_area.height() * ppp).round() as usize)?)))
         {
             let t0 = Instant::now();
-            for (k, (film, view)) in parallax.films(song, now_us, speed, parallax_far, time_px as u32, note_mode, visible.row_mode, ring).into_iter().enumerate() {
+            for (k, (film, view)) in parallax.films(song, now_us, speed, parallax_far, time_px as u32, note_mode, visible.row_mode, ring) {
                 if !gpu::no_notes() { painter.add(gpu::NotesCallback::film(note_area, state.target_format, k, film, gpu_key_positions, view)); }
             }
             (times.advance, times.decoded, times.profile, times.instances, times.build) = (Default::default(), 0, Default::default(), 0, t0.elapsed());

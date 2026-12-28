@@ -86,8 +86,9 @@ impl Parallax {
 
     /// Every layer as a strip painted ahead by its own thread (see `strip`), nearest first: a frame only scrolls them,
     /// however many notes there are. Only for songs with a seek index: a few notes cost a weak GPU less one by one.
+    /// Each with its layer's number, which says whose textures it has: layers with nothing in view are left out.
     pub fn films(&mut self, song: &VisualSong, now_us: u64, span_s: f32, far: f32, time_px: u32, flat_mode: u32, row_mode: u32, ring: usize)
-        -> Vec<(gpu::Film, gpu::NoteView)>
+        -> Vec<(usize, (gpu::Film, gpu::NoteView))>
     {
         if self.strips.as_ref().is_none_or(|(s, _)| !Arc::ptr_eq(s, &song.data)) {
             let (steps, count) = track_steps(&song.data);
@@ -114,11 +115,11 @@ impl Parallax {
             film.keys = keys;
             film.lit = layer.lit(&film, film.row + ((time_px / 2).saturating_sub(film.lead) as f32 * film.scale) as u64);
             let depth = 1.0 / count as f32;
-            out.push((film, gpu::NoteView {
+            out.push((k, (film, gpu::NoteView {
                 height_time, now_us: origin, time_shift: 0.0, direction_sign: -1.0, flat_mode, horizontal: true, playhead: 0.5,
                 brightness: 1.0 - 0.3 * k as f32 / (count - 1).max(1) as f32, depth: [k as f32 * depth, depth],
                 perspective_far: 0.0, perspective_near: 0.0, block_height: 0.0, row_mode,
-            }));
+            })));
         }
         out
     }
@@ -266,7 +267,7 @@ mod tests {
             for now in (0..4_500_000u64).step_by(90_000) {
                 let mut films = Vec::new();
                 for tries in 0.. {
-                    films = new.films(&song, now, 0.5, far, 200, 2, 1, 8192);
+                    films = new.films(&song, now, 0.5, far, 200, 2, 1, 8192).into_iter().map(|f| f.1).collect::<Vec<_>>();
                     let layers = &new.strips.as_ref().unwrap().1;
                     if layers.iter().all(|l| l.strips.ahead_ms(200) > 0.0) && films.iter().all(|(f, v)| f.scale == 1.0
                         && f.row == crate::RowGrid::new(v.height_time, 200, 1).row_at(v.now_us)) { break; }
@@ -374,5 +375,20 @@ mod tests {
         let song = song(&[&[60], &[61]]);
         let layers = Parallax::default().frame(&song, 2_000_000, 4_000_000, 1.0, 0.0, 600, 1, true, 1, 1 << 20, false);
         assert!((layers[1].view.height_time - 20.0).abs() < 1e-3, "far 0 acts as 0.1: {}", layers[1].view.height_time);
+    }
+
+    /// A layer keeps its place, and so its textures, while a nearer one has nothing to show.
+    #[test]
+    fn a_silent_layer_moves_no_other() {
+        let short = vec![0, 0x90, 60, 100, 0x81, 0x70, 0x80, 60, 0, 0, 0xff, 0x2f, 0];
+        let long = vec![0, 0x91, 61, 100, 0xbd, 0, 0x81, 61, 0, 0, 0xff, 0x2f, 0];
+        let song = song_from_bodies(&[short, long]);
+        let mut parallax = Parallax::default();
+        let mut places = |now| (0..5000).find_map(|_| {
+            let places: Vec<usize> = parallax.films(&song, now, 0.5, 0.5, 200, 1, 1, 8192).iter().map(|f| f.0).collect();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            places.contains(&1).then_some(places)
+        });
+        assert_eq!(places(4_000_000), Some(vec![1]));
     }
 }
