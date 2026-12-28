@@ -963,19 +963,33 @@ pub const MEMORY: wgpu::MemoryHints = wgpu::MemoryHints::Manual { suballocated_d
 /// renderer, is always there with DirectX), as every other one started costs time and memory; else all of them.
 fn pick(wanted: wgpu::Backends, has_gpu: impl Fn(wgpu::Backends) -> bool) -> wgpu::Backends { if has_gpu(wanted) { wanted } else { ALL } }
 
+/// Whether `backends` has a real GPU. DirectX's are never let go of: released, NVIDIA's driver (32.0.16.2147) waits
+/// 10 s for its idle-priority threads to end, then frees what they read. With the CPU busy they run later than that,
+/// and crash. A process has one device per GPU, so with one use of it left no other use's end releases it.
+fn has_gpu(backends: wgpu::Backends) -> bool {
+    let mut gpus = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends, ..Default::default() }).enumerate_adapters(backends);
+    gpus.retain(|a| a.get_info().device_type != wgpu::DeviceType::Cpu);
+    let any = !gpus.is_empty();
+    if backends == wgpu::Backends::DX12 { mem::forget(gpus); }
+    any
+}
+
 /// `pick`ed once, for the window and what draws beside it (video export). `WGPU_BACKEND` overrides it.
+/// Call it before any other use of the GPU (see `has_gpu`).
 pub fn backends(graphics: crate::settings::Graphics) -> wgpu::Backends {
     static PICKED: OnceLock<wgpu::Backends> = OnceLock::new();
     *PICKED.get_or_init(|| {
-        if let Some(b) = wgpu::Backends::from_env() { return b; }
-        // (KIM_ADAPTER may name one of any system)
-        if !cfg!(windows) || std::env::var_os("KIM_ADAPTER").is_some() { return ALL; }
         let wanted = match graphics {
             crate::settings::Graphics::DirectX12 => wgpu::Backends::DX12,
             crate::settings::Graphics::Vulkan => wgpu::Backends::VULKAN,
         };
-        pick(wanted, |backends| wgpu::Instance::new(&wgpu::InstanceDescriptor { backends, ..Default::default() })
-            .enumerate_adapters(backends).iter().any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu))
+        // (KIM_ADAPTER may name one of any system)
+        let any = !cfg!(windows) || std::env::var_os("KIM_ADAPTER").is_some();
+        let given = wgpu::Backends::from_env().or(any.then_some(ALL));
+        let picked = given.unwrap_or_else(|| pick(wanted, has_gpu));
+        // DirectX is held on to however it was picked (`pick` asks only for the one wanted).
+        if cfg!(windows) && picked.contains(wgpu::Backends::DX12) && (given.is_some() || picked != wanted) { has_gpu(wgpu::Backends::DX12); }
+        picked
     })
 }
 
@@ -1905,6 +1919,25 @@ mod tests {
         let lit: Vec<u8> = (1..4).flat_map(|y| (24..40).map(move |x| (x, y))).map(|(x, y)| px(x, y)[0]).filter(|&r| r > 0).collect();
         let (least, most) = (*lit.iter().min().unwrap(), *lit.iter().max().unwrap());
         assert!(least >= 140 && most <= 165, "{least} to {most}");
+    }
+
+    /// The driver's threads can crash after a device is released (see `has_gpu`).
+    #[cfg(windows)]
+    #[test]
+    fn the_directx_device_outlives_its_users() {
+        use winapi::um::unknwnbase::IUnknown;
+        // (keeps d3d12.dll loaded, not a device)
+        let _library = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::DX12, ..Default::default() });
+        let Ok(gpu) = Offscreen::new(64, 64) else { eprintln!("no GPU, skipped"); return };
+        // SAFETY: `raw_device` is a COM pointer; `AddRef` keeps it valid until the `Release` below.
+        let device = unsafe { gpu.device.as_hal::<wgpu::hal::api::Dx12, _, _>(|device| device.map(|device| {
+            let device: *mut IUnknown = mem::transmute_copy(device.raw_device());
+            (*device).AddRef();
+            device
+        })) };
+        let Some(device) = device else { eprintln!("not DirectX, skipped"); return };
+        drop(gpu);
+        assert!(unsafe { (*device).Release() } > 0, "this was the last use of the device");
     }
 
     #[test]

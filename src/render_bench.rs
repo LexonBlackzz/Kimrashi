@@ -297,6 +297,7 @@ pub fn run_from_args() -> bool {
     };
     println!("packed_tracks={}, distinct_render_tracks={}", song.midi.tracks.len(),
         crate::render_tracks(&song).iter().filter(|&&enabled| enabled).count());
+    gpu::backends(Default::default()); // (before any other use of the GPU, see there)
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     // `KIM_ADAPTER=<part of a name>` as in the app (e.g. "Basic Render" for WARP).
     let adapter = match std::env::var("KIM_ADAPTER") {
