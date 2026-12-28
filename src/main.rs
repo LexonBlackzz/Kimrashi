@@ -5,6 +5,7 @@ mod bench;
 mod benchmark;
 mod render;
 mod render_bench;
+mod queue;
 mod seek;
 mod cjk;
 mod export;
