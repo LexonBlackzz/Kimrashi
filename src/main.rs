@@ -41,7 +41,7 @@ mod widgets;
 use clock::PlaybackClock;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::{
-    egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2},
+    egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke},
 };
 use omnimidi::OmniMIDI;
 use player::{Player, PlayerCommand, PlayerTelemetry};

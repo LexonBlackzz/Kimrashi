@@ -138,6 +138,17 @@ impl Hand {
             "text" => self.type_text(rest),
             "show" => self.show(rest, ""),
             "diagnose" => self.show(what, rest),
+            // What the interface takes of the processor, without the notes' drawing.
+            "time" => {
+                let mut took: Vec<f64> = (0..1500).map(|_| {
+                    let start = std::time::Instant::now();
+                    self.run(vec![]);
+                    self.ctx.tessellate(self.shapes.clone(), self.scale);
+                    start.elapsed().as_secs_f64() * 1e3
+                }).collect();
+                took.sort_by(f64::total_cmp);
+                println!("time {rest}: median {:.3} ms, 99% under {:.3} ms", took[750], took[1485]);
+            }
             "size" => { self.size = vec2(n[0], n[1]); self.rest(); }
             "open" => {
                 self.app.start_loading(rest.into());
@@ -261,5 +272,6 @@ fn ui_shots() {
     let shots = Shots::new(&var("_DIR", "target/shots"));
     let mut hand = Hand::new(cfg, (w.parse().unwrap(), h.parse().unwrap()), var("_SCALE", "1").parse().unwrap());
     hand.frame.wgpu_render_state = Some(shots.state.clone());
+    hand.ctx.set_fonts(crate::cjk::definitions(true));
     for step in var("", "shot:main").split(';') { hand.step(step, &shots); }
 }

@@ -974,6 +974,7 @@ mod tests {
     }
 
     use super::*;
+    use eframe::egui::Vec2;
     use crate::settings::KeyboardSide;
 
     #[test]
