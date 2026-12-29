@@ -22,6 +22,8 @@ const INSET: f32 = 14.0;
 const PAD: Margin = Margin::symmetric(16, 12);
 /// How wide Detailed is without the synth's timing.
 const WIDTH: f32 = 214.0;
+/// How solid the card is: the notes show through, the numbers stay readable.
+const SOLID: f32 = 0.75;
 
 /// Notes and Compact.
 pub fn line(n: &Now, mode: StatsMode) -> String {
@@ -92,7 +94,7 @@ pub fn show(ui: &mut Ui, notes: Rect, n: &Now, mode: &mut StatsMode, synth: bool
         let font = bold(14.0);
         let rect = Rect::from_min_size(room.min, vec2((widgets::steady_width(ui.ctx(), &text, &font) + 41.0).min(room.width()), widgets::HEIGHT));
         let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-        p.rect_filled(rect, 9, c.card);
+        p.rect_filled(rect, 9, c.card.gamma_multiply(SOLID));
         p.circle_filled(rect.left_center() + vec2(16.5, 0.0), 4.5, dot);
         widgets::steady_at(&p, rect.left_center() + vec2(28.0, 0.0), Align2::LEFT_CENTER, &text, &font, c.text);
         rect
@@ -101,7 +103,7 @@ pub fn show(ui: &mut Ui, notes: Rect, n: &Now, mode: &mut StatsMode, synth: bool
         let mut ui = ui.new_child(egui::UiBuilder::new().id_salt("stats_card").max_rect(room));
         // Steady while the numbers change.
         let width = if synth { 372.0_f32 } else { WIDTH }.min(room.width()) - PAD.sum().x;
-        Frame::new().fill(c.card).corner_radius(11).inner_margin(PAD).show(&mut ui, |ui| {
+        Frame::new().fill(c.card.gamma_multiply(SOLID)).corner_radius(11).inner_margin(PAD).show(&mut ui, |ui| {
             egui::ScrollArea::vertical().id_salt("stats_scroll").max_height((room.height() - PAD.sum().y).max(0.0)).min_scrolled_height(0.0)
                 .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL).show(ui, |ui| {
                     ui.set_width(width);
