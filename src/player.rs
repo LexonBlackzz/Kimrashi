@@ -956,17 +956,23 @@ impl Skipper {
 /// The rate `c` at which `sum(min(rate, c)) == budget`: each key gets what it asks for
 /// up to `c`. (If everything fits, the largest rate.)
 fn fair_share(rates: &[f32], budget: f32) -> f32 {
-    let (mut lo, mut hi) = (0.0f32, rates.iter().copied().fold(0.0, f32::max));
-    for _ in 0..24 {
-        let mid = (lo + hi) / 2.0;
-        let sum: f32 = rates.iter().map(|&r| r.min(mid)).sum();
-        if sum > budget {
-            hi = mid;
-        } else {
-            lo = mid;
+    // Up from an equal share: what the keys below it leave goes to the others, until no more of them get all they ask
+    // for. A few rounds, where halving a range took 24: on a Cortex-A9 that was most of the thread's time.
+    let mut c = budget / rates.len() as f32;
+    loop {
+        let (mut taken, mut more) = (0.0, 0u32);
+        for &r in rates {
+            if r > c { more += 1 } else { taken += r }
         }
+        if more == 0 {
+            return rates.iter().copied().fold(0.0, f32::max);
+        }
+        let next = (budget - taken) / more as f32;
+        if next <= c * 1.000_01 {
+            return c;
+        }
+        c = next;
     }
-    lo
 }
 
 /// Where `Engine::play` stops: before the first tick at or after `us`, after the tick that
@@ -3375,6 +3381,37 @@ mod tests {
 
     /// The queue against a sorted list, with keys pushed as playback does (never before the one
     /// being played, in order at each key), below and across what 32 bits hold.
+    /// `fair_share` finds what halving a range 24 times found, for few and many keys and tight and ample budgets.
+    #[test]
+    fn a_fair_share_spends_the_budget() {
+        fn halving(rates: &[f32], budget: f32) -> f32 {
+            let (mut lo, mut hi) = (0.0f32, rates.iter().copied().fold(0.0, f32::max));
+            for _ in 0..24 {
+                let mid = (lo + hi) / 2.0;
+                let sum: f32 = rates.iter().map(|&r| r.min(mid)).sum();
+                if sum > budget {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            lo
+        }
+        let mut seed = 7u32;
+        let mut random = || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 8) as f32 / (1 << 24) as f32 };
+        for round in 0..300 {
+            let mut rates = [0.0f32; SLOTS];
+            let used = [1, 5, 128, 1280, SLOTS][round % 5];
+            for r in &mut rates[..used] { *r = random().powi(6) * 5_000.0; }
+            let asked: f32 = rates.iter().sum();
+            let budget = asked * [0.001, 0.03, 0.3, 0.9, 0.999, 1.5][round % 6];
+            let (new, old) = (fair_share(&rates, budget), halving(&rates, budget));
+            assert!((new - old).abs() <= old * 0.001 + 0.001, "{used} keys, budget {budget} of {asked}: {new}, was {old}");
+        }
+        assert_eq!(fair_share(&[0.0; SLOTS], 100.0), 0.0);
+        assert_eq!(fair_share(&[10.0, 1.0, 10.0], 9.0), 4.0);
+    }
+
     #[test]
     fn the_queue_is_in_order_past_32_bits_and_no_bigger_below() {
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
