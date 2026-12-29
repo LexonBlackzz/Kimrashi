@@ -20,6 +20,8 @@ pub struct Now<'a> {
 /// How far in from the note area's corner.
 const INSET: f32 = 14.0;
 const PAD: Margin = Margin::symmetric(16, 12);
+/// How wide Detailed is without the synth's timing.
+const WIDTH: f32 = 214.0;
 
 /// Notes and Compact.
 pub fn line(n: &Now, mode: StatsMode) -> String {
@@ -33,7 +35,8 @@ pub fn rows(n: &Now) -> Vec<(&'static str, String)> {
     vec![
         ("Time", format!("{} / {}", short_time(n.now_us.min(n.duration_us)), short_time(n.duration_us))),
         ("Notes/s", commas(t.nps)),
-        ("Sounding", format!("{} (most {})", commas(t.polyphony as u64), commas(t.peak_polyphony as u64))),
+        ("Sounding", commas(t.polyphony as u64)),
+        ("Most at once", commas(t.peak_polyphony as u64)),
         ("Played", commas(t.notes_played)),
         ("Skipped", format!("{}/s", commas(t.skipped_nps))),
         ("Lag", format!("{:.1} ms", t.lag_us as f64 / 1000.0)),
@@ -97,7 +100,7 @@ pub fn show(ui: &mut Ui, notes: Rect, n: &Now, mode: &mut StatsMode, synth: bool
         // Its place is given, so that it can't change the size of anything else.
         let mut ui = ui.new_child(egui::UiBuilder::new().id_salt("stats_card").max_rect(room));
         // Steady while the numbers change.
-        let width = if synth { 372.0_f32 } else { 214.0 }.min(room.width()) - PAD.sum().x;
+        let width = if synth { 372.0_f32 } else { WIDTH }.min(room.width()) - PAD.sum().x;
         Frame::new().fill(c.card).corner_radius(11).inner_margin(PAD).show(&mut ui, |ui| {
             egui::ScrollArea::vertical().id_salt("stats_scroll").max_height((room.height() - PAD.sum().y).max(0.0)).min_scrolled_height(0.0)
                 .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL).show(ui, |ui| {
@@ -162,9 +165,22 @@ mod tests {
         let t = PlayerTelemetry { polyphony: 1204, peak_polyphony: 5310, ..Default::default() };
         let n = Now { t: &t, now_us: 61_000_000, duration_us: 60_000_000, fps: 60.0, output: "KDMAPI" };
         let rows = rows(&n);
-        assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), ["Time", "Notes/s", "Sounding", "Played", "Skipped", "Lag", "FPS"]);
+        assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), ["Time", "Notes/s", "Sounding", "Most at once", "Played", "Skipped", "Lag", "FPS"]);
         assert_eq!(rows[0].1, "1:00 / 1:00", "never past the end");
-        assert_eq!(rows[2].1, "1,204 (most 5,310)");
+        assert_eq!((rows[2].1.as_str(), rows[3].1.as_str()), ("1,204", "5,310"));
+    }
+
+    #[test]
+    fn no_number_reaches_its_label() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::cjk::definitions(false));
+        let t = PlayerTelemetry { nps: 999_999_999, skipped_nps: 999_999_999, polyphony: 99_999_999, peak_polyphony: 99_999_999, notes_played: 99_999_999_999, lag_us: 99_999_900, ..Default::default() };
+        let long = 9 * 3_600_000_000 + 59 * 60_000_000 + 59_000_000;
+        let _ = ctx.run(Default::default(), |ctx| for (what, value) in rows(&Now { t: &t, now_us: long, duration_us: long, fps: 9999.0, output: "" }) {
+            let label = ctx.fonts(|f| f.layout_no_wrap(what.into(), regular(14.0), egui::Color32::WHITE).size().x);
+            let both = label + widgets::steady_width(ctx, &value, &bold(14.0));
+            assert!(both + 8.0 <= WIDTH - PAD.sum().x, "{what} {value}: {both}");
+        });
     }
 
     #[test]
