@@ -356,6 +356,9 @@ fn dropped_files_play_one_after_another() {
     end(&mut hand);
     assert!(hand.app.current_song.is_none() && hand.app.loading.is_some(), "the finished song goes before the next is read");
     while hand.sent.try_recv().is_ok() {} // (what was sent to the player holds it here)
+    // (the threads that read it and draw it let go of it in their own time)
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while first.upgrade().is_some() && std::time::Instant::now() < until { std::thread::sleep(std::time::Duration::from_millis(1)); }
     assert!(first.upgrade().is_none());
     assert!(hand.find("Drop a MIDI file here").is_none());
     hand.until(|app| app.current_song.is_some());
